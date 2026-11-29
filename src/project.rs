@@ -4,7 +4,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 /// A dubbing project. Identity is `id`; `name` is only a label.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -13,6 +13,20 @@ pub struct Project {
     pub name: String,
     pub created_at: u64,
     pub updated_at: u64,
+    /// The ordered lines of speech. Empty for projects saved before Scripts existed.
+    #[serde(default, deserialize_with = "script_or_empty")]
+    pub script: Vec<String>,
+}
+
+/// A Script of any other shape (hand-edited, or from a future build) reads as empty.
+/// shortcut: a malformed Script is replaced on the next save, no raw value is kept, upgrade
+/// when a build ever writes a Script shape this code does not understand.
+fn script_or_empty<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -97,6 +111,7 @@ impl Store {
             name: name.to_owned(),
             created_at: now,
             updated_at: now,
+            script: Vec::new(),
         };
         self.save(&project)?;
         Ok(project)
@@ -112,6 +127,15 @@ impl Store {
     /// Marks the project as opened now.
     pub fn touch(&self, id: &str) -> Result<Project, String> {
         let mut project = self.get(id)?;
+        project.updated_at = now_millis();
+        self.save(&project)?;
+        Ok(project)
+    }
+
+    /// Replaces the project's Script and marks it modified.
+    pub fn save_script(&self, id: &str, script: &[String]) -> Result<Project, String> {
+        let mut project = self.get(id)?;
+        project.script = script.to_vec();
         project.updated_at = now_millis();
         self.save(&project)?;
         Ok(project)
@@ -148,7 +172,13 @@ mod tests {
             name: name.to_owned(),
             created_at: 0,
             updated_at,
+            script: Vec::new(),
         }
+    }
+
+    fn temp_store(label: &str) -> (Store, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("bedub-{label}-{}", now_millis()));
+        (Store::at(dir.clone()), dir)
     }
 
     fn names<'a>(projects: &'a [&'a Project]) -> Vec<&'a str> {
@@ -238,8 +268,7 @@ mod tests {
 
     #[test]
     fn create_rename_touch_delete_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("bedub-store-{}", now_millis()));
-        let store = Store::at(dir.clone());
+        let (store, dir) = temp_store("store");
 
         assert!(store.list().is_empty());
 
@@ -256,6 +285,58 @@ mod tests {
         store.delete(&project.id).unwrap();
         assert!(store.list().is_empty());
 
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn script_survives_a_reload_in_a_fresh_store() {
+        let (store, dir) = temp_store("script");
+        let project = store.create("Episode 1").unwrap();
+        let lines = ["First line".to_owned(), "Second line".to_owned()];
+
+        let saved = store.save_script(&project.id, &lines).unwrap();
+
+        assert!(saved.updated_at >= project.updated_at);
+        assert_eq!(
+            Store::at(dir.clone()).list()[0].script,
+            ["First line", "Second line"]
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_project_file_written_before_scripts_loads_with_an_empty_script() {
+        let (_, dir) = temp_store("no-script");
+        let folder = dir.join("42");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(
+            folder.join("project.json"),
+            r#"{"id":"42","name":"Old","created_at":1,"updated_at":1}"#,
+        )
+        .unwrap();
+
+        let projects = Store::at(dir.clone()).list();
+
+        assert_eq!(projects.len(), 1);
+        assert!(projects[0].script.is_empty());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_malformed_script_loads_as_empty_instead_of_losing_the_project() {
+        let (_, dir) = temp_store("bad-script");
+        let folder = dir.join("43");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(
+            folder.join("project.json"),
+            r#"{"id":"43","name":"Odd","created_at":1,"updated_at":1,"script":7}"#,
+        )
+        .unwrap();
+
+        let projects = Store::at(dir.clone()).list();
+
+        assert_eq!(projects.len(), 1);
+        assert!(projects[0].script.is_empty());
         let _ = fs::remove_dir_all(dir);
     }
 }

@@ -1,5 +1,6 @@
 mod app;
 mod project;
+mod script;
 
 use app::BedubApp;
 use gpui::*;

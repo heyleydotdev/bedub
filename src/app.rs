@@ -1,6 +1,9 @@
 use gpui::{prelude::*, *};
 
-use crate::project::{now_millis, visible_projects, Project, Sort, Store};
+use crate::{
+    project::{now_millis, visible_projects, Project, Sort, Store},
+    script,
+};
 
 const BG: u32 = 0x1e1e1e;
 const PANEL: u32 = 0x252526;
@@ -17,6 +20,7 @@ enum Editing {
     Search,
     New,
     Rename(String),
+    Line(usize),
 }
 
 pub struct BedubApp {
@@ -31,6 +35,8 @@ pub struct BedubApp {
     confirm_delete: Option<String>,
     menu: Option<(String, Point<Pixels>)>,
     open: Option<Project>,
+    lines: Vec<String>,
+    line_buf: String,
     error: Option<String>,
     focus: FocusHandle,
 }
@@ -52,6 +58,8 @@ impl BedubApp {
             confirm_delete: None,
             menu: None,
             open: None,
+            lines: Vec::new(),
+            line_buf: String::new(),
             error: None,
             focus,
         }
@@ -67,6 +75,7 @@ impl BedubApp {
             Editing::Search => Some(&mut self.query),
             Editing::New => Some(&mut self.new_name),
             Editing::Rename(_) => Some(&mut self.rename_buf),
+            Editing::Line(_) => Some(&mut self.line_buf),
         }
     }
 
@@ -89,17 +98,150 @@ impl BedubApp {
     fn open_project(&mut self, id: &str) {
         match self.store.touch(id) {
             Ok(project) => {
+                self.lines = project.script.clone();
                 self.open = Some(project);
-                self.editing = None;
                 self.menu = None;
+                self.error = None;
+                self.focus_line(0);
+            }
+            Err(e) => self.error = Some(e),
+        }
+    }
+
+    fn back_to_browser(&mut self) {
+        self.commit_line();
+        self.open = None;
+        self.lines.clear();
+        self.reload();
+    }
+
+    /// The number of line rows to draw, including one for a Script with no lines yet.
+    fn line_count(&self) -> usize {
+        let editing = match &self.editing {
+            Some(Editing::Line(index)) => index + 1,
+            _ => 0,
+        };
+        self.lines.len().max(editing).max(1)
+    }
+
+    /// Makes line `index` the one being typed into, with the caret at its end.
+    fn focus_line(&mut self, index: usize) {
+        self.line_buf = self.lines.get(index).cloned().unwrap_or_default();
+        self.cursor = self.line_buf.len();
+        self.editing = Some(Editing::Line(index));
+    }
+
+    /// The index of the Script line being typed into, if any.
+    fn editing_line(&self) -> Option<usize> {
+        match &self.editing {
+            Some(Editing::Line(index)) => Some(*index),
+            _ => None,
+        }
+    }
+
+    /// Writes the line being typed into the Script and saves it. Outside a line, does nothing.
+    fn commit_line(&mut self) {
+        let Some(index) = self.editing_line() else {
+            return;
+        };
+        let text = self.line_buf.trim();
+        self.editing = None;
+        if index >= self.lines.len() && text.is_empty() {
+            return;
+        }
+        if self.lines.get(index).map(String::as_str) != Some(text) {
+            script::set_line(&mut self.lines, index, text);
+            self.save_script();
+        }
+    }
+
+    /// Saves the whole Script and refreshes the Browser so the modified age follows.
+    fn save_script(&mut self) {
+        let Some(project) = self.open.clone() else {
+            return;
+        };
+        match self.store.save_script(&project.id, &self.lines) {
+            Ok(saved) => {
+                self.open = Some(saved);
+                self.reload();
                 self.error = None;
             }
             Err(e) => self.error = Some(e),
         }
     }
 
+    fn enter(&mut self) {
+        let Some(index) = self.editing_line() else {
+            self.commit();
+            return;
+        };
+        // one write per Enter: the finished line and the blank line below it
+        script::set_line(&mut self.lines, index, &self.line_buf);
+        let next = script::advance_line(&mut self.lines, index);
+        self.editing = None;
+        self.save_script();
+        self.focus_line(next);
+    }
+
+    /// Esc keeps what was typed in a Script line; in the Browser fields it still abandons.
+    fn escape(&mut self) {
+        if self.editing_line().is_some() {
+            self.commit_line();
+        } else {
+            self.editing = None;
+        }
+    }
+
+    /// Tab / Shift-Tab: leave the current line and edit the next or previous one.
+    fn step_line(&mut self, direction: isize) {
+        let Some(index) = self.editing_line() else {
+            return;
+        };
+        self.commit_line();
+        let target = if direction < 0 {
+            index.saturating_sub(1)
+        } else {
+            (index + 1).min(self.lines.len().saturating_sub(1))
+        };
+        self.focus_line(target);
+    }
+
+    /// Pastes into the line being typed; text with line breaks becomes separate lines after it.
+    fn paste(&mut self, text: &str) {
+        let Some(index) = self.editing_line().filter(|_| text.contains(['\n', '\r'])) else {
+            self.insert(&text.replace(['\n', '\r'], " "));
+            return;
+        };
+        self.commit_line();
+        let pasted = script::split_paste(text);
+        let replace_blank = index < self.lines.len() && self.lines[index].trim().is_empty();
+        let start = if replace_blank {
+            index
+        } else {
+            (index + 1).min(self.lines.len())
+        };
+        let end = start + pasted.len().saturating_sub(1);
+        if replace_blank {
+            self.lines.splice(start..=start, pasted);
+        } else {
+            self.lines.splice(start..start, pasted);
+        }
+        self.save_script();
+        self.focus_line(end);
+    }
+
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.editing.is_none() {
+            // shortcut: Tab is the only way back into the Script after Esc
+            if self.open.is_some() && event.keystroke.key == "tab" {
+                let target = if event.keystroke.modifiers.shift {
+                    self.lines.len().saturating_sub(1)
+                } else {
+                    0
+                };
+                self.focus_line(target);
+                cx.notify();
+            }
             return;
         }
         let ks = &event.keystroke;
@@ -109,7 +251,7 @@ impl BedubApp {
             match ks.key.as_str() {
                 "v" => {
                     if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                        self.insert(&text.replace(['\n', '\r'], " "));
+                        self.paste(&text);
                     }
                 }
                 // shortcut: ctrl+a puts the caret at the end, no selection support yet
@@ -124,8 +266,9 @@ impl BedubApp {
         }
 
         match ks.key.as_str() {
-            "escape" => self.editing = None,
-            "enter" => self.commit(),
+            "escape" => self.escape(),
+            "enter" => self.enter(),
+            "tab" => self.step_line(if mods.shift { -1 } else { 1 }),
             "backspace" => self.backspace(),
             "delete" => self.delete_forward(),
             "left" => self.move_cursor(-1),
@@ -158,6 +301,17 @@ impl BedubApp {
     }
 
     fn backspace(&mut self) {
+        if let Some(index) = self.editing_line() {
+            if self.cursor == 0 && self.line_buf.trim().is_empty() && index < self.lines.len() {
+                script::set_line(&mut self.lines, index, "");
+                if let Some((line, caret)) = script::remove_blank_line(&mut self.lines, index) {
+                    self.save_script();
+                    self.focus_line(line);
+                    self.cursor = caret;
+                    return;
+                }
+            }
+        }
         let cursor = self.cursor;
         let mut next = None;
         if let Some(buf) = self.buf() {
@@ -210,13 +364,14 @@ impl BedubApp {
                 self.editing = None;
             }
             Some(Editing::Search) => self.editing = None,
+            Some(Editing::Line(_)) => self.commit_line(),
             None => {}
         }
     }
 
     fn field(
         &self,
-        id: &'static str,
+        id: impl Into<ElementId>,
         target: Editing,
         text: &str,
         placeholder: &str,
@@ -236,6 +391,14 @@ impl BedubApp {
                 .child(div().whitespace_nowrap().child(before.to_owned()))
                 .child(div().w(px(1.)).h(px(16.)).bg(rgb(ACCENT)))
                 .child(div().whitespace_nowrap().child(after.to_owned()))
+                .when(text.is_empty(), |this| {
+                    this.child(
+                        div()
+                            .text_color(rgb(MUTED))
+                            .whitespace_nowrap()
+                            .child(placeholder.to_owned()),
+                    )
+                })
                 .into_any_element()
         } else if text.is_empty() {
             div()
@@ -254,15 +417,24 @@ impl BedubApp {
             let target = target.clone();
             cx.listener(move |this: &mut Self, _: &MouseDownEvent, window, cx| {
                 window.focus(&this.focus, cx);
-                this.editing = Some(target.clone());
-                // shortcut: clicking puts the caret at the end, no click-to-position yet
-                this.cursor = this.buf().map(|b| b.len()).unwrap_or(0);
+                match target.clone() {
+                    Editing::Line(index) => {
+                        this.commit_line();
+                        this.focus_line(index);
+                    }
+                    other => {
+                        this.editing = Some(other);
+                        // shortcut: clicking puts the caret at the end, no click-to-position yet
+                        this.cursor = this.buf().map(|b| b.len()).unwrap_or(0);
+                    }
+                }
                 cx.notify();
             })
         };
 
         div()
             .id(id)
+            .w_full()
             .flex()
             .items_center()
             .h(px(30.))
@@ -618,7 +790,59 @@ impl BedubApp {
         )
     }
 
+    fn line_row(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        let active = matches!(&self.editing, Some(Editing::Line(editing)) if *editing == index);
+        let text = if active {
+            self.line_buf.as_str()
+        } else {
+            self.lines.get(index).map_or("", String::as_str)
+        };
+        let placeholder = if self.lines.is_empty() && index == 0 {
+            "Type the first line, Enter for the next"
+        } else {
+            ""
+        };
+
+        div()
+            .flex()
+            .items_start()
+            .gap_3()
+            .child(
+                div()
+                    .id(("line-number", index))
+                    .w(px(32.))
+                    .pt(px(6.))
+                    .text_xs()
+                    .text_right()
+                    .text_color(rgb(MUTED))
+                    .cursor_text()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this: &mut Self, _: &MouseDownEvent, window, cx| {
+                            window.focus(&this.focus, cx);
+                            this.commit_line();
+                            this.focus_line(index);
+                            cx.notify();
+                        }),
+                    )
+                    .child(format!("{}", index + 1)),
+            )
+            .child(div().flex_1().child(self.field(
+                ("line", index),
+                Editing::Line(index),
+                text,
+                placeholder,
+                cx,
+            )))
+            .into_any_element()
+    }
+
     fn editor_view(&self, project: &Project, cx: &mut Context<Self>) -> AnyElement {
+        let mut lines = div().flex().flex_col().gap_1();
+        for index in 0..self.line_count() {
+            lines = lines.child(self.line_row(index, cx));
+        }
+
         div()
             .flex()
             .flex_col()
@@ -627,6 +851,8 @@ impl BedubApp {
             .text_color(rgb(TEXT))
             .font_family("Geist")
             .text_sm()
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::on_key))
             .child(
                 div()
                     .flex()
@@ -637,6 +863,13 @@ impl BedubApp {
                     .bg(rgb(PANEL))
                     .border_b_1()
                     .border_color(rgb(LINE))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this: &mut Self, _: &MouseDownEvent, _w, cx| {
+                            this.commit_line();
+                            cx.notify();
+                        }),
+                    )
                     .child(
                         div()
                             .id("back")
@@ -649,7 +882,7 @@ impl BedubApp {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this: &mut Self, _: &MouseDownEvent, _w, cx| {
-                                    this.open = None;
+                                    this.back_to_browser();
                                     cx.notify();
                                 }),
                             )
@@ -660,16 +893,20 @@ impl BedubApp {
                             .text_base()
                             .font_weight(FontWeight::MEDIUM)
                             .child(project.name.clone()),
-                    ),
+                    )
+                    .child(div().flex_1())
+                    .when_some(self.error.clone(), |this, error| {
+                        this.child(div().text_xs().text_color(rgb(0xf14c4c)).child(error))
+                    }),
             )
             .child(
                 div()
+                    .id("script")
                     .flex_1()
-                    .flex()
-                    .justify_center()
-                    .items_center()
-                    .text_color(rgb(MUTED))
-                    .child("Editor comes next"),
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
+                    .p_6()
+                    .child(lines),
             )
             .into_any_element()
     }
