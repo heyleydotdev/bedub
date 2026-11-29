@@ -33,7 +33,11 @@ pub fn visible_projects<'a>(
         .filter(|p| p.name.to_lowercase().contains(&query))
         .collect();
     match sort {
-        Sort::Modified => visible.sort_by(|a, b| b.updated_at.cmp(&a.updated_at)),
+        Sort::Modified => visible.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| a.id.cmp(&b.id))
+        }),
         Sort::Name => visible.sort_by(|a, b| {
             a.name
                 .to_lowercase()
@@ -151,6 +155,10 @@ mod tests {
         projects.iter().map(|p| p.name.as_str()).collect()
     }
 
+    fn ids<'a>(projects: &'a [&'a Project]) -> Vec<&'a str> {
+        projects.iter().map(|p| p.id.as_str()).collect()
+    }
+
     #[test]
     fn empty_query_shows_every_project_ordered_by_the_chosen_sort() {
         let projects = vec![project("1", "Beta", 30), project("2", "Alpha", 10)];
@@ -218,15 +226,14 @@ mod tests {
     fn projects_sharing_a_name_stay_visible_in_a_deterministic_order() {
         let projects = vec![project("2", "Draft", 20), project("1", "Draft", 10)];
 
-        assert_eq!(
-            names(&visible_projects(&projects, "draft", Sort::Name)),
-            ["Draft", "Draft"]
-        );
-        let ordered = visible_projects(&projects, "draft", Sort::Name);
-        assert_eq!(
-            ordered.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
-            ["1", "2"]
-        );
+        assert_eq!(ids(&visible_projects(&projects, "draft", Sort::Name)), ["1", "2"]);
+    }
+
+    #[test]
+    fn projects_modified_in_the_same_millisecond_keep_a_stable_order() {
+        let projects = vec![project("2", "Draft", 20), project("1", "Draft", 20)];
+
+        assert_eq!(ids(&visible_projects(&projects, "", Sort::Modified)), ["1", "2"]);
     }
 
     #[test]
