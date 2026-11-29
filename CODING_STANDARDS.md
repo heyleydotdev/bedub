@@ -1,0 +1,66 @@
+# Coding Standards
+
+Baseline conventions for this repository. The shared floor, not a framework playbook — the
+stack is Rust + GPUI (a desktop app), so web/React/API conventions do not apply here.
+
+## Principles
+
+1. **Readability first.** Code is read more than written. Names carry the meaning; comments
+   only explain what the code cannot.
+2. **KISS.** The simplest thing that works. No premature optimisation, no clever code.
+3. **DRY.** One implementation of a rule. If the same shape appears twice, extract it.
+4. **YAGNI.** Build what the ticket needs. No options, abstractions or hooks for a future
+   nobody has asked for.
+
+## Naming
+
+- Names describe what a thing is or does: `visible_projects`, `open_project`,
+  `confirm_delete`, not `vp`, `handle`, `tmp`.
+- Functions are verb phrases (`create_project`), types are nouns (`Project`, `Store`).
+- Test names are sentences describing the behaviour:
+  `query_matches_any_part_of_a_name_case_insensitively`.
+
+## Immutability
+
+- Take `&T` / `&[T]` unless ownership is needed; return borrowed data where the caller already
+  owns it (e.g. `visible_projects` returns `Vec<&Project>`).
+- Mutate only what must change. GPUI event handlers take `&mut self` by design; that is the
+  boundary, not an excuse to mutate broadly.
+- Prefer producing a new value over editing one in place when both are equally simple.
+
+## Error Handling
+
+- Fallible operations return `Result<T, String>` and the message is shown to the user.
+- Never swallow an error on the path that writes or destroys user data. `let _ =` is for
+  genuinely irrelevant results only.
+- Unreadable or corrupt saved data is skipped rather than crashing the screen.
+
+## Comments
+
+- Comment the why, one line. No restating the code.
+- Known limitation with a planned upgrade path:
+  `// shortcut: <the limit>, <when to upgrade>`.
+- Public items get a `///` line saying what they guarantee.
+
+## Constants
+
+- No bare magic numbers in logic; name them (`MAX_RETRIES`, `DEBOUNCE_DELAY_MS`).
+- Layout constants live together at the top of the view module.
+
+## Tests
+
+- Test behaviour through public seams, not private helpers or rendering internals.
+- Arrange / Act / Assert, one behaviour per test.
+- Expected values come from the spec or a worked example, never recomputed the way the code
+  computes them.
+- Assert what the user can observe: which Projects, in what order, with what names.
+
+## Smells to reject
+
+- **Mysterious name** — rename it; if no honest name exists, the design is unclear.
+- **Duplicated code** — extract the shared shape.
+- **Feature envy** — move the logic to the data it reaches into.
+- **Primitive obsession** — a primitive standing in for a domain concept gets a small type.
+- **Repeated switches** — the same `match` on the same type in several places.
+- **Speculative generality** — delete parameters, traits and hooks nothing calls.
+- **Long function / deep nesting** — split, and prefer early returns.
