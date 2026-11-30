@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::{
     project::{now_millis, untitled_name, visible_projects, Project, Sort, Store},
@@ -42,6 +43,7 @@ pub struct BedubApp {
     sel_anchor: Option<usize>,
     dragging: bool,
     field_text: Rc<RefCell<HashMap<ElementId, (ShapedLine, Bounds<Pixels>)>>>,
+    field_scroll: ScrollHandle,
     new_error: Option<String>,
     editing: Option<Editing>,
     rename_buf: String,
@@ -71,6 +73,7 @@ impl BedubApp {
             sel_anchor: None,
             dragging: false,
             field_text: Rc::new(RefCell::new(HashMap::new())),
+            field_scroll: ScrollHandle::new(),
             new_error: None,
             editing: None,
             rename_buf: String::new(),
@@ -537,54 +540,92 @@ impl BedubApp {
         } else {
             text.len()
         };
-        let content = if focused && !selection.is_empty() {
+        let scroll = self.field_scroll.clone();
+        let mut chunks: Vec<AnyElement> = Vec::new();
+        // index of the chunk the field scrolls to keep in view
+        let mut scroll_to = None;
+
+        if focused && !selection.is_empty() {
             let start = clamp_boundary(text, selection.start);
             let end = clamp_boundary(text, selection.end);
-            div()
-                .flex()
-                .items_center()
-                .whitespace_nowrap()
-                .child(div().whitespace_nowrap().child(text[..start].to_owned()))
-                .child(
-                    div()
-                        .bg(rgb(ACCENT))
-                        .text_color(rgb(0xffffff))
-                        .whitespace_nowrap()
-                        .child(text[start..end].to_owned()),
-                )
-                .child(div().whitespace_nowrap().child(text[end..].to_owned()))
-                .into_any_element()
+            chunks.push(
+                div()
+                    .whitespace_nowrap()
+                    .child(text[..start].to_owned())
+                    .into_any_element(),
+            );
+            // an empty marker keeps the moving end of the selection in view
+            let marker = || div().w(px(0.)).h(px(16.)).into_any_element();
+            if cursor == start {
+                scroll_to = Some(chunks.len());
+                chunks.push(marker());
+            }
+            chunks.push(
+                div()
+                    .bg(rgb(ACCENT))
+                    .text_color(rgb(0xffffff))
+                    .whitespace_nowrap()
+                    .child(text[start..end].to_owned())
+                    .into_any_element(),
+            );
+            if cursor == end {
+                scroll_to = Some(chunks.len());
+                chunks.push(marker());
+            }
+            chunks.push(
+                div()
+                    .whitespace_nowrap()
+                    .child(text[end..].to_owned())
+                    .into_any_element(),
+            );
         } else if focused {
             let (before, after) = text.split_at(cursor);
-            div()
-                .flex()
-                .items_center()
-                .child(div().whitespace_nowrap().child(before.to_owned()))
-                .child(div().w(px(1.)).h(px(16.)).bg(rgb(ACCENT)))
-                .child(div().whitespace_nowrap().child(after.to_owned()))
-                .when(text.is_empty(), |this| {
-                    this.child(
-                        div()
-                            .text_color(rgb(MUTED))
-                            .whitespace_nowrap()
-                            .child(placeholder.to_owned()),
-                    )
-                })
-                .into_any_element()
+            chunks.push(
+                div()
+                    .whitespace_nowrap()
+                    .child(before.to_owned())
+                    .into_any_element(),
+            );
+            scroll_to = Some(chunks.len());
+            chunks.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .child(div().w(px(1.)).h(px(16.)).bg(rgb(ACCENT)))
+                    .when(text.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .text_color(rgb(MUTED))
+                                .whitespace_nowrap()
+                                .child(placeholder.to_owned()),
+                        )
+                    })
+                    .into_any_element(),
+            );
+            chunks.push(
+                div()
+                    .whitespace_nowrap()
+                    .child(after.to_owned())
+                    .into_any_element(),
+            );
         } else if text.is_empty() {
-            div()
-                .text_color(rgb(MUTED))
-                .whitespace_nowrap()
-                .child(placeholder.to_owned())
-                .into_any_element()
+            chunks.push(
+                div()
+                    .text_color(rgb(MUTED))
+                    .whitespace_nowrap()
+                    .child(placeholder.to_owned())
+                    .into_any_element(),
+            );
         } else {
-            div()
-                .whitespace_nowrap()
-                .child(text.to_owned())
-                .into_any_element()
-        };
+            chunks.push(
+                div()
+                    .whitespace_nowrap()
+                    .child(text.to_owned())
+                    .into_any_element(),
+            );
+        }
 
-        // Remembers where the text was drawn so clicks and drags can map x to a byte offset.
+        // Remembers where the text starts so clicks and drags can map x to a byte offset.
         let measure = {
             let measures = self.field_text.clone();
             let key = key.clone();
@@ -619,6 +660,7 @@ impl BedubApp {
             let target = target.clone();
             let key = key.clone();
             let measures = self.field_text.clone();
+            let scroll = scroll.clone();
             cx.listener(move |this: &mut Self, event: &MouseDownEvent, window, cx| {
                 window.focus(&this.focus, cx);
                 let was_focused = this.editing.as_ref() == Some(&target);
@@ -629,8 +671,14 @@ impl BedubApp {
                     }
                     other => this.editing = Some(other),
                 }
+                // an unfocused field is drawn unscrolled, so only a focused one is offset
+                let scroll_x = if was_focused {
+                    scroll.offset().x
+                } else {
+                    px(0.)
+                };
                 let index = measures.borrow().get(&key).map(|(line, bounds)| {
-                    line.closest_index_for_x(event.position.x - bounds.left())
+                    line.closest_index_for_x(event.position.x - bounds.left() - scroll_x)
                 });
                 let at = index.unwrap_or_else(|| this.buf().map(|b| b.len()).unwrap_or(0));
                 let at = this.buf().map(|b| clamp_boundary(b, at)).unwrap_or(0);
@@ -651,6 +699,7 @@ impl BedubApp {
             let target = target.clone();
             let key = key.clone();
             let measures = self.field_text.clone();
+            let scroll = scroll.clone();
             cx.listener(
                 move |this: &mut Self, event: &MouseMoveEvent, _window, cx| {
                     if !this.dragging || this.editing.as_ref() != Some(&target) {
@@ -660,8 +709,9 @@ impl BedubApp {
                         this.dragging = false;
                         return;
                     }
+                    let scroll_x = scroll.offset().x;
                     let Some(index) = measures.borrow().get(&key).map(|(line, bounds)| {
-                        line.closest_index_for_x(event.position.x - bounds.left())
+                        line.closest_index_for_x(event.position.x - bounds.left() - scroll_x)
                     }) else {
                         return;
                     };
@@ -673,6 +723,23 @@ impl BedubApp {
                 },
             )
         };
+
+        let mut viewport =
+            div()
+                .flex()
+                .items_center()
+                .flex_1()
+                .min_w(px(0.))
+                .id(ElementId::NamedChild(
+                    Arc::new(key.clone()),
+                    "scroll".into(),
+                ));
+        if let Some(index) = scroll_to {
+            // only the field being edited scrolls; the rest always show their start
+            scroll.scroll_to_item(index);
+            viewport = viewport.overflow_x_scroll().track_scroll(&scroll);
+        }
+        let viewport = viewport.children(chunks);
 
         div()
             .on_children_prepainted(measure)
@@ -698,7 +765,7 @@ impl BedubApp {
                 MouseButton::Left,
                 cx.listener(|this: &mut Self, _: &MouseUpEvent, _w, _cx| this.dragging = false),
             )
-            .child(content)
+            .child(viewport)
             .into_any_element()
     }
 
