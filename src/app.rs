@@ -1,7 +1,8 @@
 use gpui::{prelude::*, *};
+use std::path::PathBuf;
 
 use crate::{
-    project::{now_millis, visible_projects, Project, Sort, Store},
+    project::{now_millis, untitled_name, visible_projects, Project, Sort, Store},
     script,
 };
 
@@ -14,11 +15,14 @@ const LINE: u32 = 0x3c3c3c;
 const TEXT: u32 = 0xd4d4d4;
 const MUTED: u32 = 0x8a8a8a;
 const ACCENT: u32 = 0x0d99ff;
+const ERROR: u32 = 0xf14c4c;
+const SCRIM: u32 = 0x00000099;
 
 #[derive(Clone, PartialEq)]
 enum Editing {
     Search,
-    New,
+    NewName,
+    NewLocation,
     Rename(String),
     Line(usize),
 }
@@ -28,7 +32,11 @@ pub struct BedubApp {
     projects: Vec<Project>,
     sort: Sort,
     query: String,
+    new_open: bool,
     new_name: String,
+    new_location: String,
+    new_select_all: bool,
+    new_error: Option<String>,
     editing: Option<Editing>,
     rename_buf: String,
     cursor: usize,
@@ -51,7 +59,11 @@ impl BedubApp {
             store,
             sort: Sort::Modified,
             query: String::new(),
+            new_open: false,
             new_name: String::new(),
+            new_location: String::new(),
+            new_select_all: false,
+            new_error: None,
             editing: None,
             rename_buf: String::new(),
             cursor: 0,
@@ -73,10 +85,31 @@ impl BedubApp {
     fn buf(&mut self) -> Option<&mut String> {
         match self.editing.clone()? {
             Editing::Search => Some(&mut self.query),
-            Editing::New => Some(&mut self.new_name),
+            Editing::NewName => Some(&mut self.new_name),
+            Editing::NewLocation => Some(&mut self.new_location),
             Editing::Rename(_) => Some(&mut self.rename_buf),
             Editing::Line(_) => Some(&mut self.line_buf),
         }
+    }
+
+    /// Opens the New Project dialog with a fresh default name, selected so typing replaces it.
+    fn open_new_project(&mut self) {
+        self.new_name = untitled_name(&self.projects);
+        self.new_location = self.store.default_location().display().to_string();
+        self.new_select_all = true;
+        self.new_open = true;
+        self.new_error = None;
+        self.cursor = self.new_name.len();
+        self.editing = Some(Editing::NewName);
+    }
+
+    fn close_new_project(&mut self) {
+        self.new_open = false;
+        self.new_error = None;
+        self.new_select_all = false;
+        self.new_name.clear();
+        self.new_location.clear();
+        self.editing = None;
     }
 
     fn create_project(&mut self) {
@@ -84,14 +117,15 @@ impl BedubApp {
         if name.is_empty() {
             return;
         }
-        match self.store.create(&name) {
+        let location = PathBuf::from(self.new_location.trim());
+        match self.store.create(&name, &location) {
             Ok(project) => {
                 self.projects.push(project);
-                self.new_name.clear();
+                self.close_new_project();
                 self.cursor = 0;
                 self.error = None;
             }
-            Err(e) => self.error = Some(e),
+            Err(e) => self.new_error = Some(e),
         }
     }
 
@@ -129,6 +163,15 @@ impl BedubApp {
         self.line_buf = self.lines.get(index).cloned().unwrap_or_default();
         self.cursor = self.line_buf.len();
         self.editing = Some(Editing::Line(index));
+    }
+
+    /// Clicking outside a field ends editing; a Script line keeps what was typed.
+    fn unfocus(&mut self) {
+        if self.editing_line().is_some() {
+            self.commit_line();
+        } else {
+            self.editing = None;
+        }
     }
 
     /// The index of the Script line being typed into, if any.
@@ -185,10 +228,41 @@ impl BedubApp {
 
     /// Esc keeps what was typed in a Script line; in the Browser fields it still abandons.
     fn escape(&mut self) {
+        if self.new_open {
+            self.close_new_project();
+            return;
+        }
         if self.editing_line().is_some() {
             self.commit_line();
         } else {
             self.editing = None;
+        }
+    }
+
+    /// Tab in the New Project dialog swaps name and location; elsewhere it steps between lines.
+    fn tab(&mut self, back: bool) {
+        if matches!(
+            self.editing,
+            Some(Editing::NewName) | Some(Editing::NewLocation)
+        ) {
+            self.editing = Some(if matches!(self.editing, Some(Editing::NewName)) {
+                Editing::NewLocation
+            } else {
+                Editing::NewName
+            });
+            self.cursor = self.buf().map(|b| b.len()).unwrap_or(0);
+            self.new_select_all = false;
+        } else {
+            self.step_line(if back { -1 } else { 1 });
+        }
+    }
+
+    /// Typing over the selected default name replaces all of it, like a text selection.
+    fn drop_selection(&mut self) {
+        if self.new_select_all && matches!(self.editing, Some(Editing::NewName)) {
+            self.new_select_all = false;
+            self.new_name.clear();
+            self.cursor = 0;
         }
     }
 
@@ -254,8 +328,14 @@ impl BedubApp {
                         self.paste(&text);
                     }
                 }
-                // shortcut: ctrl+a puts the caret at the end, no selection support yet
-                "a" => self.cursor = self.buf().map(|b| b.len()).unwrap_or(0),
+                // shortcut: ctrl+a selects the default name, or puts the caret at the end elsewhere
+                "a" => {
+                    if matches!(self.editing, Some(Editing::NewName)) {
+                        self.new_select_all = true;
+                    } else {
+                        self.cursor = self.buf().map(|b| b.len()).unwrap_or(0);
+                    }
+                }
                 _ => return,
             }
             cx.notify();
@@ -268,13 +348,19 @@ impl BedubApp {
         match ks.key.as_str() {
             "escape" => self.escape(),
             "enter" => self.enter(),
-            "tab" => self.step_line(if mods.shift { -1 } else { 1 }),
+            "tab" => self.tab(mods.shift),
             "backspace" => self.backspace(),
             "delete" => self.delete_forward(),
             "left" => self.move_cursor(-1),
             "right" => self.move_cursor(1),
-            "home" => self.cursor = 0,
-            "end" => self.cursor = self.buf().map(|b| b.len()).unwrap_or(0),
+            "home" => {
+                self.new_select_all = false;
+                self.cursor = 0;
+            }
+            "end" => {
+                self.new_select_all = false;
+                self.cursor = self.buf().map(|b| b.len()).unwrap_or(0);
+            }
             _ => {
                 if let Some(ch) = ks.key_char.as_ref() {
                     if !ch.chars().any(char::is_control) {
@@ -288,6 +374,7 @@ impl BedubApp {
     }
 
     fn insert(&mut self, text: &str) {
+        self.drop_selection();
         let cursor = self.cursor;
         let mut next = None;
         if let Some(buf) = self.buf() {
@@ -301,6 +388,7 @@ impl BedubApp {
     }
 
     fn backspace(&mut self) {
+        self.drop_selection();
         if let Some(index) = self.editing_line() {
             if self.cursor == 0 && self.line_buf.trim().is_empty() && index < self.lines.len() {
                 script::set_line(&mut self.lines, index, "");
@@ -328,6 +416,7 @@ impl BedubApp {
     }
 
     fn delete_forward(&mut self) {
+        self.drop_selection();
         let cursor = self.cursor;
         if let Some(buf) = self.buf() {
             let at = clamp_boundary(buf, cursor);
@@ -339,6 +428,7 @@ impl BedubApp {
     }
 
     fn move_cursor(&mut self, dir: isize) {
+        self.new_select_all = false;
         let cursor = self.cursor;
         if let Some(buf) = self.buf() {
             let at = clamp_boundary(buf, cursor);
@@ -352,7 +442,7 @@ impl BedubApp {
 
     fn commit(&mut self) {
         match self.editing.clone() {
-            Some(Editing::New) => self.create_project(),
+            Some(Editing::NewName) | Some(Editing::NewLocation) => self.create_project(),
             Some(Editing::Rename(id)) => {
                 let name = self.rename_buf.trim().to_owned();
                 if !name.is_empty() {
@@ -378,12 +468,21 @@ impl BedubApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let focused = self.editing.as_ref() == Some(&target);
+        let selected = focused && self.new_select_all && matches!(&target, Editing::NewName);
         let cursor = if focused {
             clamp_boundary(text, self.cursor)
         } else {
             text.len()
         };
-        let content = if focused {
+        let content = if selected {
+            div()
+                .rounded_sm()
+                .bg(rgb(ACCENT))
+                .text_color(rgb(0xffffff))
+                .whitespace_nowrap()
+                .child(text.to_owned())
+                .into_any_element()
+        } else if focused {
             let (before, after) = text.split_at(cursor);
             div()
                 .flex()
@@ -424,11 +523,14 @@ impl BedubApp {
                     }
                     other => {
                         this.editing = Some(other);
+                        this.new_select_all = false;
                         // shortcut: clicking puts the caret at the end, no click-to-position yet
                         this.cursor = this.buf().map(|b| b.len()).unwrap_or(0);
                     }
                 }
                 cx.notify();
+                // this click is on the field, so it must not also count as a click outside
+                cx.stop_propagation();
             })
         };
 
@@ -492,7 +594,7 @@ impl BedubApp {
                 MouseButton::Left,
                 cx.listener(|this: &mut Self, _: &MouseDownEvent, window, cx| {
                     window.focus(&this.focus, cx);
-                    this.create_project();
+                    this.open_new_project();
                     cx.notify();
                 }),
             )
@@ -514,22 +616,9 @@ impl BedubApp {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("Bedub"),
             )
-            .child(
-                div()
-                    .mt_3()
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .child("NEW PROJECT"),
-            )
-            .child(self.field("new-name", Editing::New, &self.new_name, "Project name", cx))
             .child(create)
             .child(div().my_2().h(px(1.)).w_full().bg(rgb(LINE)))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .child("PROJECTS"),
-            )
+            .child(div().text_xs().text_color(rgb(MUTED)).child("PROJECTS"))
             .child(self.field("search", Editing::Search, &self.query, "Search names", cx))
             .child(
                 div()
@@ -539,7 +628,7 @@ impl BedubApp {
                     .child(self.sort_pill("Name A-Z", Sort::Name, cx)),
             )
             .when_some(self.error.clone(), |this, error| {
-                this.child(div().text_xs().text_color(rgb(0xf14c4c)).child(error))
+                this.child(div().text_xs().text_color(rgb(ERROR)).child(error))
             })
             .into_any_element()
     }
@@ -591,20 +680,17 @@ impl BedubApp {
                 .bg(rgb(0xc42b1c))
                 .text_color(rgb(0xffffff))
                 .cursor_pointer()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    {
-                        let id = id.clone();
-                        cx.listener(move |this: &mut Self, _: &MouseDownEvent, _w, cx| {
-                            if let Err(e) = this.store.delete(&id) {
-                                this.error = Some(e);
-                            }
-                            this.confirm_delete = None;
-                            this.reload();
-                            cx.notify();
-                        })
-                    },
-                )
+                .on_mouse_down(MouseButton::Left, {
+                    let id = id.clone();
+                    cx.listener(move |this: &mut Self, _: &MouseDownEvent, _w, cx| {
+                        if let Err(e) = this.store.delete(&id) {
+                            this.error = Some(e);
+                        }
+                        this.confirm_delete = None;
+                        this.reload();
+                        cx.notify();
+                    })
+                })
                 .child("Delete");
             div()
                 .flex()
@@ -638,24 +724,21 @@ impl BedubApp {
             .bg(rgb(CARD))
             .cursor_pointer()
             .hover(|s| s.bg(rgb(CARD_HOVER)))
-            .on_mouse_down(
-                MouseButton::Left,
-                {
-                    let id = id.clone();
-                    cx.listener(move |this: &mut Self, _: &MouseDownEvent, window, cx| {
-                        let alive = this.projects.iter().any(|p| p.id == id);
-                        if !alive || this.confirm_delete.is_some() {
-                            return;
-                        }
-                        if matches!(&this.editing, Some(Editing::Rename(r)) if *r == id) {
-                            return;
-                        }
-                        window.focus(&this.focus, cx);
-                        this.open_project(&id);
-                        cx.notify();
-                    })
-                },
-            )
+            .on_mouse_down(MouseButton::Left, {
+                let id = id.clone();
+                cx.listener(move |this: &mut Self, _: &MouseDownEvent, window, cx| {
+                    let alive = this.projects.iter().any(|p| p.id == id);
+                    if !alive || this.confirm_delete.is_some() {
+                        return;
+                    }
+                    if matches!(&this.editing, Some(Editing::Rename(r)) if *r == id) {
+                        return;
+                    }
+                    window.focus(&this.focus, cx);
+                    this.open_project(&id);
+                    cx.notify();
+                })
+            })
             .on_mouse_down(MouseButton::Right, {
                 let id = id.clone();
                 cx.listener(move |this: &mut Self, event: &MouseDownEvent, _w, cx| {
@@ -711,6 +794,172 @@ impl BedubApp {
             .into_any_element()
     }
 
+    fn new_project_dialog(&self, cx: &mut Context<Self>) -> AnyElement {
+        let can_create = !self.new_name.trim().is_empty();
+
+        let browse = cx.listener(|_: &mut Self, _: &MouseDownEvent, window, cx| {
+            let paths = cx.prompt_for_paths(PathPromptOptions {
+                files: false,
+                directories: true,
+                multiple: false,
+                prompt: Some("Choose project folder".into()),
+            });
+            let this = cx.entity().downgrade();
+            window
+                .spawn(cx, async move |cx| {
+                    let Ok(Ok(Some(mut paths))) = paths.await else {
+                        return;
+                    };
+                    let Some(path) = paths.pop() else {
+                        return;
+                    };
+                    let _ = this.update(cx, |this, cx| {
+                        this.new_location = path.display().to_string();
+                        this.cursor = this.new_location.len();
+                        cx.notify();
+                    });
+                })
+                .detach();
+            cx.stop_propagation();
+        });
+
+        let label = |text: &'static str| div().mt_4().text_xs().text_color(rgb(MUTED)).child(text);
+
+        let cancel = div()
+            .id("new-cancel")
+            .px_3()
+            .py_1()
+            .rounded_md()
+            .bg(rgb(LINE))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(CARD_HOVER)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this: &mut Self, _: &MouseDownEvent, _w, cx| {
+                    this.close_new_project();
+                    cx.notify();
+                }),
+            )
+            .child("Cancel");
+
+        let create = div()
+            .id("new-create")
+            .px_3()
+            .py_1()
+            .rounded_md()
+            .bg(rgb(if can_create { ACCENT } else { LINE }))
+            .text_color(rgb(0xffffff))
+            .when(can_create, |this| this.cursor_pointer())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this: &mut Self, _: &MouseDownEvent, _w, cx| {
+                    this.create_project();
+                    cx.notify();
+                }),
+            )
+            .child("Create");
+
+        div()
+            .id("new-scrim")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(SCRIM))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this: &mut Self, _: &MouseDownEvent, _w, cx| {
+                    this.close_new_project();
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("new-dialog")
+                    .w(px(460.))
+                    .p_5()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(LINE))
+                    .bg(rgb(PANEL))
+                    .shadow_md()
+                    .occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_: &mut Self, _: &MouseDownEvent, _w, cx| {
+                            cx.stop_propagation()
+                        }),
+                    )
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("New Project"),
+                    )
+                    .child(label("NAME"))
+                    .child(div().mt_1().child(self.field(
+                        "new-name",
+                        Editing::NewName,
+                        &self.new_name,
+                        "Project name",
+                        cx,
+                    )))
+                    .child(label("LOCATION"))
+                    .child(
+                        div()
+                            .mt_1()
+                            .flex()
+                            .gap_2()
+                            .child(div().flex_1().child(self.field(
+                                "new-location",
+                                Editing::NewLocation,
+                                &self.new_location,
+                                "Folder",
+                                cx,
+                            )))
+                            .child(
+                                div()
+                                    .id("new-browse")
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .h(px(30.))
+                                    .px_3()
+                                    .rounded_md()
+                                    .bg(rgb(FIELD_BG))
+                                    .border_1()
+                                    .border_color(rgb(LINE))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(CARD_HOVER)))
+                                    .on_mouse_down(MouseButton::Left, browse)
+                                    .child("Browse\u{2026}"),
+                            ),
+                    )
+                    .when_some(self.new_error.clone(), |this, error| {
+                        this.child(
+                            div()
+                                .mt_3()
+                                .text_xs()
+                                .text_color(rgb(ERROR))
+                                .child(error),
+                        )
+                    })
+                    .child(
+                        div()
+                            .mt_5()
+                            .flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(cancel)
+                            .child(create),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn context_menu(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (project_id, point) = self.menu.clone()?;
         self.projects.iter().find(|p| p.id == project_id)?;
@@ -730,6 +979,8 @@ impl BedubApp {
                 }
                 this.menu = None;
                 cx.notify();
+                // the field this opens must survive the click that opened it
+                cx.stop_propagation();
             })
         };
         let delete = {
@@ -779,10 +1030,12 @@ impl BedubApp {
                         .bg(rgb(PANEL))
                         .shadow_md()
                         .occlude()
-                        .child(item("menu-rename", "Rename").on_mouse_down(MouseButton::Left, rename))
+                        .child(
+                            item("menu-rename", "Rename").on_mouse_down(MouseButton::Left, rename),
+                        )
                         .child(
                             item("menu-delete", "Delete")
-                                .text_color(rgb(0xf14c4c))
+                                .text_color(rgb(ERROR))
                                 .on_mouse_down(MouseButton::Left, delete),
                         ),
                 )
@@ -823,6 +1076,7 @@ impl BedubApp {
                             this.commit_line();
                             this.focus_line(index);
                             cx.notify();
+                            cx.stop_propagation();
                         }),
                     )
                     .child(format!("{}", index + 1)),
@@ -896,7 +1150,7 @@ impl BedubApp {
                     )
                     .child(div().flex_1())
                     .when_some(self.error.clone(), |this, error| {
-                        this.child(div().text_xs().text_color(rgb(0xf14c4c)).child(error))
+                        this.child(div().text_xs().text_color(rgb(ERROR)).child(error))
                     }),
             )
             .child(
@@ -926,6 +1180,8 @@ impl Render for BedubApp {
                 MouseButton::Left,
                 cx.listener(|this: &mut Self, _: &MouseDownEvent, window, cx| {
                     window.focus(&this.focus, cx);
+                    this.unfocus();
+                    cx.notify();
                 }),
             )
             .flex()
@@ -937,6 +1193,9 @@ impl Render for BedubApp {
         root = root.child(self.rail(cx)).child(self.main_area(cx));
         if let Some(menu) = self.context_menu(window, cx) {
             root = root.child(menu);
+        }
+        if self.new_open {
+            root = root.child(self.new_project_dialog(cx));
         }
         root.into_any_element()
     }
