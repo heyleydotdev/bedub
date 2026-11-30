@@ -1,5 +1,9 @@
 use gpui::{prelude::*, *};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::ops::Range;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use crate::{
     project::{now_millis, untitled_name, visible_projects, Project, Sort, Store},
@@ -35,7 +39,9 @@ pub struct BedubApp {
     new_open: bool,
     new_name: String,
     new_location: String,
-    new_select_all: bool,
+    sel_anchor: Option<usize>,
+    dragging: bool,
+    field_text: Rc<RefCell<HashMap<ElementId, (ShapedLine, Bounds<Pixels>)>>>,
     new_error: Option<String>,
     editing: Option<Editing>,
     rename_buf: String,
@@ -62,7 +68,9 @@ impl BedubApp {
             new_open: false,
             new_name: String::new(),
             new_location: String::new(),
-            new_select_all: false,
+            sel_anchor: None,
+            dragging: false,
+            field_text: Rc::new(RefCell::new(HashMap::new())),
             new_error: None,
             editing: None,
             rename_buf: String::new(),
@@ -96,17 +104,18 @@ impl BedubApp {
     fn open_new_project(&mut self) {
         self.new_name = untitled_name(&self.projects);
         self.new_location = self.store.default_location().display().to_string();
-        self.new_select_all = true;
         self.new_open = true;
         self.new_error = None;
         self.cursor = self.new_name.len();
+        self.sel_anchor = Some(0);
         self.editing = Some(Editing::NewName);
     }
 
     fn close_new_project(&mut self) {
         self.new_open = false;
         self.new_error = None;
-        self.new_select_all = false;
+        self.sel_anchor = None;
+        self.dragging = false;
         self.new_name.clear();
         self.new_location.clear();
         self.editing = None;
@@ -251,19 +260,35 @@ impl BedubApp {
                 Editing::NewName
             });
             self.cursor = self.buf().map(|b| b.len()).unwrap_or(0);
-            self.new_select_all = false;
+            self.sel_anchor = None;
         } else {
             self.step_line(if back { -1 } else { 1 });
         }
     }
 
-    /// Typing over the selected default name replaces all of it, like a text selection.
-    fn drop_selection(&mut self) {
-        if self.new_select_all && matches!(self.editing, Some(Editing::NewName)) {
-            self.new_select_all = false;
-            self.new_name.clear();
-            self.cursor = 0;
+    /// The selected byte range, empty when nothing is selected.
+    fn selection(&self) -> Range<usize> {
+        let Some(anchor) = self.sel_anchor else {
+            return self.cursor..self.cursor;
+        };
+        self.cursor.min(anchor)..self.cursor.max(anchor)
+    }
+
+    /// Removes the selected text, leaving the caret where it started.
+    fn delete_selection(&mut self) {
+        let range = self.selection();
+        self.sel_anchor = None;
+        if range.is_empty() {
+            return;
         }
+        let (start, end) = self
+            .buf()
+            .map(|b| (clamp_boundary(b, range.start), clamp_boundary(b, range.end)))
+            .unwrap_or((0, 0));
+        if let Some(buf) = self.buf() {
+            buf.replace_range(start..end, "");
+        }
+        self.cursor = start;
     }
 
     /// Tab / Shift-Tab: leave the current line and edit the next or previous one.
@@ -328,13 +353,31 @@ impl BedubApp {
                         self.paste(&text);
                     }
                 }
-                // shortcut: ctrl+a selects the default name, or puts the caret at the end elsewhere
+                // shortcut: ctrl+a selects the whole field, caret at the end
                 "a" => {
-                    if matches!(self.editing, Some(Editing::NewName)) {
-                        self.new_select_all = true;
-                    } else {
-                        self.cursor = self.buf().map(|b| b.len()).unwrap_or(0);
+                    self.sel_anchor = Some(0);
+                    self.cursor = self.buf().map(|b| b.len()).unwrap_or(0);
+                }
+                "c" => {
+                    let range = self.selection();
+                    if let Some(buf) = self.buf() {
+                        if !range.is_empty() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                buf[range.clone()].to_owned(),
+                            ));
+                        }
                     }
+                }
+                "x" => {
+                    let range = self.selection();
+                    if let Some(buf) = self.buf() {
+                        if !range.is_empty() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                buf[range.clone()].to_owned(),
+                            ));
+                        }
+                    }
+                    self.delete_selection();
                 }
                 _ => return,
             }
@@ -351,15 +394,12 @@ impl BedubApp {
             "tab" => self.tab(mods.shift),
             "backspace" => self.backspace(),
             "delete" => self.delete_forward(),
-            "left" => self.move_cursor(-1),
-            "right" => self.move_cursor(1),
-            "home" => {
-                self.new_select_all = false;
-                self.cursor = 0;
-            }
+            "left" => self.move_cursor(-1, mods.shift),
+            "right" => self.move_cursor(1, mods.shift),
+            "home" => self.move_to(0, mods.shift),
             "end" => {
-                self.new_select_all = false;
-                self.cursor = self.buf().map(|b| b.len()).unwrap_or(0);
+                let end = self.buf().map(|b| b.len()).unwrap_or(0);
+                self.move_to(end, mods.shift);
             }
             _ => {
                 if let Some(ch) = ks.key_char.as_ref() {
@@ -374,7 +414,7 @@ impl BedubApp {
     }
 
     fn insert(&mut self, text: &str) {
-        self.drop_selection();
+        self.delete_selection();
         let cursor = self.cursor;
         let mut next = None;
         if let Some(buf) = self.buf() {
@@ -388,7 +428,10 @@ impl BedubApp {
     }
 
     fn backspace(&mut self) {
-        self.drop_selection();
+        if !self.selection().is_empty() {
+            self.delete_selection();
+            return;
+        }
         if let Some(index) = self.editing_line() {
             if self.cursor == 0 && self.line_buf.trim().is_empty() && index < self.lines.len() {
                 script::set_line(&mut self.lines, index, "");
@@ -416,7 +459,10 @@ impl BedubApp {
     }
 
     fn delete_forward(&mut self) {
-        self.drop_selection();
+        if !self.selection().is_empty() {
+            self.delete_selection();
+            return;
+        }
         let cursor = self.cursor;
         if let Some(buf) = self.buf() {
             let at = clamp_boundary(buf, cursor);
@@ -427,17 +473,33 @@ impl BedubApp {
         }
     }
 
-    fn move_cursor(&mut self, dir: isize) {
-        self.new_select_all = false;
+    fn move_cursor(&mut self, dir: isize, extend: bool) {
         let cursor = self.cursor;
-        if let Some(buf) = self.buf() {
-            let at = clamp_boundary(buf, cursor);
-            self.cursor = if dir < 0 {
-                prev_boundary(buf, at)
-            } else {
-                next_boundary(buf, at)
-            };
+        let to = self
+            .buf()
+            .map(|buf| {
+                let at = clamp_boundary(buf, cursor);
+                if dir < 0 {
+                    prev_boundary(buf, at)
+                } else {
+                    next_boundary(buf, at)
+                }
+            })
+            .unwrap_or(0);
+        self.move_to(to, extend);
+    }
+
+    /// Moves the caret, growing the selection when `extend` is set.
+    fn move_to(&mut self, offset: usize, extend: bool) {
+        if extend {
+            if self.sel_anchor.is_none() {
+                self.sel_anchor = Some(self.cursor);
+            }
+        } else {
+            self.sel_anchor = None;
         }
+        let at = self.buf().map(|b| clamp_boundary(b, offset)).unwrap_or(0);
+        self.cursor = at;
     }
 
     fn commit(&mut self) {
@@ -467,20 +529,30 @@ impl BedubApp {
         placeholder: &str,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let key: ElementId = id.into();
         let focused = self.editing.as_ref() == Some(&target);
-        let selected = focused && self.new_select_all && matches!(&target, Editing::NewName);
+        let selection = if focused { self.selection() } else { 0..0 };
         let cursor = if focused {
             clamp_boundary(text, self.cursor)
         } else {
             text.len()
         };
-        let content = if selected {
+        let content = if focused && !selection.is_empty() {
+            let start = clamp_boundary(text, selection.start);
+            let end = clamp_boundary(text, selection.end);
             div()
-                .rounded_sm()
-                .bg(rgb(ACCENT))
-                .text_color(rgb(0xffffff))
+                .flex()
+                .items_center()
                 .whitespace_nowrap()
-                .child(text.to_owned())
+                .child(div().whitespace_nowrap().child(text[..start].to_owned()))
+                .child(
+                    div()
+                        .bg(rgb(ACCENT))
+                        .text_color(rgb(0xffffff))
+                        .whitespace_nowrap()
+                        .child(text[start..end].to_owned()),
+                )
+                .child(div().whitespace_nowrap().child(text[end..].to_owned()))
                 .into_any_element()
         } else if focused {
             let (before, after) = text.split_at(cursor);
@@ -512,30 +584,99 @@ impl BedubApp {
                 .into_any_element()
         };
 
+        // Remembers where the text was drawn so clicks and drags can map x to a byte offset.
+        let measure = {
+            let measures = self.field_text.clone();
+            let key = key.clone();
+            let text = text.to_owned();
+            move |bounds: Vec<Bounds<Pixels>>, window: &mut Window, _cx: &mut App| {
+                let Some(bounds) = bounds.first().copied() else {
+                    return;
+                };
+                let style = window.text_style();
+                let font_size = style.font_size.to_pixels(window.rem_size());
+                let runs = if text.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![TextRun {
+                        len: text.len(),
+                        font: style.font(),
+                        color: style.color,
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    }]
+                };
+                let line =
+                    window
+                        .text_system()
+                        .shape_line(text.clone().into(), font_size, &runs, None);
+                measures.borrow_mut().insert(key.clone(), (line, bounds));
+            }
+        };
+
         let on_click = {
             let target = target.clone();
-            cx.listener(move |this: &mut Self, _: &MouseDownEvent, window, cx| {
+            let key = key.clone();
+            let measures = self.field_text.clone();
+            cx.listener(move |this: &mut Self, event: &MouseDownEvent, window, cx| {
                 window.focus(&this.focus, cx);
+                let was_focused = this.editing.as_ref() == Some(&target);
                 match target.clone() {
                     Editing::Line(index) => {
                         this.commit_line();
                         this.focus_line(index);
                     }
-                    other => {
-                        this.editing = Some(other);
-                        this.new_select_all = false;
-                        // shortcut: clicking puts the caret at the end, no click-to-position yet
-                        this.cursor = this.buf().map(|b| b.len()).unwrap_or(0);
-                    }
+                    other => this.editing = Some(other),
                 }
+                let index = measures.borrow().get(&key).map(|(line, bounds)| {
+                    line.closest_index_for_x(event.position.x - bounds.left())
+                });
+                let at = index.unwrap_or_else(|| this.buf().map(|b| b.len()).unwrap_or(0));
+                let at = this.buf().map(|b| clamp_boundary(b, at)).unwrap_or(0);
+                this.sel_anchor = if event.modifiers.shift && was_focused {
+                    this.sel_anchor.or(Some(at))
+                } else {
+                    Some(at)
+                };
+                this.cursor = at;
+                this.dragging = true;
                 cx.notify();
                 // this click is on the field, so it must not also count as a click outside
                 cx.stop_propagation();
             })
         };
 
+        let on_move = {
+            let target = target.clone();
+            let key = key.clone();
+            let measures = self.field_text.clone();
+            cx.listener(
+                move |this: &mut Self, event: &MouseMoveEvent, _window, cx| {
+                    if !this.dragging || this.editing.as_ref() != Some(&target) {
+                        return;
+                    }
+                    if event.pressed_button != Some(MouseButton::Left) {
+                        this.dragging = false;
+                        return;
+                    }
+                    let Some(index) = measures.borrow().get(&key).map(|(line, bounds)| {
+                        line.closest_index_for_x(event.position.x - bounds.left())
+                    }) else {
+                        return;
+                    };
+                    let at = this.buf().map(|b| clamp_boundary(b, index)).unwrap_or(0);
+                    if at != this.cursor {
+                        this.cursor = at;
+                        cx.notify();
+                    }
+                },
+            )
+        };
+
         div()
-            .id(id)
+            .on_children_prepainted(measure)
+            .id(key)
             .w_full()
             .flex()
             .items_center()
@@ -548,6 +689,15 @@ impl BedubApp {
             .border_color(rgb(if focused { ACCENT } else { LINE }))
             .cursor_text()
             .on_mouse_down(MouseButton::Left, on_click)
+            .on_mouse_move(on_move)
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this: &mut Self, _: &MouseUpEvent, _w, _cx| this.dragging = false),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this: &mut Self, _: &MouseUpEvent, _w, _cx| this.dragging = false),
+            )
             .child(content)
             .into_any_element()
     }
@@ -913,7 +1063,7 @@ impl BedubApp {
                             .mt_1()
                             .flex()
                             .gap_2()
-                            .child(div().flex_1().child(self.field(
+                            .child(div().flex_1().min_w(px(0.)).child(self.field(
                                 "new-location",
                                 Editing::NewLocation,
                                 &self.new_location,
