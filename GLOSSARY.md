@@ -16,6 +16,10 @@ _Avoid_: Home screen, start screen, dashboard, launcher
 The human-readable label shown in the Project Browser. Freely editable and not an identifier; two projects may share one.
 _Avoid_: Title, filename
 
+**Project location**:
+The folder the user chose to hold a Project's files. Projects from every location are listed together in the Project Browser.
+_Avoid_: Path, directory, save location
+
 **Script**:
 A Project's material to be dubbed, as an ordered list of lines. Written in the Editor and saved into the Project.
 _Avoid_: Text, document, transcript

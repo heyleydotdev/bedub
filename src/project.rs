@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     fs,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
@@ -36,11 +37,7 @@ pub enum Sort {
 }
 
 /// The Projects to show, in order: case-insensitive substring match on the name, then sorted.
-pub fn visible_projects<'a>(
-    projects: &'a [Project],
-    query: &str,
-    sort: Sort,
-) -> Vec<&'a Project> {
+pub fn visible_projects<'a>(projects: &'a [Project], query: &str, sort: Sort) -> Vec<&'a Project> {
     let query = query.to_lowercase();
     let mut visible: Vec<&Project> = projects
         .iter()
@@ -69,9 +66,30 @@ pub fn now_millis() -> u64 {
         .unwrap_or(0)
 }
 
-/// One folder per project under the app-data dir, each holding `project.json`.
+/// The next default Project name: one past the highest `Untitled N` in use.
+pub fn untitled_name(projects: &[Project]) -> String {
+    let highest = projects
+        .iter()
+        .filter_map(|p| {
+            p.name
+                .trim()
+                .to_lowercase()
+                .strip_prefix("untitled ")?
+                .trim()
+                .parse::<u32>()
+                .ok()
+        })
+        .max()
+        .unwrap_or(0);
+    format!("Untitled {}", highest + 1)
+}
+
+/// One folder per project, each holding `project.json`. Projects live in the default
+/// app-data root unless the user picked another location at creation; those locations are
+/// remembered in a small index so the Browser lists everything together.
 pub struct Store {
     root: PathBuf,
+    locations_file: PathBuf,
 }
 
 impl Store {
@@ -82,79 +100,159 @@ impl Store {
             .unwrap_or_else(|| PathBuf::from("."));
         Self {
             root: base.join("Bedub").join("projects"),
+            locations_file: base.join("Bedub").join("locations.json"),
         }
     }
 
     #[cfg(test)]
     pub fn at(root: PathBuf) -> Self {
-        Self { root }
+        Self {
+            locations_file: root.join("locations.json"),
+            root,
+        }
     }
 
-    fn file(&self, id: &str) -> PathBuf {
-        self.root.join(id).join("project.json")
+    /// The folder the New Project dialog offers by default.
+    pub fn default_location(&self) -> &Path {
+        &self.root
     }
 
     pub fn list(&self) -> Vec<Project> {
-        let Ok(entries) = fs::read_dir(&self.root) else {
-            return Vec::new();
-        };
-        entries
-            .filter_map(|entry| fs::read_to_string(entry.ok()?.path().join("project.json")).ok())
-            .filter_map(|json| serde_json::from_str(&json).ok())
-            .collect()
+        let mut seen = HashSet::new();
+        let mut projects = Vec::new();
+        for location in self.known_locations() {
+            let Ok(entries) = fs::read_dir(&location) else {
+                continue;
+            };
+            for folder in entries.flatten().map(|entry| entry.path()) {
+                let key = fs::canonicalize(&folder).unwrap_or_else(|_| folder.clone());
+                if seen.insert(key) {
+                    if let Some(project) = read(&folder.join("project.json")) {
+                        projects.push(project);
+                    }
+                }
+            }
+        }
+        projects
     }
 
-    pub fn create(&self, name: &str) -> Result<Project, String> {
-        let now = now_millis();
+    /// Writes a new Project into `location`, creating the app's default folder if needed.
+    pub fn create(&self, name: &str, location: &Path) -> Result<Project, String> {
+        self.create_at(name, location, now_millis())
+    }
+
+    fn create_at(&self, name: &str, location: &Path, now: u64) -> Result<Project, String> {
+        if !location.is_absolute() {
+            return Err("Location must be an absolute path.".to_owned());
+        }
+        // the default folder belongs to the app, so first run creates it
+        if same_path(location, &self.root) {
+            fs::create_dir_all(location).map_err(|e| e.to_string())?;
+        }
+        if !location.is_dir() {
+            return Err("Location is not an existing folder.".to_owned());
+        }
+        self.register(location)?;
+        let mut id = now;
+        // ids come from the clock, so two creations in one millisecond must not share a folder
+        while self.folder(&id.to_string()).is_ok() || location.join(id.to_string()).exists() {
+            id += 1;
+        }
         let project = Project {
-            id: now.to_string(),
+            id: id.to_string(),
             name: name.to_owned(),
             created_at: now,
             updated_at: now,
             script: Vec::new(),
         };
-        self.save(&project)?;
+        self.save(&project, &location.join(&project.id))?;
         Ok(project)
     }
 
     pub fn rename(&self, id: &str, name: &str) -> Result<(), String> {
+        let folder = self.folder(id)?;
         let mut project = self.get(id)?;
         project.name = name.to_owned();
         project.updated_at = now_millis();
-        self.save(&project)
+        self.save(&project, &folder)
     }
 
     /// Marks the project as opened now.
     pub fn touch(&self, id: &str) -> Result<Project, String> {
+        let folder = self.folder(id)?;
         let mut project = self.get(id)?;
         project.updated_at = now_millis();
-        self.save(&project)?;
+        self.save(&project, &folder)?;
         Ok(project)
     }
 
     /// Replaces the project's Script and marks it modified.
     pub fn save_script(&self, id: &str, script: &[String]) -> Result<Project, String> {
+        let folder = self.folder(id)?;
         let mut project = self.get(id)?;
         project.script = script.to_vec();
         project.updated_at = now_millis();
-        self.save(&project)?;
+        self.save(&project, &folder)?;
         Ok(project)
     }
 
     pub fn delete(&self, id: &str) -> Result<(), String> {
-        fs::remove_dir_all(self.root.join(id)).map_err(|e| e.to_string())
+        fs::remove_dir_all(self.folder(id)?).map_err(|e| e.to_string())
+    }
+
+    /// The folder holding the project with `id`, searched across every known location.
+    fn folder(&self, id: &str) -> Result<PathBuf, String> {
+        self.known_locations()
+            .map(|location| location.join(id))
+            .find(|folder| folder.join("project.json").is_file())
+            .ok_or_else(|| format!("project {id} not found"))
     }
 
     fn get(&self, id: &str) -> Result<Project, String> {
-        read(&self.file(id)).ok_or_else(|| format!("project {id} not found"))
+        read(&self.folder(id)?.join("project.json"))
+            .ok_or_else(|| format!("project {id} not found"))
     }
 
-    fn save(&self, project: &Project) -> Result<(), String> {
-        let path = self.file(&project.id);
-        fs::create_dir_all(path.parent().expect("project path has a parent"))
-            .map_err(|e| e.to_string())?;
+    /// Remembers non-default locations so `list` finds their projects after a restart.
+    fn register(&self, location: &Path) -> Result<(), String> {
+        if same_path(location, &self.root) {
+            return Ok(());
+        }
+        let mut locations = self.locations();
+        if locations.iter().any(|known| same_path(known, location)) {
+            return Ok(());
+        }
+        locations.push(location.to_path_buf());
+        let json = serde_json::to_string_pretty(&locations).map_err(|e| e.to_string())?;
+        if let Some(parent) = self.locations_file.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        fs::write(&self.locations_file, json).map_err(|e| e.to_string())
+    }
+
+    /// The default root plus every location the user has chosen.
+    fn known_locations(&self) -> impl Iterator<Item = PathBuf> {
+        std::iter::once(self.root.clone()).chain(self.locations())
+    }
+
+    fn locations(&self) -> Vec<PathBuf> {
+        fs::read_to_string(&self.locations_file)
+            .ok()
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(&self, project: &Project, folder: &Path) -> Result<(), String> {
+        fs::create_dir_all(folder).map_err(|e| e.to_string())?;
         let json = serde_json::to_string_pretty(project).map_err(|e| e.to_string())?;
-        fs::write(path, json).map_err(|e| e.to_string())
+        fs::write(folder.join("project.json"), json).map_err(|e| e.to_string())
+    }
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
     }
 }
 
@@ -178,6 +276,7 @@ mod tests {
 
     fn temp_store(label: &str) -> (Store, PathBuf) {
         let dir = std::env::temp_dir().join(format!("bedub-{label}-{}", now_millis()));
+        fs::create_dir_all(&dir).unwrap();
         (Store::at(dir.clone()), dir)
     }
 
@@ -256,14 +355,20 @@ mod tests {
     fn projects_sharing_a_name_stay_visible_in_a_deterministic_order() {
         let projects = vec![project("2", "Draft", 20), project("1", "Draft", 10)];
 
-        assert_eq!(ids(&visible_projects(&projects, "draft", Sort::Name)), ["1", "2"]);
+        assert_eq!(
+            ids(&visible_projects(&projects, "draft", Sort::Name)),
+            ["1", "2"]
+        );
     }
 
     #[test]
     fn projects_modified_in_the_same_millisecond_keep_a_stable_order() {
         let projects = vec![project("2", "Draft", 20), project("1", "Draft", 20)];
 
-        assert_eq!(ids(&visible_projects(&projects, "", Sort::Modified)), ["1", "2"]);
+        assert_eq!(
+            ids(&visible_projects(&projects, "", Sort::Modified)),
+            ["1", "2"]
+        );
     }
 
     #[test]
@@ -272,7 +377,7 @@ mod tests {
 
         assert!(store.list().is_empty());
 
-        let project = store.create("Episode 1").unwrap();
+        let project = store.create("Episode 1", &dir).unwrap();
         assert_eq!(store.list().len(), 1);
         assert_eq!(store.list()[0].name, "Episode 1");
 
@@ -291,7 +396,7 @@ mod tests {
     #[test]
     fn script_survives_a_reload_in_a_fresh_store() {
         let (store, dir) = temp_store("script");
-        let project = store.create("Episode 1").unwrap();
+        let project = store.create("Episode 1", &dir).unwrap();
         let lines = ["First line".to_owned(), "Second line".to_owned()];
 
         let saved = store.save_script(&project.id, &lines).unwrap();
@@ -337,6 +442,157 @@ mod tests {
 
         assert_eq!(projects.len(), 1);
         assert!(projects[0].script.is_empty());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn untitled_name_is_one_past_the_highest_number_in_use() {
+        assert_eq!(untitled_name(&[]), "Untitled 1");
+
+        let projects = vec![
+            project("1", "Untitled 1", 0),
+            project("2", "untitled 7", 0),
+            project("3", "Untitled Copy", 0),
+            project("4", "Untitled", 0),
+        ];
+        assert_eq!(untitled_name(&projects), "Untitled 8");
+        assert_eq!(untitled_name(&projects[..1]), "Untitled 2");
+    }
+
+    #[test]
+    fn a_project_created_in_a_chosen_location_is_listed_after_a_restart() {
+        let (store, dir) = temp_store("location");
+        let chosen = dir.join("chosen");
+        fs::create_dir_all(&chosen).unwrap();
+
+        let first = store.create("Episode 1", &chosen).unwrap();
+        let second = store.create("Episode 2", &chosen).unwrap();
+        assert!(chosen.join(&first.id).join("project.json").is_file());
+
+        let reopened = Store::at(dir.clone());
+        assert_eq!(reopened.list().len(), 2);
+
+        reopened.rename(&first.id, "Episode One").unwrap();
+        reopened.touch(&first.id).unwrap();
+        assert!(chosen.join(&first.id).join("project.json").is_file());
+        assert!(reopened.list().iter().any(|p| p.name == "Episode One"));
+
+        reopened.delete(&first.id).unwrap();
+        assert!(!chosen.join(&first.id).exists());
+        assert_eq!(reopened.list().len(), 1);
+        assert_eq!(reopened.list()[0].name, "Episode 2");
+        assert_eq!(second.id, reopened.list()[0].id);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn create_refuses_a_location_that_is_not_an_existing_folder() {
+        let (store, dir) = temp_store("bad-location");
+
+        let missing = dir.join("missing");
+        assert!(store.create("Episode 1", &missing).is_err());
+        assert!(store.list().is_empty());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn create_makes_the_default_folder_on_first_run() {
+        let dir = std::env::temp_dir().join(format!("bedub-first-run-{}", now_millis()));
+        let store = Store::at(dir.clone());
+
+        let project = store.create("Episode 1", &dir).unwrap();
+
+        assert!(dir.join(&project.id).join("project.json").is_file());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn create_reports_a_failure_to_write_the_location_index() {
+        let (store, dir) = temp_store("index-write");
+        let chosen = dir.join("chosen");
+        fs::create_dir_all(&chosen).unwrap();
+        // a folder where the index file belongs makes remembering the location fail
+        fs::create_dir_all(dir.join("locations.json")).unwrap();
+
+        assert!(store.create("Episode 1", &chosen).is_err());
+        assert!(store.list().is_empty());
+        assert_eq!(fs::read_dir(&chosen).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn create_refuses_a_relative_location() {
+        let (store, dir) = temp_store("relative-location");
+
+        assert_eq!(
+            store
+                .create("Episode 1", Path::new("relative"))
+                .unwrap_err(),
+            "Location must be an absolute path."
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_same_location_is_only_registered_once() {
+        let (store, dir) = temp_store("dedupe-location");
+        let other = dir.join("other");
+        fs::create_dir_all(&other).unwrap();
+
+        store.create("One", &other).unwrap();
+        store.create("Two", &other.join(".")).unwrap();
+
+        assert_eq!(store.locations().len(), 1);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn projects_from_the_default_and_chosen_locations_list_together() {
+        let (store, dir) = temp_store("many-locations");
+        let chosen = dir.join("chosen");
+        fs::create_dir_all(&chosen).unwrap();
+
+        store.create("Default", &dir).unwrap();
+        store.create("Chosen", &chosen).unwrap();
+        store.create("Chosen Again", &chosen.join(".")).unwrap();
+
+        let reopened = Store::at(dir.clone());
+        let projects = reopened.list();
+        assert_eq!(projects.len(), 3);
+        assert_eq!(
+            names(&visible_projects(&projects, "", Sort::Name)),
+            ["Chosen", "Chosen Again", "Default"]
+        );
+        assert_eq!(
+            names(&visible_projects(&projects, "chose", Sort::Name)),
+            ["Chosen", "Chosen Again"]
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_location_indexed_twice_with_different_spellings_lists_each_project_once() {
+        let (store, dir) = temp_store("duplicate-index");
+        let chosen = dir.join("chosen");
+        fs::create_dir_all(&chosen).unwrap();
+        store.create("Episode", &chosen).unwrap();
+
+        let spellings = serde_json::to_string(&vec![chosen.clone(), chosen.join(".")]).unwrap();
+        fs::write(dir.join("locations.json"), spellings).unwrap();
+
+        assert_eq!(Store::at(dir.clone()).list().len(), 1);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn two_projects_created_in_the_same_millisecond_get_distinct_ids() {
+        let (store, dir) = temp_store("same-millisecond");
+
+        let first = store.create_at("One", &dir, 1000).unwrap();
+        let second = store.create_at("Two", &dir, 1000).unwrap();
+
+        assert_ne!(first.id, second.id);
+        assert_eq!(store.list().len(), 2);
         let _ = fs::remove_dir_all(dir);
     }
 }
