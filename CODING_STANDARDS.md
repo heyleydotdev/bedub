@@ -12,6 +12,11 @@ stack is Rust + GPUI (a desktop app), so web/React/API conventions do not apply 
 4. **YAGNI.** Build what the ticket needs. No options, abstractions or hooks for a future
    nobody has asked for.
 
+## Model vs view
+
+- Validation, defaults and path rules live in the tested model (`Store`); a GPUI event handler
+  only wires input to a model call. Check this before reviewing UI state.
+
 ## Naming
 
 - Names describe what a thing is or does: `visible_projects`, `open_project`,
@@ -45,7 +50,8 @@ stack is Rust + GPUI (a desktop app), so web/React/API conventions do not apply 
 ## Constants
 
 - No bare magic numbers in logic; name them (`MAX_RETRIES`, `DEBOUNCE_DELAY_MS`).
-- Layout constants live together at the top of the view module.
+- Colours and values reused within a view live as constants at the top of the view module.
+  A one-off size used once may stay inline.
 
 ## Tests
 
