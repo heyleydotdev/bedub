@@ -728,61 +728,6 @@ impl BedubApp {
             .into_any_element()
     }
 
-    fn rail(&self, cx: &mut Context<Self>) -> AnyElement {
-        let create = div()
-            .id("create")
-            .flex()
-            .items_center()
-            .justify_center()
-            .h(px(30.))
-            .rounded_md()
-            .bg(rgb(ACCENT))
-            .text_color(rgb(0xffffff))
-            .cursor_pointer()
-            .hover(|s| s.bg(rgb(0x0a7acc)))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this: &mut Self, _: &MouseDownEvent, window, cx| {
-                    window.focus(&this.focus, cx);
-                    this.open_new_project();
-                    cx.notify();
-                }),
-            )
-            .child("Create");
-
-        div()
-            .w(px(280.))
-            .h_full()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .p_4()
-            .bg(rgb(PANEL))
-            .border_r_1()
-            .border_color(rgb(LINE))
-            .child(
-                div()
-                    .text_lg()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Bedub"),
-            )
-            .child(create)
-            .child(div().my_2().h(px(1.)).w_full().bg(rgb(LINE)))
-            .child(div().text_xs().text_color(rgb(MUTED)).child("PROJECTS"))
-            .child(self.field("search", Editing::Search, &self.query, "Search names", cx))
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(self.sort_pill("Last modified", Sort::Modified, cx))
-                    .child(self.sort_pill("Name A-Z", Sort::Name, cx)),
-            )
-            .when_some(self.error.clone(), |this, error| {
-                this.child(div().text_xs().text_color(rgb(ERROR)).child(error))
-            })
-            .into_any_element()
-    }
-
     fn card(&self, project: &Project, cx: &mut Context<Self>) -> AnyElement {
         let id = project.id.clone();
         let renaming = matches!(&self.editing, Some(Editing::Rename(r)) if *r == id);
@@ -905,10 +850,32 @@ impl BedubApp {
         let visible = visible_projects(&self.projects, &self.query, self.sort);
 
         let empty = if self.projects.is_empty() {
-            "No projects yet. Create one on the left."
+            "No projects yet. Create one."
         } else {
             "No projects match your search."
         };
+
+        let create = div()
+            .id("create")
+            .flex()
+            .items_center()
+            .justify_center()
+            .h(px(30.))
+            .px_3()
+            .rounded_md()
+            .bg(rgb(ACCENT))
+            .text_color(rgb(0xffffff))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(0x0a7acc)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this: &mut Self, _: &MouseDownEvent, window, cx| {
+                    window.focus(&this.focus, cx);
+                    this.open_new_project();
+                    cx.notify();
+                }),
+            )
+            .child("Create");
 
         let mut grid = div().flex().flex_wrap().gap_4();
         if visible.is_empty() {
@@ -928,6 +895,7 @@ impl BedubApp {
             .p_6()
             .overflow_hidden()
             .child(
+                // shortcut: header controls shrink instead of wrapping below ~700px; wrap them once narrow windows must work
                 div()
                     .flex()
                     .items_center()
@@ -938,8 +906,22 @@ impl BedubApp {
                             .text_xs()
                             .text_color(rgb(MUTED))
                             .child(format!("{}", self.projects.len())),
-                    ),
+                    )
+                    .child(div().flex_1())
+                    .child(div().w(px(240.)).child(self.field(
+                        "search",
+                        Editing::Search,
+                        &self.query,
+                        "Search names",
+                        cx,
+                    )))
+                    .child(self.sort_pill("Last modified", Sort::Modified, cx))
+                    .child(self.sort_pill("Name A-Z", Sort::Name, cx))
+                    .child(create),
             )
+            .when_some(self.error.clone(), |this, error| {
+                this.child(div().text_xs().text_color(rgb(ERROR)).child(error))
+            })
             .child(grid)
             .into_any_element()
     }
@@ -1337,7 +1319,7 @@ impl Render for BedubApp {
             .text_color(rgb(TEXT))
             .font_family("Geist")
             .text_sm();
-        root = root.child(self.rail(cx)).child(self.main_area(cx));
+        root = root.child(self.main_area(cx));
         if let Some(menu) = self.context_menu(window, cx) {
             root = root.child(menu);
         }
