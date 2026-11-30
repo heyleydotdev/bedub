@@ -547,6 +547,44 @@ mod tests {
     }
 
     #[test]
+    fn projects_from_the_default_and_chosen_locations_list_together() {
+        let (store, dir) = temp_store("many-locations");
+        let chosen = dir.join("chosen");
+        fs::create_dir_all(&chosen).unwrap();
+
+        store.create("Default", &dir).unwrap();
+        store.create("Chosen", &chosen).unwrap();
+        store.create("Chosen Again", &chosen.join(".")).unwrap();
+
+        let reopened = Store::at(dir.clone());
+        let projects = reopened.list();
+        assert_eq!(projects.len(), 3);
+        assert_eq!(
+            names(&visible_projects(&projects, "", Sort::Name)),
+            ["Chosen", "Chosen Again", "Default"]
+        );
+        assert_eq!(
+            names(&visible_projects(&projects, "chose", Sort::Name)),
+            ["Chosen", "Chosen Again"]
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_location_indexed_twice_with_different_spellings_lists_each_project_once() {
+        let (store, dir) = temp_store("duplicate-index");
+        let chosen = dir.join("chosen");
+        fs::create_dir_all(&chosen).unwrap();
+        store.create("Episode", &chosen).unwrap();
+
+        let spellings = serde_json::to_string(&vec![chosen.clone(), chosen.join(".")]).unwrap();
+        fs::write(dir.join("locations.json"), spellings).unwrap();
+
+        assert_eq!(Store::at(dir.clone()).list().len(), 1);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn two_projects_created_in_the_same_millisecond_get_distinct_ids() {
         let (store, dir) = temp_store("same-millisecond");
 
