@@ -506,7 +506,9 @@ mod tests {
         let (store, dir) = temp_store("relative-location");
 
         assert_eq!(
-            store.create("Episode 1", Path::new("relative")).unwrap_err(),
+            store
+                .create("Episode 1", Path::new("relative"))
+                .unwrap_err(),
             "Location must be an absolute path."
         );
         let _ = fs::remove_dir_all(dir);

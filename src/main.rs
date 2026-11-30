@@ -8,11 +8,9 @@ use gpui_platform::application;
 
 fn main() {
     application().run(|cx: &mut App| {
-        let fonts = vec![
-            include_bytes!("../assets/fonts/geist/Geist[wght].ttf")
-                .as_slice()
-                .into(),
-        ];
+        let fonts = vec![include_bytes!("../assets/fonts/geist/Geist[wght].ttf")
+            .as_slice()
+            .into()];
         cx.text_system().add_fonts(fonts).expect("load Geist");
 
         let bounds = WindowBounds::centered(None, size(px(1100.), px(720.)), cx);

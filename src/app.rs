@@ -939,13 +939,7 @@ impl BedubApp {
                             ),
                     )
                     .when_some(self.new_error.clone(), |this, error| {
-                        this.child(
-                            div()
-                                .mt_3()
-                                .text_xs()
-                                .text_color(rgb(ERROR))
-                                .child(error),
-                        )
+                        this.child(div().mt_3().text_xs().text_color(rgb(ERROR)).child(error))
                     })
                     .child(
                         div()
