@@ -472,6 +472,11 @@ mod tests {
         let reopened = Store::at(dir.clone());
         assert_eq!(reopened.list().len(), 2);
 
+        reopened.rename(&first.id, "Episode One").unwrap();
+        reopened.touch(&first.id).unwrap();
+        assert!(chosen.join(&first.id).join("project.json").is_file());
+        assert!(reopened.list().iter().any(|p| p.name == "Episode One"));
+
         reopened.delete(&first.id).unwrap();
         assert!(!chosen.join(&first.id).exists());
         assert_eq!(reopened.list().len(), 1);
@@ -498,6 +503,20 @@ mod tests {
         let project = store.create("Episode 1", &dir).unwrap();
 
         assert!(dir.join(&project.id).join("project.json").is_file());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn create_reports_a_failure_to_write_the_location_index() {
+        let (store, dir) = temp_store("index-write");
+        let chosen = dir.join("chosen");
+        fs::create_dir_all(&chosen).unwrap();
+        // a folder where the index file belongs makes remembering the location fail
+        fs::create_dir_all(dir.join("locations.json")).unwrap();
+
+        assert!(store.create("Episode 1", &chosen).is_err());
+        assert!(store.list().is_empty());
+        assert_eq!(fs::read_dir(&chosen).unwrap().count(), 0);
         let _ = fs::remove_dir_all(dir);
     }
 

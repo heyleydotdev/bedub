@@ -965,7 +965,10 @@ impl BedubApp {
                     };
                     let _ = this.update(cx, |this, cx| {
                         this.new_location = path.display().to_string();
-                        this.cursor = this.new_location.len();
+                        this.new_error = None;
+                        if this.editing == Some(Editing::NewLocation) {
+                            this.cursor = this.new_location.len();
+                        }
                         cx.notify();
                     });
                 })
