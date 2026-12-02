@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Duration};
 
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
@@ -16,6 +16,8 @@ use crate::{
 };
 
 const CARD_WIDTH: f32 = 230.;
+/// How long typing must pause before the Script is written.
+const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 
 actions!(bedub, [NextField]);
 
@@ -29,9 +31,11 @@ pub struct BedubApp {
     confirm_delete: Option<String>,
     open: Option<Project>,
     script: Entity<TextareaState>,
+    save_generation: u64,
     error: Option<String>,
     _search_sub: Subscription,
     _rename_sub: Subscription,
+    _script_sub: Subscription,
 }
 
 impl BedubApp {
@@ -54,6 +58,12 @@ impl BedubApp {
         let script = cx.new(|cx| {
             TextareaState::new(window, cx).placeholder("Type the first line, Enter for the next")
         });
+        let script_sub = cx.subscribe(&script, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.schedule_save(cx);
+                cx.notify();
+            }
+        });
 
         let this = cx.entity().downgrade();
         window.on_window_should_close(cx, move |_, cx| {
@@ -71,9 +81,11 @@ impl BedubApp {
             confirm_delete: None,
             open: None,
             script,
+            save_generation: 0,
             error: None,
             _search_sub: search_sub,
             _rename_sub: rename_sub,
+            _script_sub: script_sub,
         }
     }
 
@@ -126,8 +138,25 @@ impl BedubApp {
         cx.notify();
     }
 
+    /// Each keystroke supersedes the previous wait, so a save only runs once typing pauses.
+    fn schedule_save(&mut self, cx: &mut Context<Self>) {
+        self.save_generation += 1;
+        let generation = self.save_generation;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SAVE_DEBOUNCE).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.save_generation == generation {
+                    this.save_script(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Script lines are trimmed on the way out, not while typing.
     fn save_script(&mut self, cx: &mut Context<Self>) {
+        // an immediate save (Back, close) supersedes any debounced one still waiting
+        self.save_generation += 1;
         let Some(project) = self.open.clone() else {
             return;
         };
