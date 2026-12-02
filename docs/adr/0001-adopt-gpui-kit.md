@@ -14,8 +14,9 @@ and it re-implements behaviour a component library already provides.
 ## Decision
 
 Depend on `gpui-kit = "0.12"` and use it for the whole interface: `Label`, `Button`,
-`Input`, `Textarea`, `Dialog`, `context_menu`, and the kit theme. No bespoke
-text input, overlays or keyboard routing remains.
+`Input`, `Textarea`, `Dialog`, `context_menu`, and the kit theme. No bespoke text input
+or overlay rendering remains; the only app-level keys are Tab between the New Project
+fields and Escape canceling an inline rename.
 
 `gpui-kit` re-exports GPUI and pins its own published snapshot of it (`gpui-pre`, exact
 versions) rather than tracking Zed's `main`. The app therefore depends on `gpui-kit`
@@ -34,4 +35,4 @@ because nothing depends on them yet.
   add a direct `gpui` dependency, and do not enable `gpui-fast` without migrating the whole
   graph.
 - Theme choices belong to Kit; the app's old hard-coded palette constants are gone.
-- Script saves are debounced while the Editor is open, with a final write on Back and close.
+- The Script is written on Back and on window close, not while typing.

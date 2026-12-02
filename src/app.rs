@@ -1,5 +1,4 @@
 use std::path::PathBuf;
-use std::time::Duration;
 
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
@@ -16,7 +15,6 @@ use crate::{
     script,
 };
 
-const SAVE_DELAY_MS: u64 = 500;
 const CARD_WIDTH: f32 = 230.;
 
 actions!(bedub, [NextField]);
@@ -26,17 +24,14 @@ pub struct BedubApp {
     projects: Vec<Project>,
     sort: Sort,
     search: Entity<InputState>,
-    new_dialog: Option<Entity<NewProject>>,
     rename: Entity<InputState>,
     renaming: Option<String>,
     confirm_delete: Option<String>,
     open: Option<Project>,
     script: Entity<TextareaState>,
-    save_task: Option<Task<()>>,
     error: Option<String>,
     _search_sub: Subscription,
     _rename_sub: Subscription,
-    _script_sub: Subscription,
 }
 
 impl BedubApp {
@@ -59,11 +54,6 @@ impl BedubApp {
         let script = cx.new(|cx| {
             TextareaState::new(window, cx).placeholder("Type the first line, Enter for the next")
         });
-        let script_sub = cx.subscribe(&script, |this, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                this.schedule_save(cx);
-            }
-        });
 
         let this = cx.entity().downgrade();
         window.on_window_should_close(cx, move |_, cx| {
@@ -76,17 +66,14 @@ impl BedubApp {
             store,
             sort: Sort::Modified,
             search,
-            new_dialog: None,
             rename,
             renaming: None,
             confirm_delete: None,
             open: None,
             script,
-            save_task: None,
             error: None,
             _search_sub: search_sub,
             _rename_sub: rename_sub,
-            _script_sub: script_sub,
         }
     }
 
@@ -99,7 +86,6 @@ impl BedubApp {
         let location = self.store.default_location().display().to_string();
         let app = cx.entity().downgrade();
         let view = cx.new(|cx| NewProject::new(app, name, location, window, cx));
-        self.new_dialog = Some(view.clone());
         window.open_dialog(cx, move |dialog, _, _| {
             dialog
                 .title("New Project")
@@ -111,13 +97,8 @@ impl BedubApp {
 
     /// Creates the Project and lists it; an error stays with the dialog.
     fn create_project(&mut self, name: &str, location: &str) -> Result<(), String> {
-        let name = name.trim();
-        if name.is_empty() {
-            return Ok(());
-        }
         self.store.create(name, &PathBuf::from(location.trim()))?;
         self.error = None;
-        self.new_dialog = None;
         self.reload();
         Ok(())
     }
@@ -125,7 +106,7 @@ impl BedubApp {
     fn open_project(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         match self.store.touch(id) {
             Ok(project) => {
-                let text = script::text(&project.script);
+                let text = script::join_lines(&project.script);
                 self.script
                     .update(cx, |state, cx| state.set_value(text, window, cx));
                 self.open = Some(project);
@@ -151,7 +132,7 @@ impl BedubApp {
             return;
         };
         let text = self.script.read(cx).value().to_string();
-        let lines = script::lines(&text);
+        let lines = script::parse_lines(&text);
         match self.store.save_script(&project.id, &lines) {
             Ok(saved) => {
                 self.open = Some(saved);
@@ -160,15 +141,6 @@ impl BedubApp {
             }
             Err(e) => self.error = Some(e),
         }
-    }
-
-    fn schedule_save(&mut self, cx: &mut Context<Self>) {
-        self.save_task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(SAVE_DELAY_MS))
-                .await;
-            let _ = this.update(cx, |this, cx| this.save_script(cx));
-        }));
     }
 
     fn start_rename(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -250,6 +222,8 @@ impl BedubApp {
                 Button::new("cancel-delete")
                     .label("Cancel")
                     .on_click(move |_, _, cx| {
+                        // the card's own click would otherwise open the project
+                        cx.stop_propagation();
                         app.update(cx, |this, cx| {
                             this.confirm_delete = None;
                             cx.notify();
@@ -263,6 +237,8 @@ impl BedubApp {
                     .label("Delete")
                     .danger()
                     .on_click(move |_, _, cx| {
+                        // the card's own click would otherwise open the removed project
+                        cx.stop_propagation();
                         let id = id.clone();
                         app.update(cx, |this, cx| {
                             if let Err(e) = this.store.delete(&id) {
@@ -279,7 +255,7 @@ impl BedubApp {
                 .items_center()
                 .gap_2()
                 .child(
-                    Label::new("Delete this?")
+                    Label::new(format!("Delete {}?", project.name))
                         .id(ElementId::Name(format!("confirm-{id}").into()))
                         .text_xs()
                         .text_color(cx.theme().muted_foreground),
@@ -389,7 +365,7 @@ impl BedubApp {
             .child(div().flex_1())
             .child(div().w(px(240.)).child(Input::new(&self.search).h(px(30.))))
             .child(self.sort_button("Last modified", Sort::Modified, cx))
-            .child(self.sort_button("Name A-Z", Sort::Name, cx))
+            .child(self.sort_button("Name A\u{2013}Z", Sort::Name, cx))
             .child(create);
 
         let mut grid = div().flex().flex_wrap().gap_4();
@@ -549,9 +525,6 @@ impl NewProject {
     }
 
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(app) = self.app.upgrade() {
-            app.update(cx, |app, _| app.new_dialog = None);
-        }
         window.close_dialog(cx);
     }
 
