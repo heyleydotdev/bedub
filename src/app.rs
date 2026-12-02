@@ -219,7 +219,7 @@ impl BedubApp {
             .when(active, |button| button.secondary())
             .when(!active, |button| button.ghost())
             .on_click(move |_, _, cx| {
-                let _ = app.update(cx, |this, cx| {
+                app.update(cx, |this, cx| {
                     this.sort = sort;
                     cx.notify();
                 });
@@ -250,7 +250,7 @@ impl BedubApp {
                 Button::new("cancel-delete")
                     .label("Cancel")
                     .on_click(move |_, _, cx| {
-                        let _ = app.update(cx, |this, cx| {
+                        app.update(cx, |this, cx| {
                             this.confirm_delete = None;
                             cx.notify();
                         });
@@ -264,7 +264,7 @@ impl BedubApp {
                     .danger()
                     .on_click(move |_, _, cx| {
                         let id = id.clone();
-                        let _ = app.update(cx, |this, cx| {
+                        app.update(cx, |this, cx| {
                             if let Err(e) = this.store.delete(&id) {
                                 this.error = Some(e);
                             }
@@ -302,7 +302,7 @@ impl BedubApp {
             let id = id.clone();
             move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
                 let id = id.clone();
-                let _ = app.update(cx, |this, cx| {
+                app.update(cx, |this, cx| {
                     if this.renaming.as_deref() == Some(id.as_str())
                         || this.confirm_delete.is_some()
                     {
@@ -339,14 +339,14 @@ impl BedubApp {
                 let delete_id = menu_id.clone();
                 menu.item(PopupMenuItem::new("Rename").on_click(move |_, window, cx| {
                     let id = rename_id.clone();
-                    let _ = rename_app.update(cx, |this, cx| this.start_rename(&id, window, cx));
+                    rename_app.update(cx, |this, cx| this.start_rename(&id, window, cx));
                 }))
                 .item(
                     PopupMenuItem::new("Delete")
                         .danger()
                         .on_click(move |_, _, cx| {
                             let id = delete_id.clone();
-                            let _ = delete_app.update(cx, |this, cx| {
+                            delete_app.update(cx, |this, cx| {
                                 this.confirm_delete = Some(id);
                                 cx.notify();
                             });
@@ -373,7 +373,7 @@ impl BedubApp {
                 .primary()
                 .label("Create")
                 .on_click(move |_, window, cx| {
-                    let _ = app.update(cx, |this, cx| this.open_new_project(window, cx));
+                    app.update(cx, |this, cx| this.open_new_project(window, cx));
                 });
 
         let header = div()
@@ -441,7 +441,7 @@ impl BedubApp {
                             .label("\u{2190} Projects")
                             .ghost()
                             .on_click(move |_, _, cx| {
-                                let _ = app.update(cx, |this, cx| this.back_to_browser(cx));
+                                app.update(cx, |this, cx| this.back_to_browser(cx));
                             }),
                     )
                     .child(
@@ -528,6 +528,9 @@ impl NewProject {
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.name.read(cx).value().to_string();
+        if name.trim().is_empty() {
+            return;
+        }
         let location = self.location.read(cx).value().to_string();
         let Some(app) = self.app.upgrade() else {
             return;
@@ -547,7 +550,7 @@ impl NewProject {
 
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(app) = self.app.upgrade() {
-            let _ = app.update(cx, |app, _| app.new_dialog = None);
+            app.update(cx, |app, _| app.new_dialog = None);
         }
         window.close_dialog(cx);
     }
@@ -622,7 +625,7 @@ impl Render for NewProject {
                                 )
                                 .child(Button::new("browse").label("Browse\u{2026}").on_click(
                                     move |_, window, cx| {
-                                        let _ = app.update(cx, |this, cx| this.browse(window, cx));
+                                        app.update(cx, |this, cx| this.browse(window, cx));
                                     },
                                 )),
                         ),
