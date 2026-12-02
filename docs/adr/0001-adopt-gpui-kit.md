@@ -35,4 +35,4 @@ because nothing depends on them yet.
   add a direct `gpui` dependency, and do not enable `gpui-fast` without migrating the whole
   graph.
 - Theme choices belong to Kit; the app's old hard-coded palette constants are gone.
-- The Script is written on Back and on window close, not while typing.
+- The Script is written shortly after typing pauses, and flushed on Back and on window close.
