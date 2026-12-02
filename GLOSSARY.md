@@ -27,3 +27,7 @@ _Avoid_: Text, document, transcript
 **Script line**:
 One unit of speech in a Script; later, the thing a voice and a piece of audio belong to. Positional: a line has no identity of its own.
 _Avoid_: Paragraph, row, entry
+
+**Editor**:
+The screen where a Project's Script is written, one Script line per line of text.
+_Avoid_: Text view, writer, transcript view

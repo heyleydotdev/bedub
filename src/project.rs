@@ -138,6 +138,10 @@ impl Store {
 
     /// Writes a new Project into `location`, creating the app's default folder if needed.
     pub fn create(&self, name: &str, location: &Path) -> Result<Project, String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("Name cannot be empty.".to_owned());
+        }
         self.create_at(name, location, now_millis())
     }
 
@@ -491,6 +495,18 @@ mod tests {
 
         let missing = dir.join("missing");
         assert!(store.create("Episode 1", &missing).is_err());
+        assert!(store.list().is_empty());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn create_refuses_a_blank_name() {
+        let (store, dir) = temp_store("blank-name");
+
+        assert_eq!(
+            store.create("   ", &dir).unwrap_err(),
+            "Name cannot be empty."
+        );
         assert!(store.list().is_empty());
         let _ = fs::remove_dir_all(dir);
     }
