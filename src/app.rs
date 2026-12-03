@@ -98,9 +98,10 @@ impl BedubApp {
         let location = self.store.default_location().display().to_string();
         let app = cx.entity().downgrade();
         let view = cx.new(|cx| NewProject::new(app, name, location, window, cx));
-        window.open_dialog(cx, move |dialog, _, _| {
+        window.open_dialog(cx, move |dialog, _, cx| {
             dialog
                 .title("New Project")
+                .bg(cx.theme().popover)
                 .width(px(500.))
                 .overlay_closable(true)
                 .child(view.clone())
@@ -438,7 +439,7 @@ impl BedubApp {
                     .gap_3()
                     .h(px(48.))
                     .px_4()
-                    .bg(cx.theme().muted)
+                    .bg(cx.theme().title_bar)
                     .border_b_1()
                     .border_color(cx.theme().border)
                     .child(

@@ -1,9 +1,10 @@
 mod app;
 mod project;
 mod script;
+mod theme;
 
 use app::{BedubApp, NextField};
-use gpui_kit::component::theme::{Theme, ThemeMode};
+use gpui_kit::component::theme::Theme;
 use gpui_kit::*;
 
 fn main() {
@@ -17,7 +18,7 @@ fn main() {
                 .as_slice()
                 .into()];
             cx.text_system().add_fonts(fonts).expect("load Geist");
-            Theme::change(ThemeMode::Dark, None, cx);
+            theme::init(cx);
             Theme::update(cx, |theme| theme.font_family = "Geist".into());
 
             let bounds = WindowBounds::centered(None, size(px(1100.), px(720.)), cx);
