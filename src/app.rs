@@ -206,9 +206,19 @@ impl BedubApp {
         }
     }
 
-    fn on_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if event.keystroke.key == "escape" {
-            self.cancel_rename(cx);
+            if self.renaming.is_some() {
+                self.cancel_rename(cx);
+            } else {
+                self.blur_search(window, cx);
+            }
+        }
+    }
+
+    fn blur_search(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search.read(cx).focus_handle(cx).is_focused(window) {
+            window.blur(cx);
         }
     }
 
@@ -393,7 +403,15 @@ impl BedubApp {
                     .text_color(cx.theme().muted_foreground),
             )
             .child(div().flex_1())
-            .child(div().w(px(240.)).child(Input::new(&self.search).h(px(30.))))
+            .child(
+                div()
+                    .w(px(240.))
+                    // The dialog overlays the Browser, so only blur our own field.
+                    .on_mouse_down_out(
+                        cx.listener(|this, _, window, cx| this.blur_search(window, cx)),
+                    )
+                    .child(Input::new(&self.search).h(px(30.))),
+            )
             .child(self.sort_button("Last modified", Sort::Modified, cx))
             .child(self.sort_button("Name A\u{2013}Z", Sort::Name, cx))
             .child(create);

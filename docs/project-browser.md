@@ -16,6 +16,7 @@ Entry screen of Bedub. Premiere-Pro-like structure, minimal behavior.
 - Card click: opens the project's Editor (same window, Back returns) and bumps `updated_at`.
 - Context menu on a card: Rename (inline field on the card; Enter commits, Esc cancels) and Delete (card becomes "Delete <name>? Cancel/Delete" in place).
 - Search is a live case-insensitive substring match on the name. Sort default: Last modified, newest first.
+- Escape or a click outside the search field blurs it; the query stays and keeps filtering until edited.
 
 ## Storage
 
