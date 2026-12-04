@@ -80,8 +80,11 @@ A `.primary()` button paints from the `button_primary` tokens, not from `primary
 - Alert dialogs share the dialog surfaces: `popover` body, `secondary` footer band.
 - Alert dialogs split the footer: each action is `flex_1`, so the buttons sit side by
   side and share the full width.
-- Cancel comes first, is focused on open, and uses the standard button (no variant,
-  no `.outline()`); the destructive action is the danger button on the end edge.
+- Cancel comes first and uses the standard button (no variant, no `.outline()`); in an
+  alert it also takes focus on open, and the destructive action is the danger button on
+  the end edge.
+- A form dialog focuses its first field on open; the Edit Project Name is selected so
+  typing replaces it.
 
 ## Reference
 
