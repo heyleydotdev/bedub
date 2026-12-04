@@ -14,14 +14,15 @@ Dark only. Every color comes from `cx.theme()`; the palette lives in `src/theme.
 ## Typography
 
 Font family: `Geist`, set once in `src/main.rs`. Base size: `theme.font_size = 15`, so
-`text_base` is 15px and `text_sm` 13.125px. `text_sm` is the smallest size; never go below it.
+`text_base` is 15px and `text_sm` 13.125px. `text_sm` is the smallest size except the
+Download status line below.
 
 Weights live in `src/app.rs`: `HEADING_WEIGHT = 530`, `BODY_WEIGHT = 440`. Never use 700.
 
-`Geist Mono` is loaded alongside Geist for the Models page's download status readout: its
-numbers and their labels share one tabular line, so ticking digits and changing copy never
-resize the progress bar. That status line is the only place Geist Mono may be used; every
-other label, including prose on the Models page, stays Geist.
+`Geist Mono` is loaded alongside Geist for the Download queue's progress percentage, so its
+digits stay tabular as they tick, and for the failed-download dialog's cause text in its code
+box. Those are the only places Geist Mono may be used; every other label, including the
+byte readout beside the percentage and prose on the Models page, stays Geist.
 
 ### Heading Base
 
@@ -32,6 +33,11 @@ other label, including prose on the Models page, stays Geist.
 
 - 13.125px (`text_sm`) / 440
 - Everything else
+
+### Download status
+
+- `text_xs` / 440
+- The Download queue's status line under its progress bar; nothing else goes below `text_sm`
 
 ## Colors
 
@@ -48,7 +54,8 @@ other label, including prose on the Models page, stays Geist.
 - `accent` `neutral-700` — background of a card under the pointer
 - `popover` `neutral-800` — background of dialogs and popovers
 - `secondary` `#1f1f1f` — background of the dialog footer band, sidebar, title bar, status bar
-- `secondary_active` `#404040` — background of the selected sort button
+- `secondary_active` `#404040` — background of the selected sort button and the pressed
+  Back/Forward button
 
 ### Emphasis
 

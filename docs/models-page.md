@@ -5,49 +5,53 @@ downloader is a mock.
 
 ## Layout
 
-- The Editor's 48px header band in the title bar's colour: Models heading with the
-  catalogue count.
+- The Editor's 48px header band in the title bar's colour: a `Models` heading only.
 - A responsive grid of Model cards on the Project Browser's column math, with a 280px
-  minimum because a card carries more, capped at four columns.
-- Card: voice name, Model info button, Hugging Face repository, wrapping chips
-  (`Male`/`Female`, `Sinhala`, `VITS · 22 kHz`, `MPL-2.0`), then a full-width progress bar
-  and its status line while the Model has not been downloaded, then the state's actions
-  pinned to the bottom-right. A downloading Model replaces the progress block with a
-  `Downloading…` button carrying a circular percentage; paused and failed Models keep
-  their text actions.
-- The title bar ends with a window-control-sized download queue button whose icon colour
-  carries the queue's state; its popover lists every started download with a summary and
-  per-Model progress.
+  minimum because a card carries more, capped at four columns. Cards size to their content;
+  the tags section has no fixed height.
+- Card: voice name, Hugging Face repository, wrapping chips (`Male`/`Female`, `Sinhala`,
+  `VITS · 22 kHz`, `MPL-2.0`), then a split `DropdownButton` pinned to the bottom-right.
+  The card has no progress bar or status line.
+- The split button's action half follows the state: `Download`, `Pause` or `Resume` with
+  the same circular progress, `Retry`, or a disabled `Downloaded`. Its caret opens the
+  Model options menu.
+- The title bar ends with a window-control-sized Download queue button whose icon colour
+  carries the queue's state; its popover lists every unfinished download.
 
 ## Behaviour
 
 - File > Models opens the page. The Script is saved first; an open Project stays open, so
   Back returns to the Editor, otherwise to the Project Browser. The title bar's Back
   chevron or Escape does the same.
-- The info button opens a dialog with the Voice's repository, size, gender, language,
-  architecture and licence. Close dismisses it.
+- The Model options menu always offers `Model Info`, which opens a dialog with the Voice's
+  repository, size, gender, language, architecture and licence.
 - States: Not downloaded → Downloading → Paused → Downloaded, plus Failed.
-  - Not downloaded: Download, with the size readout.
-  - Downloading: a `Downloading…` button with circular progress; no progress bar or status
-    line on the card. Pause and Cancel live in the Download queue.
-  - Paused: Resume, Cancel (also in the queue).
-  - Downloaded: a Downloaded mark and Delete.
-  - Failed: Retry, Cancel; the queue offers Cancel only.
+  - Not downloaded: `Download`.
+  - Downloading: `Pause`, with the circular progress still showing; the menu offers Cancel.
+  - Paused: `Resume`, with the same circular progress; the menu and the Download queue
+    offer Cancel.
+  - Downloaded: the action is a disabled `Downloaded`; the menu offers Delete.
+  - Failed: `Retry`; a warning icon button before the split button opens a `Downloading
+    <Voice> failed` dialog with the cause in a Geist Mono code box. The menu offers Cancel;
+    the queue also offers Retry.
 - Downloads run independently, several at once. Cancel forgets the local copy.
 - Delete asks for confirmation in an alert dialog, naming the Model and its size.
 - Nothing is stored: restarting the app returns every row to Not downloaded.
 
 ## Download queue
 
-- Lists every Model whose download has been started, in catalogue order, with a one-line
-  summary of the downloading count and aggregate bytes above the rows.
-- Rows are separated by dividers; the summary has none above the first row.
-- Each row carries the full progress bar and status line, plus icon-only Pause, Resume and
-  Cancel controls with tooltips and accessible names: Pause and Cancel while downloading,
-  Resume and Cancel while paused, Cancel when failed, and none once downloaded. Retry stays
-  on the Model card.
-- The trigger's icon is muted before anything starts, blue while anything downloads, red if
-  any failed, amber if any paused, and green when every started download finished.
+- The trigger appears only while a download is Downloading, Paused or Failed. Finished
+  downloads leave the popover, and the trigger disappears once none remain.
+- The popover's title is the static word `Downloads`; there is no count or byte summary.
+- Rows are separated by dividers and list only unfinished downloads, in catalogue order.
+  Each row carries the Model name, icon-only controls, the full progress bar, and a
+  `text_xs` line under it: bytes downloaded of the total on the left and the percentage on
+  the right. A paused bar turns amber and a failed bar red; there is no status text.
+- Controls: Pause and Cancel while downloading, Resume and Cancel while paused, Retry and
+  Cancel when failed, each with tooltips and accessible names. Retry stays in sync with the
+  Model card.
+- The trigger's icon is blue while anything downloads, red if any failed, and amber if any
+  paused.
 
 ## The mock downloader
 

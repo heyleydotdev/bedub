@@ -72,27 +72,19 @@ pub fn format_mb(bytes: u64) -> String {
     format!("{} MB", rounded_mb(bytes))
 }
 
-/// Formats an aggregate byte count, switching to GB once it reads 1024 MB.
-pub fn format_size(bytes: u64) -> String {
-    let mib = rounded_mb(bytes);
-    if mib >= 1024 {
-        format!("{:.1} GB", mib as f64 / 1024.)
-    } else {
-        format!("{mib} MB")
-    }
-}
-
 /// How often the mock downloader advances.
 pub const TICK: Duration = Duration::from_millis(100);
-/// Mock download speed, shared by the progress bytes and the speed label.
-pub const SPEED_MB_PER_SEC: u64 = 80;
-pub const SPEED_BYTES_PER_SEC: u64 = SPEED_MB_PER_SEC * MIB;
+/// Mock download speed.
+pub const SPEED_BYTES_PER_SEC: u64 = 80 * MIB;
 const TICK_BYTES: u64 = SPEED_BYTES_PER_SEC * TICK.as_millis() as u64 / 1000;
 /// The mock downloader fails each Model's first attempt here, so Failed/Retry is reachable.
 const FAIL_AT_PERCENT: u64 = 60;
+/// The cause the mock downloader reports when it fails.
+const FAILURE: &str = "The connection was interrupted while downloading the model files.";
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum DownloadState {
+    #[default]
     NotDownloaded,
     Downloading,
     Paused,
@@ -100,18 +92,21 @@ pub enum DownloadState {
     Failed,
 }
 
+impl DownloadState {
+    /// Whether the download still needs attention in the card menu or Download queue.
+    pub fn is_unfinished(self) -> bool {
+        matches!(self, Self::Downloading | Self::Paused | Self::Failed)
+    }
+}
+
 /// A Model's local copy, or the mock attempt to fetch it.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Download {
     pub state: DownloadState,
     pub bytes: u64,
+    /// Why the last attempt failed, shown in the Model card's error dialog.
+    pub error: Option<&'static str>,
     failed_once: bool,
-}
-
-impl Default for DownloadState {
-    fn default() -> Self {
-        Self::NotDownloaded
-    }
 }
 
 impl Download {
@@ -139,6 +134,7 @@ impl Download {
     pub fn retry(&mut self) {
         if self.state == DownloadState::Failed {
             self.state = DownloadState::Downloading;
+            self.error = None;
         }
     }
 
@@ -157,10 +153,12 @@ impl Download {
         if !self.failed_once && self.bytes * 100 >= total * FAIL_AT_PERCENT {
             self.failed_once = true;
             self.state = DownloadState::Failed;
+            self.error = Some(FAILURE);
             return false;
         }
         if self.bytes >= total {
             self.state = DownloadState::Downloaded;
+            self.error = None;
             return false;
         }
         true
@@ -171,30 +169,6 @@ impl Download {
             0.
         } else {
             (self.bytes as f64 * 100. / total as f64) as f32
-        }
-    }
-
-    pub fn eta_seconds(&self, total: u64) -> u64 {
-        (total.saturating_sub(self.bytes) + SPEED_BYTES_PER_SEC - 1) / SPEED_BYTES_PER_SEC
-    }
-
-    /// The one-line status the Models page shows for this download.
-    pub fn status_text(&self, total: u64) -> String {
-        let done = format_mb(self.bytes);
-        let total_text = format_mb(total);
-        match self.state {
-            DownloadState::Paused => format!("Paused \u{00b7} {done} of {total_text}"),
-            DownloadState::Failed => {
-                format!("Download failed \u{00b7} {done} of {total_text}")
-            }
-            DownloadState::Downloading => format!(
-                "{done} of {total_text} \u{00b7} {SPEED_MB_PER_SEC} MB/s \u{00b7} {}s left",
-                self.eta_seconds(total)
-            ),
-            // Not downloaded and downloaded both read as the size; keep the arms split so a
-            // future state-specific readout cannot silently fall through here.
-            DownloadState::NotDownloaded => total_text,
-            DownloadState::Downloaded => total_text,
         }
     }
 }
@@ -224,14 +198,6 @@ mod tests {
     }
 
     #[test]
-    fn aggregate_size_switches_to_gb_at_1024_mb() {
-        assert_eq!(format_size(0), "0 MB");
-        assert_eq!(format_size(1023 * MIB), "1023 MB");
-        assert_eq!(format_size(1024 * MIB), "1.0 GB");
-        assert_eq!(format_size(3991 * MIB), "3.9 GB");
-    }
-
-    #[test]
     fn first_attempt_fails_once_then_retry_finishes() {
         let mut download = Download::default();
         download.start();
@@ -240,9 +206,11 @@ mod tests {
 
         assert_eq!(download.state, DownloadState::Failed);
         assert!(download.percent(TOTAL) >= FAIL_AT_PERCENT as f32);
+        assert_eq!(download.error, Some(FAILURE));
         let failed_at = download.bytes;
 
         download.retry();
+        assert_eq!(download.error, None);
         while download.tick(TOTAL) {}
 
         assert_eq!(download.state, DownloadState::Downloaded);
@@ -269,6 +237,17 @@ mod tests {
     }
 
     #[test]
+    fn percent_reports_the_completed_fraction() {
+        let download = Download {
+            bytes: 25 * MIB,
+            ..Download::default()
+        };
+
+        assert_eq!(download.percent(TOTAL), 25.);
+        assert_eq!(download.percent(0), 0.);
+    }
+
+    #[test]
     fn cancel_returns_to_not_downloaded_with_no_bytes() {
         let mut download = Download::default();
         download.start();
@@ -279,35 +258,5 @@ mod tests {
         assert_eq!(download.state, DownloadState::NotDownloaded);
         assert_eq!(download.bytes, 0);
         assert_eq!(download.percent(TOTAL), 0.);
-    }
-
-    #[test]
-    fn status_text_covers_every_download_state() {
-        let mut download = Download::default();
-        assert_eq!(download.status_text(TOTAL), "100 MB");
-
-        download.start();
-        assert!(download.tick(TOTAL));
-        assert_eq!(
-            download.status_text(TOTAL),
-            "8 MB of 100 MB \u{00b7} 80 MB/s \u{00b7} 2s left"
-        );
-
-        download.pause();
-        assert_eq!(
-            download.status_text(TOTAL),
-            "Paused \u{00b7} 8 MB of 100 MB"
-        );
-
-        download.resume();
-        while download.tick(TOTAL) {}
-        assert_eq!(
-            download.status_text(TOTAL),
-            "Download failed \u{00b7} 64 MB of 100 MB"
-        );
-
-        download.retry();
-        while download.tick(TOTAL) {}
-        assert_eq!(download.status_text(TOTAL), "100 MB");
     }
 }
