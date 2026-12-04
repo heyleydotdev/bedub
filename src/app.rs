@@ -7,7 +7,7 @@ use gpui_kit::component::{
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
     label::Label,
     menu::{ContextMenuExt as _, PopupMenuItem},
-    ActiveTheme as _, Disableable as _, Selectable as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, WindowExt as _,
 };
 use gpui_kit::{prelude::*, *};
 
@@ -31,32 +31,21 @@ pub struct BedubApp {
     projects: Vec<Project>,
     sort: Sort,
     search: Entity<InputState>,
-    rename: Entity<InputState>,
-    renaming: Option<String>,
-    confirm_delete: Option<String>,
     open: Option<Project>,
     script: Entity<TextareaState>,
     save_generation: u64,
     error: Option<String>,
     _search_sub: Subscription,
-    _rename_sub: Subscription,
     _script_sub: Subscription,
 }
 
 impl BedubApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let store = Store::new();
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search names"));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search\u{2026}"));
         let search_sub = cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 cx.notify();
-            }
-        });
-
-        let rename = cx.new(|cx| InputState::new(window, cx).placeholder("Name"));
-        let rename_sub = cx.subscribe(&rename, |this, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
-                this.commit_rename(cx);
             }
         });
 
@@ -81,15 +70,11 @@ impl BedubApp {
             store,
             sort: Sort::Modified,
             search,
-            rename,
-            renaming: None,
-            confirm_delete: None,
             open: None,
             script,
             save_generation: 0,
             error: None,
             _search_sub: search_sub,
-            _rename_sub: rename_sub,
             _script_sub: script_sub,
         }
     }
@@ -130,8 +115,6 @@ impl BedubApp {
                 self.script
                     .update(cx, |state, cx| state.set_value(text, window, cx));
                 self.open = Some(project);
-                self.renaming = None;
-                self.confirm_delete = None;
                 self.error = None;
                 cx.notify();
             }
@@ -180,46 +163,97 @@ impl BedubApp {
         }
     }
 
-    fn start_rename(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_edit_dialog(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(project) = self.projects.iter().find(|p| p.id == id) else {
             return;
         };
         let name = project.name.clone();
-        self.rename
-            .update(cx, |state, cx| state.set_value(name, window, cx));
-        let handle = self.rename.read(cx).focus_handle(cx);
-        window.focus(&handle, cx);
-        self.renaming = Some(id.to_owned());
-        cx.notify();
+        let app = cx.entity().downgrade();
+        let view = cx.new(|cx| EditProject::new(app, id.to_owned(), name, window, cx));
+        let actions = cx.new(|cx| EditProjectActions::new(view.clone(), cx));
+        window.open_dialog(cx, move |dialog, _, cx| {
+            dialog
+                .title("Edit Project")
+                .bg(cx.theme().popover)
+                .width(px(500.))
+                .overlay_closable(true)
+                .child(view.clone())
+                .footer(actions.clone())
+        });
     }
 
-    fn commit_rename(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.renaming.take() else {
+    fn rename_project(
+        &mut self,
+        id: &str,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.store.rename(id, name)?;
+        self.reload();
+        cx.notify();
+        Ok(())
+    }
+
+    fn confirm_delete(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(project) = self.projects.iter().find(|p| p.id == id) else {
             return;
         };
-        let name = self.rename.read(cx).value().trim().to_owned();
-        if !name.is_empty() {
-            if let Err(e) = self.store.rename(&id, &name) {
-                self.error = Some(e);
-            }
+        let name = project.name.clone();
+        let app = cx.entity().downgrade();
+        let id = id.to_owned();
+        window.open_alert_dialog(cx, move |alert, _, cx| {
+            let app = app.clone();
+            let id = id.clone();
+            alert
+                .bg(cx.theme().popover)
+                // The footer band owns the bottom edge; the surface's own
+                // bottom padding would clip it.
+                .pb(px(0.))
+                .title(format!("Delete \"{name}\"?"))
+                .description(
+                    "This permanently deletes the project and its files. This cannot be undone.",
+                )
+                // Full-width actions side by side, per DESIGN_STANDARDS.
+                .footer(
+                    DialogFooter::new()
+                        // shortcut: the kit fixes that padding at 16px, upgrade if it becomes theme-driven
+                        .mx(px(-16.))
+                        .bg(cx.theme().secondary)
+                        .font_weight(BODY_WEIGHT)
+                        .px_4()
+                        .py_3()
+                        .child(
+                            Button::new("delete-cancel")
+                                .label("Cancel")
+                                .flex_1()
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("delete-confirm")
+                                .label("Delete")
+                                .danger()
+                                .flex_1()
+                                .on_click(move |_, window, cx| {
+                                    let id = id.clone();
+                                    let _ = app.update(cx, |this, cx| this.delete_project(&id, cx));
+                                    window.close_dialog(cx);
+                                }),
+                        ),
+                )
+        });
+    }
+
+    fn delete_project(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Err(e) = self.store.delete(id) {
+            self.error = Some(e);
         }
         self.reload();
         cx.notify();
     }
 
-    fn cancel_rename(&mut self, cx: &mut Context<Self>) {
-        if self.renaming.take().is_some() {
-            cx.notify();
-        }
-    }
-
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if event.keystroke.key == "escape" {
-            if self.renaming.is_some() {
-                self.cancel_rename(cx);
-            } else {
-                self.blur_search(window, cx);
-            }
+            self.blur_search(window, cx);
         }
     }
 
@@ -255,77 +289,20 @@ impl BedubApp {
     fn card(&self, project: &Project, cx: &mut Context<Self>) -> AnyElement {
         let app = cx.entity();
         let id = project.id.clone();
-        let renaming = self.renaming.as_deref() == Some(id.as_str());
-        let confirming = self.confirm_delete.as_deref() == Some(id.as_str());
 
-        let title = if renaming {
-            Input::new(&self.rename)
-                .bg(cx.theme().muted)
-                .into_any_element()
-        } else {
-            Label::new(project.name.clone())
-                .id(ElementId::Name(format!("name-{id}").into()))
-                .text_base()
-                .font_weight(HEADING_WEIGHT)
-                .whitespace_nowrap()
-                .overflow_hidden()
-                .into_any_element()
-        };
+        let title = Label::new(project.name.clone())
+            .id(ElementId::Name(format!("name-{id}").into()))
+            .text_base()
+            .font_weight(HEADING_WEIGHT)
+            .whitespace_nowrap()
+            .overflow_hidden()
+            .into_any_element();
 
-        let footer = if confirming {
-            let cancel = {
-                let app = app.clone();
-                Button::new("cancel-delete")
-                    .label("Cancel")
-                    .on_click(move |_, _, cx| {
-                        // the card's own click would otherwise open the project
-                        cx.stop_propagation();
-                        app.update(cx, |this, cx| {
-                            this.confirm_delete = None;
-                            cx.notify();
-                        });
-                    })
-            };
-            let delete = {
-                let app = app.clone();
-                let id = id.clone();
-                Button::new("confirm-delete")
-                    .label("Delete")
-                    .danger()
-                    .on_click(move |_, _, cx| {
-                        // the card's own click would otherwise open the removed project
-                        cx.stop_propagation();
-                        let id = id.clone();
-                        app.update(cx, |this, cx| {
-                            if let Err(e) = this.store.delete(&id) {
-                                this.error = Some(e);
-                            }
-                            this.confirm_delete = None;
-                            this.reload();
-                            cx.notify();
-                        });
-                    })
-            };
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(
-                    Label::new(format!("Delete {}?", project.name))
-                        .id(ElementId::Name(format!("confirm-{id}").into()))
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground),
-                )
-                .child(cancel)
-                .child(delete)
-                .into_any_element()
-        } else {
-            Label::new(format!("Updated {}", ago(project.updated_at)))
-                .id(ElementId::Name(format!("updated-{id}").into()))
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .into_any_element()
-        };
+        let footer = Label::new(format!("Updated {}", ago(project.updated_at)))
+            .id(ElementId::Name(format!("updated-{id}").into()))
+            .text_sm()
+            .text_color(cx.theme().muted_foreground)
+            .into_any_element();
 
         let menu_app = app.clone();
         let menu_id = id.clone();
@@ -334,14 +311,7 @@ impl BedubApp {
             let id = id.clone();
             move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
                 let id = id.clone();
-                app.update(cx, |this, cx| {
-                    if this.renaming.as_deref() == Some(id.as_str())
-                        || this.confirm_delete.is_some()
-                    {
-                        return;
-                    }
-                    this.open_project(&id, window, cx);
-                });
+                app.update(cx, |this, cx| this.open_project(&id, window, cx));
             }
         };
 
@@ -369,19 +339,17 @@ impl BedubApp {
                 let rename_id = menu_id.clone();
                 let delete_app = menu_app.clone();
                 let delete_id = menu_id.clone();
-                menu.item(PopupMenuItem::new("Rename").on_click(move |_, window, cx| {
+                menu.item(PopupMenuItem::new("Edit").on_click(move |_, window, cx| {
                     let id = rename_id.clone();
-                    rename_app.update(cx, |this, cx| this.start_rename(&id, window, cx));
+                    rename_app.update(cx, |this, cx| this.open_edit_dialog(&id, window, cx));
                 }))
+                .separator()
                 .item(
                     PopupMenuItem::new("Delete")
                         .danger()
-                        .on_click(move |_, _, cx| {
+                        .on_click(move |_, window, cx| {
                             let id = delete_id.clone();
-                            delete_app.update(cx, |this, cx| {
-                                this.confirm_delete = Some(id);
-                                cx.notify();
-                            });
+                            delete_app.update(cx, |this, cx| this.confirm_delete(&id, window, cx));
                         }),
                 )
             })
@@ -400,13 +368,13 @@ impl BedubApp {
             "No projects match your search."
         };
 
-        let create =
-            Button::new("create")
-                .primary()
-                .label("Create")
-                .on_click(move |_, window, cx| {
-                    app.update(cx, |this, cx| this.open_new_project(window, cx));
-                });
+        let create = Button::new("create")
+            .primary()
+            .icon(IconName::Plus)
+            .label("New Project")
+            .on_click(move |_, window, cx| {
+                app.update(cx, |this, cx| this.open_new_project(window, cx));
+            });
 
         let header = div()
             .flex()
@@ -430,7 +398,9 @@ impl BedubApp {
                     .on_mouse_down_out(
                         cx.listener(|this, _, window, cx| this.blur_search(window, cx)),
                     )
-                    .child(Input::new(&self.search).bg(cx.theme().muted)),
+                    .child(Input::new(&self.search).bg(cx.theme().muted).prefix(
+                        Icon::new(IconName::Search).text_color(cx.theme().muted_foreground),
+                    )),
             )
             .child(self.sort_group(cx))
             .child(create);
@@ -721,6 +691,134 @@ impl Render for NewProjectActions {
                     .primary()
                     .label("Create")
                     .disabled(!can_create)
+                    .on_click(move |_, window, cx| {
+                        let _ = view.update(cx, |this, cx| this.submit(window, cx));
+                    }),
+            )
+    }
+}
+
+/// A Project's editable properties. Today only the name; other fields join the
+/// same form later.
+struct EditProject {
+    app: WeakEntity<BedubApp>,
+    id: String,
+    name: Entity<InputState>,
+    error: Option<String>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EditProject {
+    fn new(
+        app: WeakEntity<BedubApp>,
+        id: String,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Name"));
+        name_input.update(cx, |state, cx| state.set_value(name, window, cx));
+
+        let mut subscriptions = Vec::new();
+        subscriptions.push(cx.subscribe_in(
+            &name_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => this.submit(window, cx),
+                InputEvent::Change => cx.notify(),
+                _ => {}
+            },
+        ));
+
+        let focus = name_input.read(cx).focus_handle(cx);
+        let select = name_input.clone();
+        window.defer(cx, move |window, cx| {
+            window.focus(&focus, cx);
+            select.update(cx, |state, cx| state.select_all(window, cx));
+        });
+
+        Self {
+            app,
+            id,
+            name: name_input,
+            error: None,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.name.read(cx).value().trim().to_owned();
+        if name.is_empty() {
+            return;
+        }
+        let Some(app) = self.app.upgrade() else {
+            return;
+        };
+        let id = self.id.clone();
+        match app.update(cx, |app, cx| app.rename_project(&id, &name, cx)) {
+            Ok(()) => window.close_dialog(cx),
+            Err(e) => {
+                self.error = Some(e);
+                cx.notify();
+            }
+        }
+    }
+}
+
+impl Render for EditProject {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        Form::new()
+            .child(
+                Field::new()
+                    .label("Name")
+                    .child(Input::new(&self.name).bg(cx.theme().muted)),
+            )
+            .when_some(self.error.clone(), |form, error| {
+                form.child(
+                    Field::new()
+                        .label_indent(false)
+                        .child(Label::new(error).text_sm().text_color(cx.theme().danger)),
+                )
+            })
+    }
+}
+
+/// The Edit Project footer, kept as its own view so Save's disabled state
+/// tracks the name.
+struct EditProjectActions {
+    view: Entity<EditProject>,
+    _view_sub: Subscription,
+}
+
+impl EditProjectActions {
+    fn new(view: Entity<EditProject>, cx: &mut Context<Self>) -> Self {
+        let _view_sub = cx.observe(&view, |_, _, cx| cx.notify());
+        Self { view, _view_sub }
+    }
+}
+
+impl Render for EditProjectActions {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let can_save = !self.view.read(cx).name.read(cx).value().trim().is_empty();
+        let view = self.view.downgrade();
+
+        DialogFooter::new()
+            .mx(px(-16.))
+            .mb(px(-16.))
+            .bg(cx.theme().secondary)
+            .font_weight(BODY_WEIGHT)
+            .px_4()
+            .py_3()
+            .child(
+                Button::new("edit-cancel")
+                    .label("Cancel")
+                    .on_click(|_, window, cx| window.close_dialog(cx)),
+            )
+            .child(
+                Button::new("edit-save")
+                    .primary()
+                    .label("Save")
+                    .disabled(!can_save)
                     .on_click(move |_, window, cx| {
                         let _ = view.update(cx, |this, cx| this.submit(window, cx));
                     }),

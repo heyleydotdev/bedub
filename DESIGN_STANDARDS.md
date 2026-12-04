@@ -74,6 +74,15 @@ A `.primary()` button paints from the `button_primary` tokens, not from `primary
   `button_primary*` explicitly instead of relying on `primary`.
 - `caret` and `selection` are pinned because kit defaults derive from the near-black `primary`.
 
+## Dialogs
+
+- Actions live in the dialog footer (`DialogFooter`), never in the body.
+- Alert dialogs share the dialog surfaces: `popover` body, `secondary` footer band.
+- Alert dialogs split the footer: each action is `flex_1`, so the buttons sit side by
+  side and share the full width.
+- Cancel comes first, is focused on open, and uses the standard button (no variant,
+  no `.outline()`); the destructive action is the danger button on the end edge.
+
 ## Reference
 
 - GPUI Kit's 17 semantic tokens: https://gpui-kit.com/shell/styling.md#colours
