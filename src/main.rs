@@ -3,7 +3,7 @@ mod project;
 mod script;
 mod theme;
 
-use app::{BedubApp, NextField};
+use app::{BedubApp, CloseProject, NextField};
 use gpui_kit::component::theme::Theme;
 use gpui_kit::*;
 
@@ -12,7 +12,10 @@ fn main() {
         .with_assets(assets::Assets)
         .run(|cx: &mut App| {
             init(cx);
-            cx.bind_keys([KeyBinding::new("tab", NextField, Some("new-project"))]);
+            cx.bind_keys([
+                KeyBinding::new("tab", NextField, Some("new-project")),
+                KeyBinding::new("ctrl-w", CloseProject, None),
+            ]);
 
             let fonts = vec![include_bytes!("../assets/fonts/geist/Geist[wght].ttf")
                 .as_slice()

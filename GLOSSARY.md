@@ -20,6 +20,14 @@ _Avoid_: Title, filename
 The folder the user chose to hold a Project's files. Projects from every location are listed together in the Project Browser.
 _Avoid_: Path, directory, save location
 
+**Close Project**:
+Saving the Script, ending work on the open Project and returning to the Project Browser.
+_Avoid_: Back, close file, close window
+
+**Exit**:
+Quitting the app, as distinct from closing a Project.
+_Avoid_: Quit project, close
+
 **Script**:
 A Project's material to be dubbed, as an ordered list of lines. Written in the Editor and saved into the Project.
 _Avoid_: Text, document, transcript

@@ -6,8 +6,9 @@ use gpui_kit::component::{
     form::{Field, Form},
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
     label::Label,
-    menu::{ContextMenuExt as _, PopupMenuItem},
-    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, WindowExt as _,
+    menu::{AppMenuBar, ContextMenuExt as _, PopupMenuItem},
+    ActiveTheme as _, Disableable as _, GlobalState, Icon, IconName, Selectable as _,
+    WindowExt as _,
 };
 use gpui_kit::{prelude::*, *};
 
@@ -34,7 +35,26 @@ const BODY_WEIGHT: FontWeight = FontWeight(440.);
 /// How long typing must pause before the Script is written.
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 
-actions!(bedub, [NextField]);
+actions!(bedub, [NextField, CloseProject, Exit]);
+
+/// Close Project disables while no Project is open.
+fn app_menus(has_project: bool) -> Vec<Menu> {
+    vec![Menu::new("File").items([
+        MenuItem::action("Close Project", CloseProject).disabled(!has_project),
+        MenuItem::separator(),
+        MenuItem::action("Exit", Exit),
+    ])]
+}
+
+/// Replaces the stored menus; the menu bar renders from that store.
+fn install_app_menus(has_project: bool, cx: &mut App) {
+    GlobalState::global_mut(cx).set_app_menus(
+        app_menus(has_project)
+            .into_iter()
+            .map(Menu::owned)
+            .collect(),
+    );
+}
 
 pub struct BedubApp {
     store: Store,
@@ -43,6 +63,7 @@ pub struct BedubApp {
     search: Entity<InputState>,
     open: Option<Project>,
     script: Entity<TextareaState>,
+    menu_bar: Entity<AppMenuBar>,
     save_generation: u64,
     error: Option<String>,
     _search_sub: Subscription,
@@ -70,10 +91,25 @@ impl BedubApp {
         });
 
         let this = cx.entity().downgrade();
+        let window_close = this.clone();
         window.on_window_should_close(cx, move |_, cx| {
-            let _ = this.update(cx, |this, cx| this.save_script(cx));
-            true
+            window_close
+                .update(cx, |this, cx| this.save_script(cx))
+                .unwrap_or(true)
         });
+
+        // Global so Ctrl+W works with nothing focused, not only inside the Editor.
+        let close = this.clone();
+        App::on_action(cx, move |_: &CloseProject, cx| {
+            let _ = close.update(cx, |this, cx| this.close_project(cx));
+        });
+        let exit = this.clone();
+        App::on_action(cx, move |_: &Exit, cx| {
+            let _ = exit.update(cx, |this, cx| this.exit_app(cx));
+        });
+
+        install_app_menus(false, cx);
+        let menu_bar = AppMenuBar::new(cx);
 
         Self {
             projects: store.list(),
@@ -82,6 +118,7 @@ impl BedubApp {
             search,
             open: None,
             script,
+            menu_bar,
             save_generation: 0,
             error: None,
             _search_sub: search_sub,
@@ -126,6 +163,7 @@ impl BedubApp {
                     .update(cx, |state, cx| state.set_value(text, window, cx));
                 self.open = Some(project);
                 self.error = None;
+                self.refresh_menus(cx);
                 cx.notify();
             }
             Err(e) => self.error = Some(e),
@@ -133,10 +171,33 @@ impl BedubApp {
     }
 
     fn back_to_browser(&mut self, cx: &mut Context<Self>) {
-        self.save_script(cx);
+        if !self.save_script(cx) {
+            cx.notify();
+            return;
+        }
         self.open = None;
+        self.refresh_menus(cx);
         self.reload();
         cx.notify();
+    }
+
+    fn refresh_menus(&self, cx: &mut Context<Self>) {
+        install_app_menus(self.open.is_some(), cx);
+        self.menu_bar.update(cx, |bar, cx| bar.reload(cx));
+    }
+
+    fn close_project(&mut self, cx: &mut Context<Self>) {
+        if self.open.is_some() {
+            self.back_to_browser(cx);
+        }
+    }
+
+    fn exit_app(&mut self, cx: &mut Context<Self>) {
+        if self.save_script(cx) {
+            cx.quit();
+        } else {
+            cx.notify();
+        }
     }
 
     /// Each keystroke supersedes the previous wait, so a save only runs once typing pauses.
@@ -155,11 +216,12 @@ impl BedubApp {
     }
 
     /// Script lines are trimmed on the way out, not while typing.
-    fn save_script(&mut self, cx: &mut Context<Self>) {
+    /// Returns whether the Script made it to disk, so Exit can refuse to quit.
+    fn save_script(&mut self, cx: &mut Context<Self>) -> bool {
         // an immediate save (Back, close) supersedes any debounced one still waiting
         self.save_generation += 1;
         let Some(project) = self.open.clone() else {
-            return;
+            return true;
         };
         let text = self.script.read(cx).value().to_string();
         let lines = script::parse_lines(&text);
@@ -168,8 +230,12 @@ impl BedubApp {
                 self.open = Some(saved);
                 self.reload();
                 self.error = None;
+                true
             }
-            Err(e) => self.error = Some(e),
+            Err(e) => {
+                self.error = Some(e);
+                false
+            }
         }
     }
 
@@ -447,7 +513,6 @@ impl BedubApp {
     }
 
     fn editor_view(&self, project: &Project, cx: &mut Context<Self>) -> AnyElement {
-        let app = cx.entity();
         div()
             .flex()
             .flex_col()
@@ -465,14 +530,6 @@ impl BedubApp {
                     .bg(cx.theme().title_bar)
                     .border_b_1()
                     .border_color(cx.theme().border)
-                    .child(
-                        Button::new("back")
-                            .label("\u{2190} Projects")
-                            .ghost()
-                            .on_click(move |_, _, cx| {
-                                app.update(cx, |this, cx| this.back_to_browser(cx));
-                            }),
-                    )
                     .child(
                         Label::new(project.name.clone())
                             .text_base()
@@ -497,10 +554,28 @@ impl BedubApp {
 
 impl Render for BedubApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if let Some(project) = self.open.clone() {
-            return self.editor_view(&project, cx);
-        }
-        self.browser(window, cx)
+        let content = if let Some(project) = self.open.clone() {
+            self.editor_view(&project, cx)
+        } else {
+            self.browser(window, cx)
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .h(px(32.))
+                    .px_2()
+                    .bg(cx.theme().title_bar)
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(self.menu_bar.clone()),
+            )
+            .child(div().flex_1().min_h(px(0.)).child(content))
     }
 }
 
@@ -853,7 +928,54 @@ fn ago(timestamp: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::grid_cols;
+    use super::{app_menus, grid_cols, MenuItem};
+
+    #[test]
+    fn file_offers_close_project_separated_from_exit() {
+        let menus = app_menus(false);
+        let file = menus
+            .iter()
+            .find(|menu| menu.name == "File")
+            .expect("a File menu");
+
+        let labels: Vec<String> = file
+            .items
+            .iter()
+            .map(|item| match item {
+                MenuItem::Action { name, .. } => name.to_string(),
+                MenuItem::Separator => "-".to_owned(),
+                _ => panic!("File holds only actions and a separator"),
+            })
+            .collect();
+
+        assert_eq!(labels.len(), 3);
+        assert_eq!(labels[0], "Close Project");
+        assert_eq!(labels[1], "-");
+        assert_eq!(labels[2], "Exit");
+    }
+
+    #[test]
+    fn close_project_is_disabled_until_a_project_opens() {
+        let disabled = |has_project| {
+            app_menus(has_project)
+                .into_iter()
+                .find(|menu| menu.name.as_ref() == "File")
+                .and_then(|menu| {
+                    menu.items.into_iter().find_map(|item| match item {
+                        MenuItem::Action { name, disabled, .. }
+                            if name.as_ref() == "Close Project" =>
+                        {
+                            Some(disabled)
+                        }
+                        _ => None,
+                    })
+                })
+                .expect("a Close Project item")
+        };
+
+        assert!(disabled(false));
+        assert!(!disabled(true));
+    }
 
     #[test]
     fn grid_counts_columns_to_the_cap() {
