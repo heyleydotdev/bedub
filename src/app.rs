@@ -1,7 +1,8 @@
 use std::{path::PathBuf, time::Duration};
 
 use gpui_kit::component::{
-    button::{Button, ButtonVariants as _},
+    button::{Button, ButtonGroup, ButtonVariants as _},
+    dialog::DialogFooter,
     form::{Field, Form},
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
     label::Label,
@@ -16,6 +17,10 @@ use crate::{
 };
 
 const CARD_WIDTH: f32 = 230.;
+/// Heading text: 15px at the theme's base size, a touch over normal.
+const HEADING_WEIGHT: FontWeight = FontWeight(530.);
+/// Everything that is not a heading; inherited from each view root.
+const BODY_WEIGHT: FontWeight = FontWeight(440.);
 /// How long typing must pause before the Script is written.
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 
@@ -98,12 +103,15 @@ impl BedubApp {
         let location = self.store.default_location().display().to_string();
         let app = cx.entity().downgrade();
         let view = cx.new(|cx| NewProject::new(app, name, location, window, cx));
-        window.open_dialog(cx, move |dialog, _, _| {
+        let actions = cx.new(|cx| NewProjectActions::new(view.clone(), cx));
+        window.open_dialog(cx, move |dialog, _, cx| {
             dialog
                 .title("New Project")
+                .bg(cx.theme().popover)
                 .width(px(500.))
                 .overlay_closable(true)
                 .child(view.clone())
+                .footer(actions.clone())
         });
     }
 
@@ -205,26 +213,43 @@ impl BedubApp {
         }
     }
 
-    fn on_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if event.keystroke.key == "escape" {
-            self.cancel_rename(cx);
+            if self.renaming.is_some() {
+                self.cancel_rename(cx);
+            } else {
+                self.blur_search(window, cx);
+            }
         }
     }
 
-    fn sort_button(&self, label: &'static str, sort: Sort, cx: &mut Context<Self>) -> Button {
-        let active = self.sort == sort;
+    fn blur_search(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search.read(cx).focus_handle(cx).is_focused(window) {
+            window.blur(cx);
+        }
+    }
+
+    fn sort_group(&self, cx: &mut Context<Self>) -> ButtonGroup {
         let app = cx.entity();
-        Button::new(label)
-            .label(label)
-            .selected(active)
-            .when(active, |button| button.secondary())
-            .when(!active, |button| button.ghost())
-            .on_click(move |_, _, cx| {
-                app.update(cx, |this, cx| {
-                    this.sort = sort;
-                    cx.notify();
-                });
-            })
+        let button = |label: &'static str, sort: Sort| {
+            let app = app.clone();
+            Button::new(label)
+                .label(label)
+                .ghost()
+                .selected(self.sort == sort)
+                .on_click(move |_, _, cx| {
+                    app.update(cx, |this, cx| {
+                        this.sort = sort;
+                        cx.notify();
+                    });
+                })
+        };
+        // Unpadded so the group is exactly as tall as its Medium buttons, like inputs.
+        ButtonGroup::new("sort")
+            .bg(cx.theme().muted)
+            .rounded(cx.theme().radius)
+            .child(button("Last modified", Sort::Modified))
+            .child(button("Name A\u{2013}Z", Sort::Name))
     }
 
     fn card(&self, project: &Project, cx: &mut Context<Self>) -> AnyElement {
@@ -234,12 +259,14 @@ impl BedubApp {
         let confirming = self.confirm_delete.as_deref() == Some(id.as_str());
 
         let title = if renaming {
-            Input::new(&self.rename).h(px(30.)).into_any_element()
+            Input::new(&self.rename)
+                .bg(cx.theme().muted)
+                .into_any_element()
         } else {
             Label::new(project.name.clone())
                 .id(ElementId::Name(format!("name-{id}").into()))
                 .text_base()
-                .font_weight(FontWeight::MEDIUM)
+                .font_weight(HEADING_WEIGHT)
                 .whitespace_nowrap()
                 .overflow_hidden()
                 .into_any_element()
@@ -286,7 +313,7 @@ impl BedubApp {
                 .child(
                     Label::new(format!("Delete {}?", project.name))
                         .id(ElementId::Name(format!("confirm-{id}").into()))
-                        .text_xs()
+                        .text_sm()
                         .text_color(cx.theme().muted_foreground),
                 )
                 .child(cancel)
@@ -295,7 +322,7 @@ impl BedubApp {
         } else {
             Label::new(format!("Updated {}", ago(project.updated_at)))
                 .id(ElementId::Name(format!("updated-{id}").into()))
-                .text_xs()
+                .text_sm()
                 .text_color(cx.theme().muted_foreground)
                 .into_any_element()
         };
@@ -385,21 +412,36 @@ impl BedubApp {
             .flex()
             .items_center()
             .gap_3()
-            .child(Label::new("Projects").text_xl())
+            .child(
+                Label::new("Projects")
+                    .text_base()
+                    .font_weight(HEADING_WEIGHT),
+            )
             .child(
                 Label::new(format!("{}", self.projects.len()))
-                    .text_xs()
+                    .text_sm()
                     .text_color(cx.theme().muted_foreground),
             )
             .child(div().flex_1())
-            .child(div().w(px(240.)).child(Input::new(&self.search).h(px(30.))))
-            .child(self.sort_button("Last modified", Sort::Modified, cx))
-            .child(self.sort_button("Name A\u{2013}Z", Sort::Name, cx))
+            .child(
+                div()
+                    .w(px(240.))
+                    // The dialog overlays the Browser, so only blur our own field.
+                    .on_mouse_down_out(
+                        cx.listener(|this, _, window, cx| this.blur_search(window, cx)),
+                    )
+                    .child(Input::new(&self.search).bg(cx.theme().muted)),
+            )
+            .child(self.sort_group(cx))
             .child(create);
 
         let mut grid = div().flex().flex_wrap().gap_4();
         if visible.is_empty() {
-            grid = grid.child(Label::new(empty).text_color(cx.theme().muted_foreground));
+            grid = grid.child(
+                Label::new(empty)
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground),
+            );
         } else {
             for project in visible {
                 grid = grid.child(self.card(project, cx));
@@ -413,11 +455,12 @@ impl BedubApp {
             .h_full()
             .gap_4()
             .p_6()
+            .font_weight(BODY_WEIGHT)
             .overflow_hidden()
             .on_key_down(cx.listener(Self::on_key))
             .child(header)
             .when_some(self.error.clone(), |this, error| {
-                this.child(Label::new(error).text_xs().text_color(cx.theme().danger))
+                this.child(Label::new(error).text_sm().text_color(cx.theme().danger))
             })
             .child(div().id("grid").flex_1().overflow_y_scroll().child(grid))
             .into_any_element()
@@ -431,6 +474,7 @@ impl BedubApp {
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
+            .font_weight(BODY_WEIGHT)
             .child(
                 div()
                     .flex()
@@ -438,7 +482,7 @@ impl BedubApp {
                     .gap_3()
                     .h(px(48.))
                     .px_4()
-                    .bg(cx.theme().muted)
+                    .bg(cx.theme().title_bar)
                     .border_b_1()
                     .border_color(cx.theme().border)
                     .child(
@@ -452,11 +496,11 @@ impl BedubApp {
                     .child(
                         Label::new(project.name.clone())
                             .text_base()
-                            .font_weight(FontWeight::MEDIUM),
+                            .font_weight(HEADING_WEIGHT),
                     )
                     .child(div().flex_1())
                     .when_some(self.error.clone(), |this, error| {
-                        this.child(Label::new(error).text_xs().text_color(cx.theme().danger))
+                        this.child(Label::new(error).text_sm().text_color(cx.theme().danger))
                     }),
             )
             .child(
@@ -553,10 +597,6 @@ impl NewProject {
         }
     }
 
-    fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        window.close_dialog(cx);
-    }
-
     /// Tab swaps between the name and the location, as the Browser documented.
     fn next_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.name.read(cx).focus_handle(cx);
@@ -596,14 +636,12 @@ impl NewProject {
 
 impl Render for NewProject {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let can_create = !self.name.read(cx).value().trim().is_empty();
-        let cancel = cx.entity().downgrade();
-        let submit = cx.entity().downgrade();
         let app = cx.entity();
         let this = cx.entity().downgrade();
 
         div()
             .key_context("new-project")
+            .font_weight(BODY_WEIGHT)
             .on_action(move |_: &NextField, window, cx| {
                 let _ = this.update(cx, |this, cx| this.next_field(window, cx));
             })
@@ -612,7 +650,7 @@ impl Render for NewProject {
                     .child(
                         Field::new()
                             .label("Name")
-                            .child(Input::new(&self.name).h(px(30.))),
+                            .child(Input::new(&self.name).bg(cx.theme().muted)),
                     )
                     .child(
                         Field::new().label("Location").child(
@@ -623,7 +661,7 @@ impl Render for NewProject {
                                     div()
                                         .flex_1()
                                         .min_w(px(0.))
-                                        .child(Input::new(&self.location).h(px(30.))),
+                                        .child(Input::new(&self.location).bg(cx.theme().muted)),
                                 )
                                 .child(Button::new("browse").label("Browse\u{2026}").on_click(
                                     move |_, window, cx| {
@@ -636,32 +674,57 @@ impl Render for NewProject {
                         form.child(
                             Field::new()
                                 .label_indent(false)
-                                .child(Label::new(error).text_xs().text_color(cx.theme().danger)),
+                                .child(Label::new(error).text_sm().text_color(cx.theme().danger)),
                         )
-                    })
-                    .footer(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .gap_2()
-                            .child(Button::new("new-cancel").label("Cancel").on_click(
-                                move |_, window, cx| {
-                                    let _ = cancel.update(cx, |this, cx| this.cancel(window, cx));
-                                },
-                            ))
-                            .child(
-                                Button::new("new-create")
-                                    .primary()
-                                    .label("Create")
-                                    .disabled(!can_create)
-                                    .on_click(move |_, window, cx| {
-                                        let _ =
-                                            submit.update(cx, |this, cx| this.submit(window, cx));
-                                    }),
-                            ),
-                    ),
+                    }),
             )
             .into_any_element()
+    }
+}
+
+/// The dialog footer, kept as its own view so it re-renders when the name
+/// changes and Create's disabled state stays current.
+struct NewProjectActions {
+    view: Entity<NewProject>,
+    _view_sub: Subscription,
+}
+
+impl NewProjectActions {
+    fn new(view: Entity<NewProject>, cx: &mut Context<Self>) -> Self {
+        let _view_sub = cx.observe(&view, |_, _, cx| cx.notify());
+        Self { view, _view_sub }
+    }
+}
+
+impl Render for NewProjectActions {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let can_create = !self.view.read(cx).name.read(cx).value().trim().is_empty();
+        let view = self.view.downgrade();
+
+        DialogFooter::new()
+            // Bleed by the dialog's padding so the band spans the surface and
+            // its rounded corners sit on the dialog's own.
+            // shortcut: the kit fixes that padding at 16px, upgrade if it becomes theme-driven
+            .mx(px(-16.))
+            .mb(px(-16.))
+            .bg(cx.theme().secondary)
+            .font_weight(BODY_WEIGHT)
+            .px_4()
+            .py_3()
+            .child(
+                Button::new("new-cancel")
+                    .label("Cancel")
+                    .on_click(|_, window, cx| window.close_dialog(cx)),
+            )
+            .child(
+                Button::new("new-create")
+                    .primary()
+                    .label("Create")
+                    .disabled(!can_create)
+                    .on_click(move |_, window, cx| {
+                        let _ = view.update(cx, |this, cx| this.submit(window, cx));
+                    }),
+            )
     }
 }
 

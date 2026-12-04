@@ -53,6 +53,10 @@ stack is Rust + GPUI (a desktop app), so web/React/API conventions do not apply 
 - Colours and values reused within a view live as constants at the top of the view module.
   A one-off size used once may stay inline.
 
+## Design standards
+
+Read `DESIGN_STANDARDS.md`.
+
 ## Tests
 
 - Test behaviour through public seams, not private helpers or rendering internals.

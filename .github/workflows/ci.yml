@@ -12,5 +12,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
       - run: cargo fmt --check
       - run: cargo test --locked
