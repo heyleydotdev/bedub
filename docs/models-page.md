@@ -5,12 +5,13 @@ downloader is a mock.
 
 ## Layout
 
-- Header band, matching the Editor's: Models heading with the catalogue count.
-- A responsive grid of Model cards, using the Project Browser's column math with a wider
-  minimum because a card carries more.
-- Card: voice name, Model info button, Hugging Face repository, chips (`Male`/`Female`,
-  `Sinhala`, `VITS · 22 kHz`, `MPL-2.0`), then a full-width progress bar and status line
-  for a started download, then the state's actions.
+- The Editor's 48px header band in the title bar's colour: Models heading with the
+  catalogue count.
+- A responsive grid of Model cards on the Project Browser's column math, with a 280px
+  minimum because a card carries more, capped at four columns.
+- Card: voice name, Model info button, Hugging Face repository, wrapping chips
+  (`Male`/`Female`, `Sinhala`, `VITS · 22 kHz`, `MPL-2.0`), then a full-width progress bar
+  with its status line beneath, then the state's actions pinned to the bottom-right.
 - The title bar ends with a download queue button: a dot shows the queue's state and its
   popover lists every started download with a summary and per-Model progress.
 
