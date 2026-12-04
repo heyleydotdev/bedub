@@ -11,7 +11,7 @@ use gpui_kit::component::{
     },
     label::Label,
     menu::{AppMenuBar, ContextMenuExt as _, PopupMenuItem},
-    ActiveTheme as _, Disableable as _, GlobalState, Icon, IconName, Selectable as _,
+    ActiveTheme as _, Disableable as _, GlobalState, Icon, IconName, Selectable as _, TitleBar,
     WindowExt as _,
 };
 use gpui_kit::{prelude::*, *};
@@ -41,7 +41,7 @@ const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 
 actions!(bedub, [NextField, CloseProject, Exit, About]);
 
-const APP_NAME: &str = "Bedub";
+pub const APP_NAME: &str = "Bedub";
 const ABOUT_DESCRIPTION: &str =
     "Desktop app for producing TTS audio from written material, using AI voice models.";
 
@@ -631,15 +631,29 @@ impl Render for BedubApp {
             .size_full()
             .on_action(cx.listener(Self::on_about))
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .h(px(32.))
-                    .px_2()
-                    .bg(cx.theme().title_bar)
-                    .border_b_1()
+                TitleBar::new()
+                    .bg(cx.theme().secondary)
                     .border_color(cx.theme().border)
-                    .child(self.menu_bar.clone()),
+                    // On Linux the kit close button removes the window directly,
+                    // bypassing the should-close save that native decorations run.
+                    .on_close_window(cx.listener(|this, _, window, cx| {
+                        if this.save_script(cx) {
+                            window.remove_window();
+                        }
+                    }))
+                    .child(
+                        Label::new(APP_NAME)
+                            .text_base()
+                            .font_weight(HEADING_WEIGHT)
+                            .mr_4(),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .h_full()
+                            .child(self.menu_bar.clone()),
+                    ),
             )
             .child(div().flex_1().min_h(px(0.)).child(content))
     }

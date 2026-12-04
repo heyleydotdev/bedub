@@ -5,6 +5,8 @@ Dark only. Every color comes from `cx.theme()`; the palette lives in `src/theme.
 ## GPUI
 
 - Follow gpui-kit patterns; use the @gpui-kit skill.
+- The window draws its own title bar with `TitleBar`; build window options from
+  `TitleBar::window_options()` so the native title bar stays hidden.
 - Keep components focused, reusable, and on the existing state patterns.
 - Use kit classes (`p_3`, `gap_4`, `rounded`, `text_sm`) over raw pixels.
 - Spacing moves in 4px steps.

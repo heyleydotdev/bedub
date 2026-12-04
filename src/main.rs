@@ -3,8 +3,8 @@ mod project;
 mod script;
 mod theme;
 
-use app::{BedubApp, CloseProject, NextField};
-use gpui_kit::component::theme::Theme;
+use app::{BedubApp, CloseProject, NextField, APP_NAME};
+use gpui_kit::component::{theme::Theme, TitleBar};
 use gpui_kit::*;
 
 fn main() {
@@ -30,10 +30,10 @@ fn main() {
                     window_bounds: Some(bounds),
                     window_min_size: Some(size(px(1024.), px(600.))),
                     titlebar: Some(TitlebarOptions {
-                        title: Some("Bedub".into()),
-                        ..Default::default()
+                        title: Some(APP_NAME.into()),
+                        ..TitleBar::title_bar_options()
                     }),
-                    ..Default::default()
+                    ..TitleBar::window_options()
                 },
                 cx,
                 |window, cx| cx.new(|cx| BedubApp::new(window, cx)),
