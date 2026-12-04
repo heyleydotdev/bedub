@@ -25,6 +25,7 @@ fn main() {
             open_window(
                 WindowOptions {
                     window_bounds: Some(bounds),
+                    window_min_size: Some(size(px(1024.), px(600.))),
                     titlebar: Some(TitlebarOptions {
                         title: Some("Bedub".into()),
                         ..Default::default()

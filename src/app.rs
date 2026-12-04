@@ -16,7 +16,14 @@ use crate::{
     script,
 };
 
-const CARD_WIDTH: f32 = 230.;
+/// Narrowest a Project card may get; the grid only adds a column once it fits.
+const CARD_MIN_WIDTH: f32 = 230.;
+/// Past this many columns the cards widen instead, so wide windows do not turn them into slivers.
+const GRID_MAX_COLS: u16 = 6;
+/// The grid's `gap_4`, in px; column math runs before layout applies the class.
+const GRID_GAP: f32 = 16.;
+/// The Browser's `p_6` on both sides, in px (24 each); move with the root padding.
+const GRID_PADDING: f32 = 48.;
 const DIALOG_WIDTH: f32 = 500.;
 /// The dialog surface's inner padding; the footer band bleeds by this much to reach its edges.
 const DIALOG_PADDING: f32 = 16.;
@@ -320,7 +327,7 @@ impl BedubApp {
             .flex_col()
             .justify_between()
             .gap_2()
-            .w(px(CARD_WIDTH))
+            .w_full()
             .min_h(px(110.))
             .p_3()
             .rounded(cx.theme().radius)
@@ -334,6 +341,7 @@ impl BedubApp {
             })
             .on_click(open)
             .context_menu(move |menu, _, _| {
+                let menu = menu.min_w(px(200.));
                 let rename_app = menu_app.clone();
                 let rename_id = menu_id.clone();
                 let delete_app = menu_app.clone();
@@ -358,10 +366,12 @@ impl BedubApp {
             .into_any_element()
     }
 
-    fn browser(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn browser(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let app = cx.entity();
         let query = self.search.read(cx).value().to_string();
         let visible = visible_projects(&self.projects, &query, self.sort);
+        let width = window.viewport_size().width.as_f32();
+        let cols = grid_cols(width);
         let empty = if self.projects.is_empty() {
             "No projects yet. Create one."
         } else {
@@ -405,7 +415,7 @@ impl BedubApp {
             .child(self.sort_group(cx))
             .child(create);
 
-        let mut grid = div().flex().flex_wrap().gap_4();
+        let mut grid = div().grid().grid_cols(cols).gap_4();
         if visible.is_empty() {
             grid = grid.child(
                 Label::new(empty)
@@ -486,11 +496,11 @@ impl BedubApp {
 }
 
 impl Render for BedubApp {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(project) = self.open.clone() {
             return self.editor_view(&project, cx);
         }
-        self.browser(cx)
+        self.browser(window, cx)
     }
 }
 
@@ -825,6 +835,12 @@ fn dialog_footer(cx: &App) -> DialogFooter {
         .py_3()
 }
 
+/// How many equal-width columns fit a viewport, capped so cards keep growing.
+fn grid_cols(viewport_width: f32) -> u16 {
+    (((viewport_width - GRID_PADDING + GRID_GAP) / (CARD_MIN_WIDTH + GRID_GAP)).floor() as u16)
+        .clamp(1, GRID_MAX_COLS)
+}
+
 fn ago(timestamp: u64) -> String {
     let secs = now_millis().saturating_sub(timestamp) / 1000;
     match secs {
@@ -832,5 +848,18 @@ fn ago(timestamp: u64) -> String {
         60..=3599 => format!("{}m ago", secs / 60),
         3600..=86399 => format!("{}h ago", secs / 3600),
         _ => format!("{}d ago", secs / 86400),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::grid_cols;
+
+    #[test]
+    fn grid_counts_columns_to_the_cap() {
+        assert_eq!(grid_cols(320.), 1);
+        assert_eq!(grid_cols(1024.), 4);
+        assert_eq!(grid_cols(1600.), 6);
+        assert_eq!(grid_cols(2560.), 6);
     }
 }
