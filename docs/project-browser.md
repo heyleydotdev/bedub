@@ -8,6 +8,15 @@ Entry screen of Bedub. Premiere-Pro-like structure, minimal behavior.
 - Main area: grid of project cards — name, last modified date.
 - New Project dialog: name and location fields, Browse… (native folder picker), Cancel / Create.
 
+## Navigation
+
+- The title bar has Back and Forward chevrons between the app name and the menu bar.
+- They move through visited screens: Project Browser, Editor and Models page. Opening a
+  Project or the Models page, closing a Project, and opening Models from the Editor are new
+  navigations; a new navigation clears the Forward trail.
+- Back and Forward save the Script before leaving the Editor; a Project deleted since it
+  was visited is skipped.
+
 ## Behavior
 
 - Create opens the New Project dialog with the name preselected: `Untitled N`, one past the highest `Untitled N` already in use. Typing replaces the whole name; Esc leaves the dialog without typing.

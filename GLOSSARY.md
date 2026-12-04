@@ -55,3 +55,16 @@ _Avoid_: Model, speaker file, preset
 **Models page**:
 The screen listing the Model catalogue, where a Model is downloaded, paused, resumed or deleted.
 _Avoid_: Model store, downloads screen
+
+**Model info**:
+A read-only dialog listing a Model's repository, size and metadata, opened from its card.
+_Avoid_: Model detail page, settings
+
+**Download queue**:
+Every Model download that has been started, with its state and progress, shown in the
+title bar's popover.
+_Avoid_: Downloads page, transfers, jobs
+
+**Navigation history**:
+The trail of visited screens the title bar's Back and Forward chevrons move through.
+_Avoid_: Breadcrumbs, stack

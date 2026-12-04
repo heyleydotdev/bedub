@@ -11,10 +11,11 @@ use gpui_kit::component::{
     },
     label::Label,
     menu::{AppMenuBar, ContextMenuExt as _, PopupMenuItem},
+    popover::Popover,
     progress::Progress,
     tag::Tag,
-    ActiveTheme as _, Disableable as _, GlobalState, Icon, IconName, Selectable as _, TitleBar,
-    WindowExt as _,
+    ActiveTheme as _, Disableable as _, GlobalState, Icon, IconName, Selectable as _, Sizable as _,
+    TitleBar, WindowExt as _,
 };
 use gpui_kit::{prelude::*, *};
 
@@ -28,20 +29,21 @@ use crate::{
 const CARD_MIN_WIDTH: f32 = 230.;
 /// Past this many columns the cards widen instead, so wide windows do not turn them into slivers.
 const GRID_MAX_COLS: u16 = 6;
+/// Model cards carry tags, a progress bar and actions, so they need more room than Project cards.
+const MODEL_CARD_MIN_WIDTH: f32 = 280.;
+/// The catalogue is small; four cards per row is enough.
+const MODEL_GRID_MAX_COLS: u16 = 4;
 /// The grid's `gap_4`, in px; column math runs before layout applies the class.
 const GRID_GAP: f32 = 16.;
 /// The Browser's `p_6` on both sides, in px (24 each); move with the root padding.
 const GRID_PADDING: f32 = 48.;
+/// The header band shared by the Editor and Models page.
+const HEADER_HEIGHT: f32 = 48.;
 const DIALOG_WIDTH: f32 = 500.;
 /// The dialog surface's inner padding; the footer band bleeds by this much to reach its edges.
 const DIALOG_PADDING: f32 = 16.;
-/// Fixed slot for a Model card's actions, so changing buttons never move the tags.
-/// shortcut: fits the widest state (Downloaded plus Delete, ~191px); widen it if the actions grow.
-const MODEL_ACTIONS_WIDTH: f32 = 200.;
-/// Fixed slot for the download status text, so ticking numbers never resize the bar.
-/// shortcut: fits today's longest readout, "951 MB of 952 MB \u{00b7} 80 MB/s \u{00b7} 1s left"
-/// (~284px at `text_sm`); widen it if the copy grows.
-const DOWNLOAD_STATUS_WIDTH: f32 = 320.;
+/// The download queue popover's width.
+const QUEUE_WIDTH: f32 = 340.;
 /// The download status readout mixes numbers with labels, so its digits must be tabular;
 /// Geist Mono is loaded in `main.rs`. No other text uses it.
 const STATUS_FONT: &str = "Geist Mono";
@@ -54,11 +56,118 @@ const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 
 actions!(bedub, [NextField, CloseProject, Exit, About, Models]);
 
+/// A screen the title bar's back and forward chevrons can return to.
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum Location {
+    Browser,
+    Editor(String),
+    Models { under: Option<String> },
+}
+
+/// The trail of visited locations, with a cursor for Back and Forward.
+struct History {
+    entries: Vec<Location>,
+    index: usize,
+}
+
+impl History {
+    fn new() -> Self {
+        Self {
+            entries: vec![Location::Browser],
+            index: 0,
+        }
+    }
+
+    /// Adds a new destination, dropping any Forward trail, and does nothing when already there.
+    fn record(&mut self, location: Location) {
+        if self.entries.get(self.index) == Some(&location) {
+            return;
+        }
+        self.entries.truncate(self.index + 1);
+        self.entries.push(location);
+        self.index = self.entries.len() - 1;
+    }
+
+    /// Whether an earlier entry can still be shown; skipped entries do not count.
+    fn can_go_back(&self, available: impl Fn(&Location) -> bool) -> bool {
+        (0..self.index)
+            .rev()
+            .any(|index| available(&self.entries[index]))
+    }
+
+    /// Whether a later entry can still be shown; skipped entries do not count.
+    fn can_go_forward(&self, available: impl Fn(&Location) -> bool) -> bool {
+        (self.index + 1..self.entries.len()).any(|index| available(&self.entries[index]))
+    }
+}
+
+/// What the download queue button's dot says about the downloads.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum QueueTone {
+    Idle,
+    Failed,
+    Downloading,
+    Paused,
+    Finished,
+}
+
+/// A failure outranks running work, which outranks a pause, which outranks a finished queue.
+fn queue_tone(downloads: &[Download]) -> QueueTone {
+    let states = || downloads.iter().map(|download| download.state);
+    if states().any(|state| state == DownloadState::Failed) {
+        QueueTone::Failed
+    } else if states().any(|state| state == DownloadState::Downloading) {
+        QueueTone::Downloading
+    } else if states().any(|state| state == DownloadState::Paused) {
+        QueueTone::Paused
+    } else if states().any(|state| state == DownloadState::Downloaded) {
+        QueueTone::Finished
+    } else {
+        QueueTone::Idle
+    }
+}
+
+/// A one-line summary of every started download, or `None` when none has started.
+fn queue_summary(downloads: &[Download], models: &[models::Model]) -> Option<String> {
+    let started: Vec<_> = downloads
+        .iter()
+        .zip(models)
+        .filter(|(download, _)| download.state != DownloadState::NotDownloaded)
+        .collect();
+    if started.is_empty() {
+        return None;
+    }
+    let done: u64 = started.iter().map(|(download, _)| download.bytes).sum();
+    let total: u64 = started.iter().map(|(_, model)| model.bytes).sum();
+    let downloading = started
+        .iter()
+        .filter(|(download, _)| download.state == DownloadState::Downloading)
+        .count();
+    let head = if downloading > 0 {
+        format!("{downloading} downloading")
+    } else if started
+        .iter()
+        .any(|(download, _)| download.state == DownloadState::Failed)
+    {
+        "Download failed".to_owned()
+    } else if started
+        .iter()
+        .any(|(download, _)| download.state == DownloadState::Paused)
+    {
+        "Paused".to_owned()
+    } else {
+        "All downloads finished".to_owned()
+    };
+    Some(format!(
+        "{head} \u{00b7} {} of {}",
+        models::format_size(done),
+        models::format_size(total)
+    ))
+}
+
 pub const APP_NAME: &str = "Bedub";
 const ABOUT_DESCRIPTION: &str =
     "Desktop app for producing TTS audio from written material, using AI voice models.";
-const MODELS_DESCRIPTION: &str = "Sinhala voice models by Dialog Axiata and the University of \
-    Moratuwa, downloaded from Hugging Face.";
 
 /// Close Project disables while no Project is open.
 fn app_menus(has_project: bool) -> Vec<Menu> {
@@ -94,16 +203,17 @@ fn install_app_menus(has_project: bool, cx: &mut App) {
     );
 }
 
-/// Pins content to the end of a fixed-width slot, so a card's other children never move
-/// when the content's own width changes between states.
-fn fixed_slot(width: f32, child: impl IntoElement) -> impl IntoElement {
+/// The top band shared by the Editor and Models page: title row over the content.
+fn page_header(cx: &App) -> Div {
     div()
         .flex()
-        .flex_none()
         .items_center()
-        .justify_end()
-        .w(px(width))
-        .child(child)
+        .gap_3()
+        .h(px(HEADER_HEIGHT))
+        .px_4()
+        .bg(cx.theme().title_bar)
+        .border_b_1()
+        .border_color(cx.theme().border)
 }
 
 pub struct BedubApp {
@@ -113,6 +223,7 @@ pub struct BedubApp {
     search: Entity<InputState>,
     open: Option<Project>,
     models_open: bool,
+    history: History,
     downloads: Vec<Download>,
     downloads_ticking: bool,
     script: Entity<TextareaState>,
@@ -171,6 +282,7 @@ impl BedubApp {
             search,
             open: None,
             models_open: false,
+            history: History::new(),
             downloads: vec![Download::default(); models::CATALOGUE.len()],
             downloads_ticking: false,
             script,
@@ -214,11 +326,8 @@ impl BedubApp {
     fn open_project(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         match self.store.touch(id) {
             Ok(project) => {
-                let text = script::join_lines(&project.script);
-                self.script
-                    .update(cx, |state, cx| state.set_value(text, window, cx));
-                self.open = Some(project);
-                self.error = None;
+                self.show_editor(&project, window, cx);
+                self.history.record(Location::Editor(id.to_owned()));
                 self.refresh_menus(cx);
                 cx.notify();
             }
@@ -226,14 +335,95 @@ impl BedubApp {
         }
     }
 
-    fn back_to_browser(&mut self, cx: &mut Context<Self>) {
+    /// Loads a Project into the Editor and shows it, without touching its modified time.
+    fn show_editor(&mut self, project: &Project, window: &mut Window, cx: &mut Context<Self>) {
+        let text = script::join_lines(&project.script);
+        self.script
+            .update(cx, |state, cx| state.set_value(text, window, cx));
+        self.open = Some(project.clone());
+        self.models_open = false;
+        self.error = None;
+    }
+
+    /// The screen the app is showing, in the shape history records.
+    fn current_location(&self) -> Location {
+        if self.models_open {
+            Location::Models {
+                under: self.open.as_ref().map(|project| project.id.clone()),
+            }
+        } else if let Some(project) = &self.open {
+            Location::Editor(project.id.clone())
+        } else {
+            Location::Browser
+        }
+    }
+
+    /// A screen is reachable unless it is an Editor whose Project was deleted.
+    fn location_available(&self, location: &Location) -> bool {
+        match location {
+            Location::Editor(id) => self.projects.iter().any(|project| &project.id == id),
+            Location::Browser | Location::Models { .. } => true,
+        }
+    }
+
+    /// Shows a recorded location; a Project deleted since it was recorded returns false.
+    fn apply_location(
+        &mut self,
+        location: &Location,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match location {
+            Location::Browser => {
+                self.open = None;
+                self.models_open = false;
+                self.error = None;
+                true
+            }
+            Location::Editor(id) => {
+                let Some(project) = self
+                    .projects
+                    .iter()
+                    .find(|project| &project.id == id)
+                    .cloned()
+                else {
+                    return false;
+                };
+                self.show_editor(&project, window, cx);
+                true
+            }
+            Location::Models { under } => {
+                let project = under.as_ref().and_then(|id| {
+                    self.projects
+                        .iter()
+                        .find(|project| &project.id == id)
+                        .cloned()
+                });
+                if let Some(project) = project {
+                    self.show_editor(&project, window, cx);
+                } else {
+                    self.open = None;
+                }
+                self.models_open = true;
+                self.error = None;
+                true
+            }
+        }
+    }
+
+    /// Navigates to a location, saving the Script first and clearing the Forward trail.
+    fn navigate_to(&mut self, location: Location, window: &mut Window, cx: &mut Context<Self>) {
+        if self.current_location() == location {
+            return;
+        }
         if !self.save_script(cx) {
             cx.notify();
             return;
         }
-        self.open = None;
-        self.refresh_menus(cx);
-        self.reload();
+        if self.apply_location(&location, window, cx) {
+            self.history.record(location);
+            self.refresh_menus(cx);
+        }
         cx.notify();
     }
 
@@ -243,25 +433,55 @@ impl BedubApp {
     }
 
     fn close_project(&mut self, cx: &mut Context<Self>) {
-        if self.open.is_some() {
-            self.back_to_browser(cx);
+        if self.open.is_none() || !self.save_script(cx) {
+            cx.notify();
+            return;
         }
+        self.open = None;
+        self.models_open = false;
+        self.error = None;
+        self.history.record(Location::Browser);
+        self.refresh_menus(cx);
+        cx.notify();
     }
 
     /// Models sits above the Browser and Editor; opening it saves the Script and keeps the
     /// Project open, so Back returns to the Editor.
-    fn open_models(&mut self, cx: &mut Context<Self>) {
+    fn open_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let under = self.open.as_ref().map(|project| project.id.clone());
+        self.navigate_to(Location::Models { under }, window, cx);
+    }
+
+    fn history_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.save_script(cx) {
             cx.notify();
             return;
         }
-        self.models_open = true;
-        cx.notify();
+        for index in (0..self.history.index).rev() {
+            let location = self.history.entries[index].clone();
+            if self.apply_location(&location, window, cx) {
+                self.history.index = index;
+                self.refresh_menus(cx);
+                cx.notify();
+                return;
+            }
+        }
     }
 
-    fn close_models(&mut self, cx: &mut Context<Self>) {
-        self.models_open = false;
-        cx.notify();
+    fn history_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.save_script(cx) {
+            cx.notify();
+            return;
+        }
+        for index in self.history.index + 1..self.history.entries.len() {
+            let location = self.history.entries[index].clone();
+            if self.apply_location(&location, window, cx) {
+                self.history.index = index;
+                self.refresh_menus(cx);
+                cx.notify();
+                return;
+            }
+        }
     }
 
     fn start_download(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -556,14 +776,14 @@ impl BedubApp {
     }
 
     /// Escape leaves the Models page; dialogs render outside this tree and handle their own.
-    fn on_root_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_root_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.models_open && event.keystroke.key == "escape" {
-            self.close_models(cx);
+            self.history_back(window, cx);
         }
     }
 
-    fn on_models(&mut self, _: &Models, _: &mut Window, cx: &mut Context<Self>) {
-        self.open_models(cx);
+    fn on_models(&mut self, _: &Models, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_models(window, cx);
     }
 
     fn on_about(&mut self, _: &About, window: &mut Window, cx: &mut Context<Self>) {
@@ -683,7 +903,7 @@ impl BedubApp {
         let query = self.search.read(cx).value().to_string();
         let visible = visible_projects(&self.projects, &query, self.sort);
         let width = window.viewport_size().width.as_f32();
-        let cols = grid_cols(width);
+        let cols = grid_cols(width, CARD_MIN_WIDTH, GRID_MAX_COLS);
         let empty = if self.projects.is_empty() {
             "No projects yet. Create one."
         } else {
@@ -758,63 +978,102 @@ impl BedubApp {
             .into_any_element()
     }
 
-    fn models_page(&self, cx: &mut Context<Self>) -> AnyElement {
-        let back_app = cx.entity();
-        let back = Button::new("models-back")
-            .ghost()
-            .icon(IconName::ArrowLeft)
-            .label("Back")
-            .on_click(move |_, _, cx| {
-                back_app.update(cx, |this, cx| this.close_models(cx));
-            });
+    fn models_page(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let width = window.viewport_size().width.as_f32();
+        let cols = grid_cols(width, MODEL_CARD_MIN_WIDTH, MODEL_GRID_MAX_COLS);
 
-        let header = div()
-            .flex()
-            .items_center()
-            .gap_3()
-            .child(back)
+        let mut grid = div().grid().grid_cols(cols).gap_4();
+        for (index, model) in models::CATALOGUE.iter().enumerate() {
+            grid = grid.child(self.model_card(index, model, cx));
+        }
+
+        let header = page_header(cx)
             .child(Label::new("Models").text_base().font_weight(HEADING_WEIGHT))
             .child(
                 Label::new(models::CATALOGUE.len().to_string())
                     .text_sm()
                     .text_color(cx.theme().muted_foreground),
             )
-            .child(div().flex_1());
-
-        let mut list = div().flex().flex_col().gap_3();
-        for (index, model) in models::CATALOGUE.iter().enumerate() {
-            list = list.child(self.model_row(index, model, cx));
-        }
+            .when_some(self.error.clone(), |this, error| {
+                this.child(Label::new(error).text_sm().text_color(cx.theme().danger))
+            });
 
         div()
             .flex()
             .flex_col()
-            .flex_1()
-            .h_full()
-            .gap_4()
-            .p_6()
+            .size_full()
             .font_weight(BODY_WEIGHT)
             .overflow_hidden()
             .child(header)
             .child(
-                Label::new(MODELS_DESCRIPTION)
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground),
-            )
-            .child(
                 div()
-                    .id("models-list")
+                    .id("models-grid")
                     .flex_1()
+                    .min_h(px(0.))
+                    .p_6()
                     .overflow_y_scroll()
-                    .child(list),
+                    .child(grid),
             )
             .into_any_element()
     }
 
-    fn model_row(&self, index: usize, model: &models::Model, cx: &mut Context<Self>) -> AnyElement {
+    fn open_model_info_dialog(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(model) = models::CATALOGUE.get(index) else {
+            return;
+        };
+        let title = model.voice.name.to_owned();
+        let rows = [
+            ("Repository", model.repo.to_owned()),
+            ("Size", models::format_mb(model.bytes)),
+            (
+                "Gender",
+                if model.voice.female { "Female" } else { "Male" }.to_owned(),
+            ),
+            ("Language", "Sinhala".to_owned()),
+            ("Architecture", "VITS \u{00b7} 22 kHz".to_owned()),
+            ("Licence", "MPL-2.0".to_owned()),
+        ];
+
+        window.open_dialog(cx, move |dialog, _, cx| {
+            dialog
+                .title(title.clone())
+                .bg(cx.theme().popover)
+                .width(px(DIALOG_WIDTH))
+                .overlay_closable(true)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .font_weight(BODY_WEIGHT)
+                        .children(rows.iter().map(|(label, value)| info_row(label, value, cx))),
+                )
+                .footer(
+                    dialog_footer(cx).mb(px(-DIALOG_PADDING)).child(
+                        Button::new("model-info-close")
+                            .label("Close")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    ),
+                )
+        });
+    }
+
+    fn model_card(
+        &self,
+        index: usize,
+        model: &models::Model,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let download = self.downloads[index];
+        let app = cx.entity();
         let tags = div()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap_1()
             .child(tag(if model.voice.female { "Female" } else { "Male" }))
@@ -822,10 +1081,25 @@ impl BedubApp {
             .child(tag("VITS \u{00b7} 22 kHz"))
             .child(tag("MPL-2.0"));
 
+        let info = Button::new(ElementId::Name(format!("info-{index}").into()))
+            .ghost()
+            .small()
+            .icon(IconName::Info)
+            .tooltip("Model info")
+            .accessibility_label("Model info")
+            .on_click(move |_, window, cx| {
+                app.update(cx, |this, cx| {
+                    this.open_model_info_dialog(index, window, cx)
+                });
+            });
+
         div()
             .flex()
             .flex_col()
+            .justify_between()
             .gap_3()
+            .w_full()
+            .min_h(px(200.))
             .p_4()
             .rounded(cx.theme().radius)
             .bg(cx.theme().muted)
@@ -834,35 +1108,39 @@ impl BedubApp {
             .child(
                 div()
                     .flex()
-                    .items_center()
-                    .gap_4()
+                    .flex_col()
+                    .gap_3()
                     .child(
                         div()
                             .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .gap_1()
+                            .items_start()
+                            .gap_2()
                             .child(
-                                Label::new(model.voice.name)
-                                    .text_base()
-                                    .font_weight(HEADING_WEIGHT),
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .gap_1()
+                                    .child(
+                                        Label::new(model.voice.name)
+                                            .text_base()
+                                            .font_weight(HEADING_WEIGHT),
+                                    )
+                                    .child(
+                                        Label::new(model.repo)
+                                            .text_sm()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .whitespace_nowrap()
+                                            .overflow_hidden(),
+                                    ),
                             )
-                            .child(
-                                Label::new(model.repo)
-                                    .text_sm()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .whitespace_nowrap()
-                                    .overflow_hidden(),
-                            ),
+                            .child(info),
                     )
                     .child(tags)
-                    .child(fixed_slot(
-                        MODEL_ACTIONS_WIDTH,
-                        self.model_actions(index, cx),
-                    )),
+                    .child(self.download_status(index, model, download, cx)),
             )
-            .child(self.download_status(index, model, download, cx))
+            .child(self.model_actions(index, cx))
             .into_any_element()
     }
 
@@ -883,11 +1161,11 @@ impl BedubApp {
 
         div()
             .flex()
-            .items_center()
-            .gap_3()
-            .child(div().flex_1().min_w(px(0.)).child(bar))
-            .child(fixed_slot(
-                DOWNLOAD_STATUS_WIDTH,
+            .flex_col()
+            .gap_2()
+            .w_full()
+            .child(bar)
+            .child(
                 Label::new(text)
                     .text_sm()
                     .font_family(STATUS_FONT)
@@ -895,16 +1173,15 @@ impl BedubApp {
                         cx.theme().danger
                     } else {
                         cx.theme().muted_foreground
-                    })
-                    .whitespace_nowrap(),
-            ))
+                    }),
+            )
             .into_any_element()
     }
 
     fn model_actions(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
         let app = cx.entity();
         let id = |suffix: &str| ElementId::Name(format!("{suffix}-{index}").into());
-        let mut actions = div().flex().items_center().gap_2();
+        let mut actions = div().flex().items_center().gap_2().justify_end();
 
         match self.downloads[index].state {
             DownloadState::NotDownloaded => {
@@ -1016,6 +1293,98 @@ impl BedubApp {
         actions.into_any_element()
     }
 
+    /// The title bar's downloads trigger: a ghost button with a state dot and the queue popover.
+    fn downloads_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tone = queue_tone(&self.downloads);
+        let color = match tone {
+            QueueTone::Failed => cx.theme().danger,
+            QueueTone::Downloading => cx.theme().info,
+            QueueTone::Paused => cx.theme().warning,
+            QueueTone::Finished => cx.theme().success,
+            QueueTone::Idle => cx.theme().muted_foreground,
+        };
+        let dot = div().size(px(6.)).rounded_full().bg(color);
+        let mut trigger = Button::new("downloads")
+            .ghost()
+            .small()
+            .icon(gpui_kit::assets::IconName::Download)
+            .tooltip("Downloads")
+            .accessibility_label("Downloads");
+        if tone != QueueTone::Idle {
+            trigger = trigger.child(dot);
+        }
+
+        Popover::new("downloads-popover")
+            .anchor(Anchor::TopRight)
+            .w(px(QUEUE_WIDTH))
+            .trigger(trigger)
+            .child(self.download_queue(cx))
+    }
+
+    fn download_queue(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut queue = div().flex().flex_col().gap_3().w_full();
+        let Some(summary) = queue_summary(&self.downloads, &models::CATALOGUE) else {
+            return div()
+                .child(
+                    Label::new("No downloads yet.")
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground),
+                )
+                .into_any_element();
+        };
+        queue = queue.child(
+            Label::new(summary)
+                .text_sm()
+                .text_color(cx.theme().muted_foreground),
+        );
+
+        for (index, (model, download)) in models::CATALOGUE
+            .iter()
+            .zip(self.downloads.iter())
+            .enumerate()
+        {
+            if download.state == DownloadState::NotDownloaded {
+                continue;
+            }
+            let failed = download.state == DownloadState::Failed;
+            let mut bar = Progress::new(ElementId::Name(format!("queue-progress-{index}").into()))
+                .value(download.percent(model.bytes));
+            if failed {
+                bar = bar.color(cx.theme().danger);
+            }
+            queue = queue.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .w_full()
+                    .child(
+                        Label::new(model.voice.name)
+                            .text_sm()
+                            .font_weight(HEADING_WEIGHT)
+                            .text_color(if failed {
+                                cx.theme().danger
+                            } else {
+                                cx.theme().foreground
+                            }),
+                    )
+                    .child(bar)
+                    .child(
+                        Label::new(download.status_text(model.bytes))
+                            .text_sm()
+                            .font_family(STATUS_FONT)
+                            .text_color(if failed {
+                                cx.theme().danger
+                            } else {
+                                cx.theme().muted_foreground
+                            }),
+                    ),
+            );
+        }
+
+        queue.into_any_element()
+    }
+
     fn editor_view(&self, project: &Project, cx: &mut Context<Self>) -> AnyElement {
         div()
             .flex()
@@ -1025,15 +1394,7 @@ impl BedubApp {
             .text_color(cx.theme().foreground)
             .font_weight(BODY_WEIGHT)
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .h(px(48.))
-                    .px_4()
-                    .bg(cx.theme().title_bar)
-                    .border_b_1()
-                    .border_color(cx.theme().border)
+                page_header(cx)
                     .child(
                         Label::new(project.name.clone())
                             .text_base()
@@ -1059,12 +1420,18 @@ impl BedubApp {
 impl Render for BedubApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content = if self.models_open {
-            self.models_page(cx)
+            self.models_page(window, cx)
         } else if let Some(project) = self.open.clone() {
             self.editor_view(&project, cx)
         } else {
             self.browser(window, cx)
         };
+        let can_back = self
+            .history
+            .can_go_back(|location| self.location_available(location));
+        let can_forward = self
+            .history
+            .can_go_forward(|location| self.location_available(location));
 
         div()
             .flex()
@@ -1092,11 +1459,43 @@ impl Render for BedubApp {
                     )
                     .child(
                         div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .mr_2()
+                            .child(
+                                Button::new("nav-back")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::ChevronLeft)
+                                    .tooltip("Back")
+                                    .accessibility_label("Back")
+                                    .disabled(!can_back)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.history_back(window, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("nav-forward")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::ChevronRight)
+                                    .tooltip("Forward")
+                                    .accessibility_label("Forward")
+                                    .disabled(!can_forward)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.history_forward(window, cx)
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
                             .flex_1()
                             .min_w(px(0.))
                             .h_full()
                             .child(self.menu_bar.clone()),
-                    ),
+                    )
+                    .child(self.downloads_button(cx)),
             )
             .child(div().flex_1().min_h(px(0.)).child(content))
     }
@@ -1433,15 +1832,32 @@ fn dialog_footer(cx: &App) -> DialogFooter {
         .py_3()
 }
 
+/// One labelled fact in the Model info dialog.
+fn info_row(label: &'static str, value: &str, cx: &App) -> AnyElement {
+    div()
+        .flex()
+        .items_start()
+        .gap_3()
+        .child(
+            div().flex_none().w(px(96.)).child(
+                Label::new(label)
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground),
+            ),
+        )
+        .child(Label::new(value.to_owned()).text_sm())
+        .into_any_element()
+}
+
 /// A small outline chip: gender, language, format, size or licence.
 fn tag(text: impl Into<SharedString>) -> Tag {
     Tag::secondary().outline().child(Label::new(text))
 }
 
 /// How many equal-width columns fit a viewport, capped so cards keep growing.
-fn grid_cols(viewport_width: f32) -> u16 {
-    (((viewport_width - GRID_PADDING + GRID_GAP) / (CARD_MIN_WIDTH + GRID_GAP)).floor() as u16)
-        .clamp(1, GRID_MAX_COLS)
+fn grid_cols(viewport_width: f32, min_width: f32, max_cols: u16) -> u16 {
+    (((viewport_width - GRID_PADDING + GRID_GAP) / (min_width + GRID_GAP)).floor() as u16)
+        .clamp(1, max_cols)
 }
 
 fn ago(timestamp: u64) -> String {
@@ -1456,7 +1872,11 @@ fn ago(timestamp: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{app_menus, grid_cols, MenuItem};
+    use super::{
+        app_menus, grid_cols, queue_summary, queue_tone, History, Location, MenuItem, QueueTone,
+        CARD_MIN_WIDTH, GRID_MAX_COLS, MODEL_CARD_MIN_WIDTH, MODEL_GRID_MAX_COLS,
+    };
+    use crate::models::{Download, DownloadState, Model, Voice};
 
     fn menu_labels(menu: &str, has_project: bool) -> Vec<String> {
         let menus = app_menus(has_project);
@@ -1551,9 +1971,125 @@ mod tests {
 
     #[test]
     fn grid_counts_columns_to_the_cap() {
-        assert_eq!(grid_cols(320.), 1);
-        assert_eq!(grid_cols(1024.), 4);
-        assert_eq!(grid_cols(1600.), 6);
-        assert_eq!(grid_cols(2560.), 6);
+        assert_eq!(grid_cols(320., CARD_MIN_WIDTH, GRID_MAX_COLS), 1);
+        assert_eq!(grid_cols(1024., CARD_MIN_WIDTH, GRID_MAX_COLS), 4);
+        assert_eq!(grid_cols(1600., CARD_MIN_WIDTH, GRID_MAX_COLS), 6);
+        assert_eq!(grid_cols(2560., CARD_MIN_WIDTH, GRID_MAX_COLS), 6);
+    }
+
+    #[test]
+    fn model_grid_counts_wider_cards_to_its_own_cap() {
+        assert_eq!(
+            grid_cols(320., MODEL_CARD_MIN_WIDTH, MODEL_GRID_MAX_COLS),
+            1
+        );
+        assert_eq!(
+            grid_cols(1024., MODEL_CARD_MIN_WIDTH, MODEL_GRID_MAX_COLS),
+            3
+        );
+        assert_eq!(
+            grid_cols(1216., MODEL_CARD_MIN_WIDTH, MODEL_GRID_MAX_COLS),
+            4
+        );
+        assert_eq!(
+            grid_cols(1600., MODEL_CARD_MIN_WIDTH, MODEL_GRID_MAX_COLS),
+            4
+        );
+    }
+
+    #[test]
+    fn history_drops_the_forward_trail_after_a_new_navigation() {
+        let mut history = History::new();
+        history.record(Location::Editor("a".to_owned()));
+        history.record(Location::Models {
+            under: Some("a".to_owned()),
+        });
+
+        history.index = 1;
+        history.record(Location::Browser);
+
+        assert_eq!(
+            history.entries,
+            [
+                Location::Browser,
+                Location::Editor("a".to_owned()),
+                Location::Browser,
+            ]
+        );
+        assert_eq!(history.index, 2);
+    }
+
+    #[test]
+    fn history_does_not_duplicate_the_current_location() {
+        let mut history = History::new();
+        history.record(Location::Browser);
+
+        assert_eq!(history.entries, [Location::Browser]);
+        assert_eq!(history.index, 0);
+    }
+
+    #[test]
+    fn history_disables_a_direction_whose_only_entry_was_skipped() {
+        let available = |location: &Location| !matches!(location, Location::Editor(_));
+        let gone = || Location::Editor("gone".to_owned());
+
+        let forward = History {
+            entries: vec![Location::Browser, gone()],
+            index: 0,
+        };
+        assert!(!forward.can_go_forward(available));
+
+        let back = History {
+            entries: vec![gone(), Location::Browser],
+            index: 1,
+        };
+        assert!(!back.can_go_back(available));
+    }
+
+    #[test]
+    fn queue_tone_prefers_failure_then_running_then_paused_then_finished() {
+        let mut downloads = [Download::default(); 2];
+        assert_eq!(queue_tone(&downloads), QueueTone::Idle);
+
+        downloads[0].state = DownloadState::Downloaded;
+        assert_eq!(queue_tone(&downloads), QueueTone::Finished);
+
+        downloads[1].state = DownloadState::Paused;
+        assert_eq!(queue_tone(&downloads), QueueTone::Paused);
+
+        downloads[0].state = DownloadState::Downloading;
+        assert_eq!(queue_tone(&downloads), QueueTone::Downloading);
+
+        downloads[1].state = DownloadState::Failed;
+        assert_eq!(queue_tone(&downloads), QueueTone::Failed);
+    }
+
+    #[test]
+    fn queue_summary_counts_only_started_downloads() {
+        let model = |bytes: u64| Model {
+            voice: Voice {
+                name: "A",
+                female: false,
+            },
+            repo: "x",
+            bytes,
+        };
+        let mb = 1024 * 1024;
+        let mut started = Download::default();
+        started.state = DownloadState::Downloading;
+        started.bytes = 8 * mb;
+
+        assert_eq!(
+            queue_summary(
+                &[started, Download::default()],
+                &[model(100 * mb), model(50 * mb)]
+            )
+            .as_deref(),
+            Some("1 downloading \u{00b7} 8 MB of 100 MB")
+        );
+        assert_eq!(
+            queue_summary(&[Download::default()], &[model(100 * mb)]),
+            None
+        );
     }
 }

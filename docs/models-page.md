@@ -5,18 +5,22 @@ downloader is a mock.
 
 ## Layout
 
-- Header: Back, Models heading with the catalogue count.
-- Subtitle: "Sinhala voice models by Dialog Axiata and the University of Moratuwa,
-  downloaded from Hugging Face."
-- One row per Model: voice name, Hugging Face repository, chips (`Male`/`Female`,
-  `Sinhala`, `VITS · 22 kHz`, size, `MPL-2.0`), then the state's actions.
-- Downloading, Paused and Failed rows add a full-width progress bar with a status line
-  under the name.
+- Header band, matching the Editor's: Models heading with the catalogue count.
+- A responsive grid of Model cards, using the Project Browser's column math with a wider
+  minimum because a card carries more.
+- Card: voice name, Model info button, Hugging Face repository, chips (`Male`/`Female`,
+  `Sinhala`, `VITS · 22 kHz`, `MPL-2.0`), then a full-width progress bar and status line
+  for a started download, then the state's actions.
+- The title bar ends with a download queue button: a dot shows the queue's state and its
+  popover lists every started download with a summary and per-Model progress.
 
 ## Behaviour
 
 - File > Models opens the page. The Script is saved first; an open Project stays open, so
-  Back returns to the Editor, otherwise to the Project Browser. Escape does the same.
+  Back returns to the Editor, otherwise to the Project Browser. The title bar's Back
+  chevron or Escape does the same.
+- The info button opens a dialog with the Voice's repository, size, gender, language,
+  architecture and licence. Close dismisses it.
 - States: Not downloaded → Downloading → Paused → Downloaded, plus Failed.
   - Not downloaded: Download.
   - Downloading: Pause, Cancel.
@@ -27,6 +31,14 @@ downloader is a mock.
 - Delete asks for confirmation in an alert dialog, naming the Model and its size.
 - Nothing is stored: restarting the app returns every row to Not downloaded.
 
+## Download queue
+
+- Lists every Model whose download has been started, with a one-line summary of the
+  downloading count and aggregate bytes, then one progress row per Model.
+- The title-bar dot is blue while anything downloads, red if any failed, amber if any
+  paused, green when every started download finished, and absent before anything starts.
+- The popover is read-only; pause, resume and cancel stay on the Models page.
+
 ## The mock downloader
 
 - In memory only, no network and no disk writes.
@@ -36,6 +48,6 @@ downloader is a mock.
 
 ## Out of scope (v1)
 
-Real downloading, persistence across restarts, search and filters, a Model detail view,
-choosing the models folder, stored-size accounting, hardware compatibility checks, queued
-downloads, and accurate speed or ETA measurement.
+Real downloading, persistence across restarts, search and filters, choosing the models
+folder, stored-size accounting, hardware compatibility checks, queued scheduling, and
+accurate speed or ETA measurement.

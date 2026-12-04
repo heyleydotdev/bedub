@@ -55,9 +55,24 @@ pub static CATALOGUE: [Model; 4] = [
     },
 ];
 
+/// Rounds bytes to whole MiB the way the page shows sizes.
+fn rounded_mb(bytes: u64) -> u64 {
+    (bytes + MIB / 2) / MIB
+}
+
 /// Formats a byte count the way the page shows it.
 pub fn format_mb(bytes: u64) -> String {
-    format!("{} MB", (bytes + MIB / 2) / MIB)
+    format!("{} MB", rounded_mb(bytes))
+}
+
+/// Formats an aggregate byte count, switching to GB once it reads 1024 MB.
+pub fn format_size(bytes: u64) -> String {
+    let mib = rounded_mb(bytes);
+    if mib >= 1024 {
+        format!("{:.1} GB", mib as f64 / 1024.)
+    } else {
+        format!("{mib} MB")
+    }
 }
 
 /// How often the mock downloader advances.
@@ -199,6 +214,14 @@ mod tests {
                 ("Sanuki", "dialoglk/SinhalaVITS-TTS-F2"),
             ]
         );
+    }
+
+    #[test]
+    fn aggregate_size_switches_to_gb_at_1024_mb() {
+        assert_eq!(format_size(0), "0 MB");
+        assert_eq!(format_size(1023 * MIB), "1023 MB");
+        assert_eq!(format_size(1024 * MIB), "1.0 GB");
+        assert_eq!(format_size(3991 * MIB), "3.9 GB");
     }
 
     #[test]
