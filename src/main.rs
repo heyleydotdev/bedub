@@ -1,4 +1,5 @@
 mod app;
+mod models;
 mod project;
 mod script;
 mod theme;

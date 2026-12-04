@@ -11,12 +11,15 @@ use gpui_kit::component::{
     },
     label::Label,
     menu::{AppMenuBar, ContextMenuExt as _, PopupMenuItem},
+    progress::Progress,
+    tag::Tag,
     ActiveTheme as _, Disableable as _, GlobalState, Icon, IconName, Selectable as _, TitleBar,
     WindowExt as _,
 };
 use gpui_kit::{prelude::*, *};
 
 use crate::{
+    models::{self, Download, DownloadState},
     project::{now_millis, untitled_name, visible_projects, Project, Sort, Store},
     script,
 };
@@ -39,16 +42,20 @@ const BODY_WEIGHT: FontWeight = FontWeight(440.);
 /// How long typing must pause before the Script is written.
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 
-actions!(bedub, [NextField, CloseProject, Exit, About]);
+actions!(bedub, [NextField, CloseProject, Exit, About, Models]);
 
 pub const APP_NAME: &str = "Bedub";
 const ABOUT_DESCRIPTION: &str =
     "Desktop app for producing TTS audio from written material, using AI voice models.";
+const MODELS_DESCRIPTION: &str = "Sinhala voice models by Dialog Axiata and the University of \
+    Moratuwa, downloaded from Hugging Face.";
 
 /// Close Project disables while no Project is open.
 fn app_menus(has_project: bool) -> Vec<Menu> {
     vec![
         Menu::new("File").items([
+            MenuItem::action("Models", Models),
+            MenuItem::separator(),
             MenuItem::action("Close Project", CloseProject).disabled(!has_project),
             MenuItem::separator(),
             MenuItem::action("Exit", Exit),
@@ -83,6 +90,9 @@ pub struct BedubApp {
     sort: Sort,
     search: Entity<InputState>,
     open: Option<Project>,
+    models_open: bool,
+    downloads: Vec<Download>,
+    downloads_ticking: bool,
     script: Entity<TextareaState>,
     menu_bar: Entity<AppMenuBar>,
     save_generation: u64,
@@ -138,6 +148,9 @@ impl BedubApp {
             sort: Sort::Modified,
             search,
             open: None,
+            models_open: false,
+            downloads: vec![Download::default(); models::CATALOGUE.len()],
+            downloads_ticking: false,
             script,
             menu_bar,
             save_generation: 0,
@@ -211,6 +224,141 @@ impl BedubApp {
         if self.open.is_some() {
             self.back_to_browser(cx);
         }
+    }
+
+    /// Models sits above the Browser and Editor; opening it saves the Script and keeps the
+    /// Project open, so Back returns to the Editor.
+    fn open_models(&mut self, cx: &mut Context<Self>) {
+        if !self.save_script(cx) {
+            cx.notify();
+            return;
+        }
+        self.models_open = true;
+        cx.notify();
+    }
+
+    fn close_models(&mut self, cx: &mut Context<Self>) {
+        self.models_open = false;
+        cx.notify();
+    }
+
+    fn start_download(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(download) = self.downloads.get_mut(index) {
+            download.start();
+        }
+        self.pump_downloads(cx);
+        cx.notify();
+    }
+
+    fn pause_download(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(download) = self.downloads.get_mut(index) {
+            download.pause();
+        }
+        cx.notify();
+    }
+
+    fn resume_download(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(download) = self.downloads.get_mut(index) {
+            download.resume();
+        }
+        self.pump_downloads(cx);
+        cx.notify();
+    }
+
+    fn retry_download(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(download) = self.downloads.get_mut(index) {
+            download.retry();
+        }
+        self.pump_downloads(cx);
+        cx.notify();
+    }
+
+    fn cancel_download(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(download) = self.downloads.get_mut(index) {
+            download.cancel();
+        }
+        cx.notify();
+    }
+
+    /// One timer drives every running download, and stops when none is left.
+    fn pump_downloads(&mut self, cx: &mut Context<Self>) {
+        if self.downloads_ticking {
+            return;
+        }
+        self.downloads_ticking = true;
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(models::TICK).await;
+            let running = this
+                .update(cx, |this, cx| {
+                    let running = this.advance_downloads();
+                    if !running {
+                        this.downloads_ticking = false;
+                    }
+                    cx.notify();
+                    running
+                })
+                .unwrap_or(false);
+            if !running {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    fn advance_downloads(&mut self) -> bool {
+        let mut running = false;
+        for (download, model) in self.downloads.iter_mut().zip(models::CATALOGUE.iter()) {
+            if download.state == DownloadState::Downloading {
+                download.tick(model.bytes);
+            }
+            running |= download.state == DownloadState::Downloading;
+        }
+        running
+    }
+
+    fn open_delete_model_dialog(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(model) = models::CATALOGUE.get(index) else {
+            return;
+        };
+        let title = format!("Delete \"{}\"?", model.voice.name);
+        let description = format!(
+            "This removes {} of model files from disk. This cannot be undone.",
+            models::format_mb(model.bytes)
+        );
+        let app = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |alert, _, cx| {
+            let app = app.clone();
+            alert
+                .bg(cx.theme().popover)
+                .pb(px(0.))
+                .title(title.clone())
+                .description(description.clone())
+                .footer(
+                    dialog_footer(cx)
+                        .child(
+                            Button::new("delete-model-cancel")
+                                .label("Cancel")
+                                .flex_1()
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("delete-model-confirm")
+                                .label("Delete")
+                                .danger()
+                                .flex_1()
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    let _ =
+                                        app.update(cx, |this, cx| this.cancel_download(index, cx));
+                                }),
+                        ),
+                )
+        });
     }
 
     fn exit_app(&mut self, cx: &mut Context<Self>) {
@@ -383,6 +531,17 @@ impl BedubApp {
         if event.keystroke.key == "escape" {
             self.blur_search(window, cx);
         }
+    }
+
+    /// Escape leaves the Models page; dialogs render outside this tree and handle their own.
+    fn on_root_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.models_open && event.keystroke.key == "escape" {
+            self.close_models(cx);
+        }
+    }
+
+    fn on_models(&mut self, _: &Models, _: &mut Window, cx: &mut Context<Self>) {
+        self.open_models(cx);
     }
 
     fn on_about(&mut self, _: &About, window: &mut Window, cx: &mut Context<Self>) {
@@ -577,6 +736,277 @@ impl BedubApp {
             .into_any_element()
     }
 
+    fn models_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        let back_app = cx.entity();
+        let back = Button::new("models-back")
+            .ghost()
+            .icon(IconName::ArrowLeft)
+            .label("Back")
+            .on_click(move |_, _, cx| {
+                back_app.update(cx, |this, cx| this.close_models(cx));
+            });
+
+        let header = div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .child(back)
+            .child(Label::new("Models").text_base().font_weight(HEADING_WEIGHT))
+            .child(
+                Label::new(models::CATALOGUE.len().to_string())
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground),
+            )
+            .child(div().flex_1());
+
+        let mut list = div().flex().flex_col().gap_3();
+        for (index, model) in models::CATALOGUE.iter().enumerate() {
+            list = list.child(self.model_row(index, model, cx));
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .h_full()
+            .gap_4()
+            .p_6()
+            .font_weight(BODY_WEIGHT)
+            .overflow_hidden()
+            .child(header)
+            .child(
+                Label::new(MODELS_DESCRIPTION)
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground),
+            )
+            .child(
+                div()
+                    .id("models-list")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .child(list),
+            )
+            .into_any_element()
+    }
+
+    fn model_row(&self, index: usize, model: &models::Model, cx: &mut Context<Self>) -> AnyElement {
+        let download = self.downloads[index];
+        let tags = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(tag(if model.voice.female { "Female" } else { "Male" }))
+            .child(tag("Sinhala"))
+            .child(tag("VITS \u{00b7} 22 kHz"))
+            .child(tag(models::format_mb(model.bytes)))
+            .child(tag("MPL-2.0"));
+
+        let status = match download.state {
+            DownloadState::Downloading | DownloadState::Paused | DownloadState::Failed => {
+                Some(self.download_status(index, model, download, cx))
+            }
+            _ => None,
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_4()
+            .rounded(cx.theme().radius)
+            .bg(cx.theme().muted)
+            .border_1()
+            .border_color(cx.theme().border)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_4()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .gap_1()
+                            .child(
+                                Label::new(model.voice.name)
+                                    .text_base()
+                                    .font_weight(HEADING_WEIGHT),
+                            )
+                            .child(
+                                Label::new(model.repo)
+                                    .text_sm()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .whitespace_nowrap()
+                                    .overflow_hidden(),
+                            ),
+                    )
+                    .child(tags)
+                    .child(self.model_actions(index, cx)),
+            )
+            .when_some(status, |this, status| this.child(status))
+            .into_any_element()
+    }
+
+    fn download_status(
+        &self,
+        index: usize,
+        model: &models::Model,
+        download: Download,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let failed = download.state == DownloadState::Failed;
+        let done = models::format_mb(download.bytes);
+        let total = models::format_mb(model.bytes);
+        let text = match download.state {
+            DownloadState::Paused => format!("Paused \u{00b7} {done} of {total}"),
+            DownloadState::Failed => format!("Download failed \u{00b7} {done} of {total}"),
+            _ => format!(
+                "{done} of {total} \u{00b7} {} MB/s \u{00b7} {}s left",
+                models::SPEED_MB_PER_SEC,
+                download.eta_seconds(model.bytes)
+            ),
+        };
+        let mut bar = Progress::new(ElementId::Name(format!("progress-{index}").into()))
+            .value(download.percent(model.bytes));
+        if failed {
+            bar = bar.color(cx.theme().danger);
+        }
+
+        div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .child(div().flex_1().min_w(px(0.)).child(bar))
+            .child(
+                Label::new(text)
+                    .text_sm()
+                    .text_color(if failed {
+                        cx.theme().danger
+                    } else {
+                        cx.theme().muted_foreground
+                    })
+                    .whitespace_nowrap(),
+            )
+            .into_any_element()
+    }
+
+    fn model_actions(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        let app = cx.entity();
+        let id = |suffix: &str| ElementId::Name(format!("{suffix}-{index}").into());
+        let mut actions = div().flex().items_center().gap_2();
+
+        match self.downloads[index].state {
+            DownloadState::NotDownloaded => {
+                let app = app.clone();
+                actions = actions.child(
+                    Button::new(id("download"))
+                        .primary()
+                        .icon(IconName::ArrowDown)
+                        .label("Download")
+                        .on_click(move |_, _, cx| {
+                            app.update(cx, |this, cx| this.start_download(index, cx));
+                        }),
+                );
+            }
+            DownloadState::Downloading => {
+                let pause_app = app.clone();
+                let cancel_app = app.clone();
+                actions = actions
+                    .child(
+                        Button::new(id("pause"))
+                            .ghost()
+                            .icon(IconName::Pause)
+                            .label("Pause")
+                            .on_click(move |_, _, cx| {
+                                pause_app.update(cx, |this, cx| this.pause_download(index, cx));
+                            }),
+                    )
+                    .child(Button::new(id("cancel")).ghost().label("Cancel").on_click(
+                        move |_, _, cx| {
+                            cancel_app.update(cx, |this, cx| this.cancel_download(index, cx));
+                        },
+                    ));
+            }
+            DownloadState::Paused => {
+                let resume_app = app.clone();
+                let cancel_app = app.clone();
+                actions = actions
+                    .child(
+                        Button::new(id("resume"))
+                            .primary()
+                            .icon(IconName::Play)
+                            .label("Resume")
+                            .on_click(move |_, _, cx| {
+                                resume_app.update(cx, |this, cx| this.resume_download(index, cx));
+                            }),
+                    )
+                    .child(
+                        Button::new(id("cancel-paused"))
+                            .ghost()
+                            .label("Cancel")
+                            .on_click(move |_, _, cx| {
+                                cancel_app.update(cx, |this, cx| this.cancel_download(index, cx));
+                            }),
+                    );
+            }
+            DownloadState::Downloaded => {
+                let delete_app = app.clone();
+                actions = actions
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(Icon::new(IconName::CircleCheck))
+                            .child(
+                                Label::new("Downloaded")
+                                    .text_sm()
+                                    .text_color(cx.theme().muted_foreground),
+                            ),
+                    )
+                    .child(
+                        Button::new(id("delete"))
+                            .ghost()
+                            .icon(IconName::Delete)
+                            .label("Delete")
+                            .on_click(move |_, window, cx| {
+                                delete_app.update(cx, |this, cx| {
+                                    this.open_delete_model_dialog(index, window, cx)
+                                });
+                            }),
+                    );
+            }
+            DownloadState::Failed => {
+                let retry_app = app.clone();
+                let cancel_app = app.clone();
+                actions = actions
+                    .child(
+                        Button::new(id("retry"))
+                            .primary()
+                            .icon(IconName::RefreshCw)
+                            .label("Retry")
+                            .on_click(move |_, _, cx| {
+                                retry_app.update(cx, |this, cx| this.retry_download(index, cx));
+                            }),
+                    )
+                    .child(
+                        Button::new(id("cancel-failed"))
+                            .ghost()
+                            .label("Cancel")
+                            .on_click(move |_, _, cx| {
+                                cancel_app.update(cx, |this, cx| this.cancel_download(index, cx));
+                            }),
+                    );
+            }
+        }
+
+        actions.into_any_element()
+    }
+
     fn editor_view(&self, project: &Project, cx: &mut Context<Self>) -> AnyElement {
         div()
             .flex()
@@ -619,7 +1049,9 @@ impl BedubApp {
 
 impl Render for BedubApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let content = if let Some(project) = self.open.clone() {
+        let content = if self.models_open {
+            self.models_page(cx)
+        } else if let Some(project) = self.open.clone() {
             self.editor_view(&project, cx)
         } else {
             self.browser(window, cx)
@@ -630,6 +1062,8 @@ impl Render for BedubApp {
             .flex_col()
             .size_full()
             .on_action(cx.listener(Self::on_about))
+            .on_action(cx.listener(Self::on_models))
+            .on_key_down(cx.listener(Self::on_root_key))
             .child(
                 TitleBar::new()
                     .bg(cx.theme().secondary)
@@ -990,6 +1424,11 @@ fn dialog_footer(cx: &App) -> DialogFooter {
         .py_3()
 }
 
+/// A small outline chip: gender, language, format, size or licence.
+fn tag(text: impl Into<SharedString>) -> Tag {
+    Tag::secondary().outline().child(Label::new(text))
+}
+
 /// How many equal-width columns fit a viewport, capped so cards keep growing.
 fn grid_cols(viewport_width: f32) -> u16 {
     (((viewport_width - GRID_PADDING + GRID_GAP) / (CARD_MIN_WIDTH + GRID_GAP)).floor() as u16)
@@ -1050,8 +1489,32 @@ mod tests {
     }
 
     #[test]
-    fn file_offers_close_project_separated_from_exit() {
-        assert_eq!(menu_labels("File", false), ["Close Project", "-", "Exit"]);
+    fn file_offers_models_then_the_project_then_exit() {
+        assert_eq!(
+            menu_labels("File", false),
+            ["Models", "-", "Close Project", "-", "Exit"]
+        );
+    }
+
+    #[test]
+    fn models_is_enabled_with_or_without_a_project() {
+        let disabled = |has_project, item| {
+            app_menus(has_project)
+                .into_iter()
+                .find(|menu| menu.name.as_ref() == "File")
+                .and_then(|menu| {
+                    menu.items.into_iter().find_map(|entry| match entry {
+                        MenuItem::Action { name, disabled, .. } if name.as_ref() == item => {
+                            Some(disabled)
+                        }
+                        _ => None,
+                    })
+                })
+                .expect("a File menu item")
+        };
+
+        assert!(!disabled(false, "Models"));
+        assert!(!disabled(true, "Models"));
     }
 
     #[test]

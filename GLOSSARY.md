@@ -39,3 +39,19 @@ _Avoid_: Paragraph, row, entry
 **Editor**:
 The screen where a Project's Script is written, one Script line per line of text.
 _Avoid_: Text view, writer, transcript view
+
+**Model**:
+A speech-synthesis model Bedub can run locally, identified by its Hugging Face repository and taken from the Model catalogue. Downloading a Model stores its files on the user's machine.
+_Avoid_: Checkpoint, weights, model file
+
+**Model catalogue**:
+The fixed, app-defined set of Models the Models page lists. Only Models in the catalogue can be downloaded.
+_Avoid_: Model store, repository list
+
+**Voice**:
+The speaker a Model speaks with. Today each Model has exactly one Voice; a Model may later carry several.
+_Avoid_: Model, speaker file, preset
+
+**Models page**:
+The screen listing the Model catalogue, where a Model is downloaded, paused, resumed or deleted.
+_Avoid_: Model store, downloads screen
