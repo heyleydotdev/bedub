@@ -4,7 +4,11 @@ use gpui_kit::component::{
     button::{Button, ButtonGroup, ButtonVariants as _},
     dialog::DialogFooter,
     form::{Field, Form},
-    input::{Input, InputEvent, InputState, Textarea, TextareaState},
+    input::{
+        Copy as CopyAction, Cut as CutAction, Input, InputEvent, InputState, Paste as PasteAction,
+        Redo as RedoAction, SelectAll as SelectAllAction, Textarea, TextareaState,
+        Undo as UndoAction,
+    },
     label::Label,
     menu::{AppMenuBar, ContextMenuExt as _, PopupMenuItem},
     ActiveTheme as _, Disableable as _, GlobalState, Icon, IconName, Selectable as _,
@@ -35,15 +39,32 @@ const BODY_WEIGHT: FontWeight = FontWeight(440.);
 /// How long typing must pause before the Script is written.
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 
-actions!(bedub, [NextField, CloseProject, Exit]);
+actions!(bedub, [NextField, CloseProject, Exit, About]);
+
+const APP_NAME: &str = "Bedub";
+const ABOUT_DESCRIPTION: &str =
+    "Desktop app for producing TTS audio from written material, using AI voice models.";
 
 /// Close Project disables while no Project is open.
 fn app_menus(has_project: bool) -> Vec<Menu> {
-    vec![Menu::new("File").items([
-        MenuItem::action("Close Project", CloseProject).disabled(!has_project),
-        MenuItem::separator(),
-        MenuItem::action("Exit", Exit),
-    ])]
+    vec![
+        Menu::new("File").items([
+            MenuItem::action("Close Project", CloseProject).disabled(!has_project),
+            MenuItem::separator(),
+            MenuItem::action("Exit", Exit),
+        ]),
+        Menu::new("Edit").items([
+            MenuItem::action("Undo", UndoAction),
+            MenuItem::action("Redo", RedoAction),
+            MenuItem::separator(),
+            MenuItem::action("Cut", CutAction),
+            MenuItem::action("Copy", CopyAction),
+            MenuItem::action("Paste", PasteAction),
+            MenuItem::separator(),
+            MenuItem::action("Select All", SelectAllAction),
+        ]),
+        Menu::new("Help").items([MenuItem::action(format!("About {APP_NAME}"), About)]),
+    ]
 }
 
 /// Replaces the stored menus; the menu bar renders from that store.
@@ -200,6 +221,41 @@ impl BedubApp {
         }
     }
 
+    fn open_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.open_dialog(cx, |dialog, _, cx| {
+            dialog
+                .title(format!("About {APP_NAME}"))
+                .bg(cx.theme().popover)
+                .width(px(DIALOG_WIDTH))
+                .overlay_closable(true)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .font_weight(BODY_WEIGHT)
+                        .child(Label::new(APP_NAME).text_base().font_weight(HEADING_WEIGHT))
+                        .child(
+                            Label::new(format!("Version {}", env!("CARGO_PKG_VERSION")))
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                        .child(
+                            Label::new(ABOUT_DESCRIPTION)
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground),
+                        ),
+                )
+                .footer(
+                    dialog_footer(cx).mb(px(-DIALOG_PADDING)).child(
+                        Button::new("about-close")
+                            .label("Close")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    ),
+                )
+        });
+    }
+
     /// Each keystroke supersedes the previous wait, so a save only runs once typing pauses.
     fn schedule_save(&mut self, cx: &mut Context<Self>) {
         self.save_generation += 1;
@@ -327,6 +383,15 @@ impl BedubApp {
         if event.keystroke.key == "escape" {
             self.blur_search(window, cx);
         }
+    }
+
+    fn on_about(&mut self, _: &About, window: &mut Window, cx: &mut Context<Self>) {
+        // The menu bar gives focus back to the field it took it from while
+        // dismissing; wait for that, then open so the dialog keeps focus.
+        let app = cx.entity().downgrade();
+        window.defer(cx, move |window, cx| {
+            let _ = app.update(cx, |this, cx| this.open_about(window, cx));
+        });
     }
 
     fn blur_search(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -564,6 +629,7 @@ impl Render for BedubApp {
             .flex()
             .flex_col()
             .size_full()
+            .on_action(cx.listener(Self::on_about))
             .child(
                 div()
                     .flex()
@@ -930,28 +996,48 @@ fn ago(timestamp: u64) -> String {
 mod tests {
     use super::{app_menus, grid_cols, MenuItem};
 
-    #[test]
-    fn file_offers_close_project_separated_from_exit() {
-        let menus = app_menus(false);
-        let file = menus
+    fn menu_labels(menu: &str, has_project: bool) -> Vec<String> {
+        let menus = app_menus(has_project);
+        let found = menus
             .iter()
-            .find(|menu| menu.name == "File")
-            .expect("a File menu");
-
-        let labels: Vec<String> = file
+            .find(|candidate| candidate.name == menu)
+            .unwrap_or_else(|| panic!("a {menu} menu"));
+        found
             .items
             .iter()
             .map(|item| match item {
                 MenuItem::Action { name, .. } => name.to_string(),
                 MenuItem::Separator => "-".to_owned(),
-                _ => panic!("File holds only actions and a separator"),
+                _ => panic!("{menu} holds only actions and separators"),
             })
-            .collect();
+            .collect()
+    }
 
-        assert_eq!(labels.len(), 3);
-        assert_eq!(labels[0], "Close Project");
-        assert_eq!(labels[1], "-");
-        assert_eq!(labels[2], "Exit");
+    #[test]
+    fn edit_offers_text_actions_in_groups() {
+        assert_eq!(
+            menu_labels("Edit", false),
+            [
+                "Undo",
+                "Redo",
+                "-",
+                "Cut",
+                "Copy",
+                "Paste",
+                "-",
+                "Select All"
+            ]
+        );
+    }
+
+    #[test]
+    fn help_offers_about_bedub() {
+        assert_eq!(menu_labels("Help", false), ["About Bedub"]);
+    }
+
+    #[test]
+    fn file_offers_close_project_separated_from_exit() {
+        assert_eq!(menu_labels("File", false), ["Close Project", "-", "Exit"]);
     }
 
     #[test]
