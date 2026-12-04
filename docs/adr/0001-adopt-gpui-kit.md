@@ -16,7 +16,7 @@ and it re-implements behaviour a component library already provides.
 Depend on `gpui-kit = "0.12"` and use it for the whole interface: `Label`, `Button`,
 `Input`, `Textarea`, `Dialog`, `context_menu`, and the kit theme. No bespoke text input
 or overlay rendering remains; the only app-level keys are Tab between the New Project
-fields and Escape canceling an inline rename.
+fields and Escape blurring the search field.
 
 `gpui-kit` re-exports GPUI and pins its own published snapshot of it (`gpui-pre`, exact
 versions) rather than tracking Zed's `main`. The app therefore depends on `gpui-kit`

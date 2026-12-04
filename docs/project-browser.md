@@ -4,7 +4,7 @@ Entry screen of Bedub. Premiere-Pro-like structure, minimal behavior.
 
 ## Layout
 
-- Top bar: Projects heading with count, then a search field, sort selector (Last modified / Name A–Z) and Create button.
+- Top bar: Projects heading with count, then a search field (muted magnifier, `Search…` placeholder), sort selector (Last modified / Name A–Z) and New Project button.
 - Main area: grid of project cards — name, last modified date.
 - New Project dialog: name and location fields, Browse… (native folder picker), Cancel / Create.
 
@@ -14,7 +14,9 @@ Entry screen of Bedub. Premiere-Pro-like structure, minimal behavior.
 - Location defaults to the app-data projects folder (shown in full) and must be an existing absolute folder. A location that is missing shows the error in the dialog and keeps it open.
 - Enter or Create saves the project; Esc, Cancel or a click on the scrim closes the dialog. Create is greyed out while the trimmed name is empty. Tab swaps between name and location.
 - Card click: opens the project's Editor (same window, Back returns) and bumps `updated_at`.
-- Context menu on a card: Rename (inline field on the card; Enter commits, Esc cancels) and Delete (card becomes "Delete <name>? Cancel/Delete" in place).
+- Context menu on a card: Edit and Delete, separated by a divider.
+- Edit opens the Edit Project dialog with the name prefilled and selected. Enter or Save renames; Cancel, Esc or a click outside closes without saving; Save is greyed out while the trimmed name is empty; a failed save shows in the dialog.
+- Delete opens an alert naming the project and warning that its files are permanently deleted. Cancel takes focus; confirming removes the folder and the card, and a failure shows on the Browser.
 - Search is a live case-insensitive substring match on the name. Sort default: Last modified, newest first.
 - Escape or a click outside the search field blurs it; the query stays and keeps filtering until edited.
 

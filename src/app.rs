@@ -17,6 +17,9 @@ use crate::{
 };
 
 const CARD_WIDTH: f32 = 230.;
+const DIALOG_WIDTH: f32 = 500.;
+/// The dialog surface's inner padding; the footer band bleeds by this much to reach its edges.
+const DIALOG_PADDING: f32 = 16.;
 /// Heading text: 15px at the theme's base size, a touch over normal.
 const HEADING_WEIGHT: FontWeight = FontWeight(530.);
 /// Everything that is not a heading; inherited from each view root.
@@ -93,7 +96,7 @@ impl BedubApp {
             dialog
                 .title("New Project")
                 .bg(cx.theme().popover)
-                .width(px(500.))
+                .width(px(DIALOG_WIDTH))
                 .overlay_closable(true)
                 .child(view.clone())
                 .footer(actions.clone())
@@ -175,7 +178,7 @@ impl BedubApp {
             dialog
                 .title("Edit Project")
                 .bg(cx.theme().popover)
-                .width(px(500.))
+                .width(px(DIALOG_WIDTH))
                 .overlay_closable(true)
                 .child(view.clone())
                 .footer(actions.clone())
@@ -189,12 +192,13 @@ impl BedubApp {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         self.store.rename(id, name)?;
+        self.error = None;
         self.reload();
         cx.notify();
         Ok(())
     }
 
-    fn confirm_delete(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_delete_dialog(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(project) = self.projects.iter().find(|p| p.id == id) else {
             return;
         };
@@ -215,13 +219,7 @@ impl BedubApp {
                 )
                 // Full-width actions side by side, per DESIGN_STANDARDS.
                 .footer(
-                    DialogFooter::new()
-                        // shortcut: the kit fixes that padding at 16px, upgrade if it becomes theme-driven
-                        .mx(px(-16.))
-                        .bg(cx.theme().secondary)
-                        .font_weight(BODY_WEIGHT)
-                        .px_4()
-                        .py_3()
+                    dialog_footer(cx)
                         .child(
                             Button::new("delete-cancel")
                                 .label("Cancel")
@@ -234,9 +232,9 @@ impl BedubApp {
                                 .danger()
                                 .flex_1()
                                 .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
                                     let id = id.clone();
                                     let _ = app.update(cx, |this, cx| this.delete_project(&id, cx));
-                                    window.close_dialog(cx);
                                 }),
                         ),
                 )
@@ -244,8 +242,9 @@ impl BedubApp {
     }
 
     fn delete_project(&mut self, id: &str, cx: &mut Context<Self>) {
-        if let Err(e) = self.store.delete(id) {
-            self.error = Some(e);
+        match self.store.delete(id) {
+            Ok(()) => self.error = None,
+            Err(e) => self.error = Some(e),
         }
         self.reload();
         cx.notify();
@@ -349,7 +348,8 @@ impl BedubApp {
                         .danger()
                         .on_click(move |_, window, cx| {
                             let id = delete_id.clone();
-                            delete_app.update(cx, |this, cx| this.confirm_delete(&id, window, cx));
+                            delete_app
+                                .update(cx, |this, cx| this.open_delete_dialog(&id, window, cx));
                         }),
                 )
             })
@@ -671,16 +671,9 @@ impl Render for NewProjectActions {
         let can_create = !self.view.read(cx).name.read(cx).value().trim().is_empty();
         let view = self.view.downgrade();
 
-        DialogFooter::new()
-            // Bleed by the dialog's padding so the band spans the surface and
-            // its rounded corners sit on the dialog's own.
-            // shortcut: the kit fixes that padding at 16px, upgrade if it becomes theme-driven
-            .mx(px(-16.))
-            .mb(px(-16.))
-            .bg(cx.theme().secondary)
-            .font_weight(BODY_WEIGHT)
-            .px_4()
-            .py_3()
+        dialog_footer(cx)
+            // The band also bleeds past the surface's bottom padding.
+            .mb(px(-DIALOG_PADDING))
             .child(
                 Button::new("new-cancel")
                     .label("Cancel")
@@ -802,13 +795,8 @@ impl Render for EditProjectActions {
         let can_save = !self.view.read(cx).name.read(cx).value().trim().is_empty();
         let view = self.view.downgrade();
 
-        DialogFooter::new()
-            .mx(px(-16.))
-            .mb(px(-16.))
-            .bg(cx.theme().secondary)
-            .font_weight(BODY_WEIGHT)
-            .px_4()
-            .py_3()
+        dialog_footer(cx)
+            .mb(px(-DIALOG_PADDING))
             .child(
                 Button::new("edit-cancel")
                     .label("Cancel")
@@ -824,6 +812,17 @@ impl Render for EditProjectActions {
                     }),
             )
     }
+}
+
+/// The dialog footer band, bled to the surface's side edges.
+fn dialog_footer(cx: &App) -> DialogFooter {
+    // shortcut: the kit fixes the surface padding at 16px, upgrade if it becomes theme-driven
+    DialogFooter::new()
+        .mx(px(-DIALOG_PADDING))
+        .bg(cx.theme().secondary)
+        .font_weight(BODY_WEIGHT)
+        .px_4()
+        .py_3()
 }
 
 fn ago(timestamp: u64) -> String {
