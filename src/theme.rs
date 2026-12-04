@@ -40,6 +40,10 @@ fn apply(theme: &mut Theme) {
     theme.button_primary_active = primary_hover;
     theme.button_primary_foreground = primary_foreground;
     theme.ring = color("#d4d4d459");
+    // The kit paints the title bar's close mark with this on hover; keep it dark
+    // over the red hover surface instead of the kit's red-600. It also tints
+    // Danger tags as their foreground; Bedub draws none.
+    theme.danger_foreground = color("neutral-900");
     theme.caret = color("neutral-50");
     theme.selection = color("blue-500").opacity(0.5);
     theme.sidebar = color("#1f1f1f");
@@ -92,6 +96,7 @@ mod tests {
         assert_color(theme.primary_active, "#333333");
         assert_color(theme.ring, "#d4d4d459");
         assert_eq!(theme.ring.a, 89. / 255.);
+        assert_color(theme.danger_foreground, "#171717");
         assert_color(theme.caret, "#fafafa");
         assert_color(theme.selection, "#3b82f6");
         assert_eq!(theme.selection.a, 0.5);

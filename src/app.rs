@@ -1,7 +1,7 @@
 use std::{path::PathBuf, time::Duration};
 
 use gpui_kit::component::{
-    button::{Button, ButtonGroup, ButtonVariants as _},
+    button::{Button, ButtonGroup, ButtonRounded, ButtonVariants as _},
     dialog::DialogFooter,
     form::{Field, Form},
     input::{
@@ -12,10 +12,11 @@ use gpui_kit::component::{
     label::Label,
     menu::{AppMenuBar, ContextMenuExt as _, PopupMenuItem},
     popover::Popover,
-    progress::Progress,
+    progress::{Progress, ProgressCircle},
+    separator::Separator,
     tag::Tag,
     ActiveTheme as _, Disableable as _, GlobalState, Icon, IconName, Selectable as _, Sizable as _,
-    TitleBar, WindowExt as _,
+    TitleBar, WindowExt as _, TITLE_BAR_HEIGHT,
 };
 use gpui_kit::{prelude::*, *};
 
@@ -101,7 +102,7 @@ impl History {
     }
 }
 
-/// What the download queue button's dot says about the downloads.
+/// What the Download queue trigger's icon says about the downloads.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum QueueTone {
     Idle,
@@ -163,6 +164,56 @@ fn queue_summary(downloads: &[Download], models: &[models::Model]) -> Option<Str
         models::format_size(done),
         models::format_size(total)
     ))
+}
+
+/// One control a Download queue row can offer.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum QueueAction {
+    Pause,
+    Resume,
+    Cancel,
+}
+
+impl QueueAction {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Pause => "Pause",
+            Self::Resume => "Resume",
+            Self::Cancel => "Cancel",
+        }
+    }
+
+    fn icon(self) -> IconName {
+        match self {
+            Self::Pause => IconName::Pause,
+            Self::Resume => IconName::Play,
+            Self::Cancel => IconName::Close,
+        }
+    }
+}
+
+/// The Models page's rules for one Download state: whether the Model card keeps its
+/// size and progress block, and the controls the queue row offers.
+struct DownloadPresentation {
+    show_status: bool,
+    actions: &'static [QueueAction],
+}
+
+fn download_presentation(state: DownloadState) -> DownloadPresentation {
+    const NONE: &[QueueAction] = &[];
+    const PAUSE_CANCEL: &[QueueAction] = &[QueueAction::Pause, QueueAction::Cancel];
+    const RESUME_CANCEL: &[QueueAction] = &[QueueAction::Resume, QueueAction::Cancel];
+    const CANCEL: &[QueueAction] = &[QueueAction::Cancel];
+    let actions = match state {
+        DownloadState::NotDownloaded | DownloadState::Downloaded => NONE,
+        DownloadState::Downloading => PAUSE_CANCEL,
+        DownloadState::Paused => RESUME_CANCEL,
+        DownloadState::Failed => CANCEL,
+    };
+    DownloadPresentation {
+        show_status: state == DownloadState::NotDownloaded,
+        actions,
+    }
 }
 
 pub const APP_NAME: &str = "Bedub";
@@ -1138,9 +1189,11 @@ impl BedubApp {
                             .child(info),
                     )
                     .child(tags)
-                    .child(self.download_status(index, model, download, cx)),
+                    .when(download_presentation(download.state).show_status, |this| {
+                        this.child(self.download_status(index, model, download, cx))
+                    }),
             )
-            .child(self.model_actions(index, cx))
+            .child(self.model_actions(index, model, cx))
             .into_any_element()
     }
 
@@ -1151,34 +1204,30 @@ impl BedubApp {
         download: Download,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let failed = download.state == DownloadState::Failed;
-        let text = download.status_text(model.bytes);
-        let mut bar = Progress::new(ElementId::Name(format!("progress-{index}").into()))
-            .value(download.percent(model.bytes));
-        if failed {
-            bar = bar.color(cx.theme().danger);
-        }
-
         div()
             .flex()
             .flex_col()
             .gap_2()
             .w_full()
-            .child(bar)
             .child(
-                Label::new(text)
+                Progress::new(ElementId::Name(format!("progress-{index}").into()))
+                    .value(download.percent(model.bytes)),
+            )
+            .child(
+                Label::new(download.status_text(model.bytes))
                     .text_sm()
                     .font_family(STATUS_FONT)
-                    .text_color(if failed {
-                        cx.theme().danger
-                    } else {
-                        cx.theme().muted_foreground
-                    }),
+                    .text_color(cx.theme().muted_foreground),
             )
             .into_any_element()
     }
 
-    fn model_actions(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn model_actions(
+        &self,
+        index: usize,
+        model: &models::Model,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let app = cx.entity();
         let id = |suffix: &str| ElementId::Name(format!("{suffix}-{index}").into());
         let mut actions = div().flex().items_center().gap_2().justify_end();
@@ -1197,23 +1246,17 @@ impl BedubApp {
                 );
             }
             DownloadState::Downloading => {
-                let pause_app = app.clone();
-                let cancel_app = app.clone();
-                actions = actions
-                    .child(
-                        Button::new(id("pause"))
-                            .ghost()
-                            .icon(IconName::Pause)
-                            .label("Pause")
-                            .on_click(move |_, _, cx| {
-                                pause_app.update(cx, |this, cx| this.pause_download(index, cx));
-                            }),
-                    )
-                    .child(Button::new(id("cancel")).ghost().label("Cancel").on_click(
-                        move |_, _, cx| {
-                            cancel_app.update(cx, |this, cx| this.cancel_download(index, cx));
-                        },
-                    ));
+                let download = self.downloads[index];
+                actions = actions.child(
+                    Button::new(id("downloading"))
+                        .primary()
+                        .icon(
+                            ProgressCircle::new(id("download-progress"))
+                                .value(download.percent(model.bytes))
+                                .color(cx.theme().primary_foreground),
+                        )
+                        .label("Downloading\u{2026}"),
+                );
             }
             DownloadState::Paused => {
                 let resume_app = app.clone();
@@ -1293,26 +1336,24 @@ impl BedubApp {
         actions.into_any_element()
     }
 
-    /// The title bar's downloads trigger: a ghost button with a state dot and the queue popover.
+    /// The title bar's downloads trigger: a window-control-sized button whose icon
+    /// colour reports the queue state, plus the queue popover.
     fn downloads_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let tone = queue_tone(&self.downloads);
-        let color = match tone {
+        let color = match queue_tone(&self.downloads) {
             QueueTone::Failed => cx.theme().danger,
             QueueTone::Downloading => cx.theme().info,
             QueueTone::Paused => cx.theme().warning,
             QueueTone::Finished => cx.theme().success,
             QueueTone::Idle => cx.theme().muted_foreground,
         };
-        let dot = div().size(px(6.)).rounded_full().bg(color);
-        let mut trigger = Button::new("downloads")
+        let trigger = Button::new("downloads")
             .ghost()
             .small()
-            .icon(gpui_kit::assets::IconName::Download)
+            .size(TITLE_BAR_HEIGHT)
+            .rounded(ButtonRounded::None)
+            .icon(Icon::new(IconName::ArrowDown).text_color(color))
             .tooltip("Downloads")
             .accessibility_label("Downloads");
-        if tone != QueueTone::Idle {
-            trigger = trigger.child(dot);
-        }
 
         Popover::new("downloads-popover")
             .anchor(Anchor::TopRight)
@@ -1338,6 +1379,8 @@ impl BedubApp {
                 .text_color(cx.theme().muted_foreground),
         );
 
+        let app = cx.entity();
+        let mut first = true;
         for (index, (model, download)) in models::CATALOGUE
             .iter()
             .zip(self.downloads.iter())
@@ -1346,12 +1389,39 @@ impl BedubApp {
             if download.state == DownloadState::NotDownloaded {
                 continue;
             }
+            if !first {
+                queue = queue.child(Separator::horizontal());
+            }
+            first = false;
+
             let failed = download.state == DownloadState::Failed;
             let mut bar = Progress::new(ElementId::Name(format!("queue-progress-{index}").into()))
                 .value(download.percent(model.bytes));
             if failed {
                 bar = bar.color(cx.theme().danger);
             }
+
+            let mut actions = div().flex().items_center().gap_1();
+            for &action in download_presentation(download.state).actions {
+                let app = app.clone();
+                let button = Button::new(ElementId::Name(
+                    format!("queue-{}-{index}", action.label().to_lowercase()).into(),
+                ))
+                .ghost()
+                .small()
+                .icon(action.icon())
+                .tooltip(action.label())
+                .accessibility_label(action.label())
+                .on_click(move |_, _, cx| {
+                    app.update(cx, |this, cx| match action {
+                        QueueAction::Pause => this.pause_download(index, cx),
+                        QueueAction::Resume => this.resume_download(index, cx),
+                        QueueAction::Cancel => this.cancel_download(index, cx),
+                    });
+                });
+                actions = actions.child(button);
+            }
+
             queue = queue.child(
                 div()
                     .flex()
@@ -1359,14 +1429,24 @@ impl BedubApp {
                     .gap_1()
                     .w_full()
                     .child(
-                        Label::new(model.voice.name)
-                            .text_sm()
-                            .font_weight(HEADING_WEIGHT)
-                            .text_color(if failed {
-                                cx.theme().danger
-                            } else {
-                                cx.theme().foreground
-                            }),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .w_full()
+                            .child(
+                                div().flex_1().min_w(px(0.)).child(
+                                    Label::new(model.voice.name)
+                                        .text_sm()
+                                        .font_weight(HEADING_WEIGHT)
+                                        .text_color(if failed {
+                                            cx.theme().danger
+                                        } else {
+                                            cx.theme().foreground
+                                        }),
+                                ),
+                            )
+                            .child(actions),
                     )
                     .child(bar)
                     .child(
@@ -1873,8 +1953,9 @@ fn ago(timestamp: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        app_menus, grid_cols, queue_summary, queue_tone, History, Location, MenuItem, QueueTone,
-        CARD_MIN_WIDTH, GRID_MAX_COLS, MODEL_CARD_MIN_WIDTH, MODEL_GRID_MAX_COLS,
+        app_menus, download_presentation, grid_cols, queue_summary, queue_tone, History, Location,
+        MenuItem, QueueAction, QueueTone, CARD_MIN_WIDTH, GRID_MAX_COLS, MODEL_CARD_MIN_WIDTH,
+        MODEL_GRID_MAX_COLS,
     };
     use crate::models::{Download, DownloadState, Model, Voice};
 
@@ -2062,6 +2143,30 @@ mod tests {
 
         downloads[1].state = DownloadState::Failed;
         assert_eq!(queue_tone(&downloads), QueueTone::Failed);
+    }
+
+    #[test]
+    fn each_download_state_decides_its_card_block_and_queue_controls() {
+        let cases = [
+            (DownloadState::NotDownloaded, true, &[][..]),
+            (
+                DownloadState::Downloading,
+                false,
+                &[QueueAction::Pause, QueueAction::Cancel][..],
+            ),
+            (
+                DownloadState::Paused,
+                false,
+                &[QueueAction::Resume, QueueAction::Cancel][..],
+            ),
+            (DownloadState::Downloaded, false, &[][..]),
+            (DownloadState::Failed, false, &[QueueAction::Cancel][..]),
+        ];
+        for (state, show_status, actions) in cases {
+            let presentation = download_presentation(state);
+            assert_eq!(presentation.show_status, show_status, "{state:?}");
+            assert_eq!(presentation.actions, actions, "{state:?}");
+        }
     }
 
     #[test]

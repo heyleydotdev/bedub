@@ -72,6 +72,7 @@ A `.primary()` button paints from the `button_primary` tokens, not from `primary
 ### Feedback
 
 - `danger` — kit default; text of error labels and background of destructive buttons
+- `danger_foreground` `neutral-900` — hovered title bar close mark; the kit paints the close icon with it
 
 ### Palette notes
 

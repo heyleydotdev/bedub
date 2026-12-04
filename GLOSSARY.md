@@ -53,7 +53,8 @@ The speaker a Model speaks with. Today each Model has exactly one Voice; a Model
 _Avoid_: Model, speaker file, preset
 
 **Models page**:
-The screen listing the Model catalogue, where a Model is downloaded, paused, resumed or deleted.
+The screen listing the Model catalogue, where a Model is downloaded and deleted. Started
+downloads report progress and offer pause, resume and cancel in the Download queue.
 _Avoid_: Model store, downloads screen
 
 **Model info**:
