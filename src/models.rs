@@ -155,6 +155,26 @@ impl Download {
     pub fn eta_seconds(&self, total: u64) -> u64 {
         (total.saturating_sub(self.bytes) + SPEED_BYTES_PER_SEC - 1) / SPEED_BYTES_PER_SEC
     }
+
+    /// The one-line status the Models page shows for this download.
+    pub fn status_text(&self, total: u64) -> String {
+        let done = format_mb(self.bytes);
+        let total_text = format_mb(total);
+        match self.state {
+            DownloadState::Paused => format!("Paused \u{00b7} {done} of {total_text}"),
+            DownloadState::Failed => {
+                format!("Download failed \u{00b7} {done} of {total_text}")
+            }
+            DownloadState::Downloading => format!(
+                "{done} of {total_text} \u{00b7} {SPEED_MB_PER_SEC} MB/s \u{00b7} {}s left",
+                self.eta_seconds(total)
+            ),
+            // Not downloaded and downloaded both read as the size; keep the arms split so a
+            // future state-specific readout cannot silently fall through here.
+            DownloadState::NotDownloaded => total_text,
+            DownloadState::Downloaded => total_text,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -229,5 +249,35 @@ mod tests {
         assert_eq!(download.state, DownloadState::NotDownloaded);
         assert_eq!(download.bytes, 0);
         assert_eq!(download.percent(TOTAL), 0.);
+    }
+
+    #[test]
+    fn status_text_covers_every_download_state() {
+        let mut download = Download::default();
+        assert_eq!(download.status_text(TOTAL), "100 MB");
+
+        download.start();
+        assert!(download.tick(TOTAL));
+        assert_eq!(
+            download.status_text(TOTAL),
+            "8 MB of 100 MB \u{00b7} 80 MB/s \u{00b7} 2s left"
+        );
+
+        download.pause();
+        assert_eq!(
+            download.status_text(TOTAL),
+            "Paused \u{00b7} 8 MB of 100 MB"
+        );
+
+        download.resume();
+        while download.tick(TOTAL) {}
+        assert_eq!(
+            download.status_text(TOTAL),
+            "Download failed \u{00b7} 64 MB of 100 MB"
+        );
+
+        download.retry();
+        while download.tick(TOTAL) {}
+        assert_eq!(download.status_text(TOTAL), "100 MB");
     }
 }

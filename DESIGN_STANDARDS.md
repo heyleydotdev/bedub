@@ -18,6 +18,11 @@ Font family: `Geist`, set once in `src/main.rs`. Base size: `theme.font_size = 1
 
 Weights live in `src/app.rs`: `HEADING_WEIGHT = 530`, `BODY_WEIGHT = 440`. Never use 700.
 
+`Geist Mono` is loaded alongside Geist for the Models page's download status readout: its
+numbers and their labels share one tabular line, so ticking digits and changing copy never
+resize the progress bar. That status line is the only place Geist Mono may be used; every
+other label, including prose on the Models page, stays Geist.
+
 ### Heading Base
 
 - 15px (`text_base`) / 530

@@ -35,6 +35,16 @@ const GRID_PADDING: f32 = 48.;
 const DIALOG_WIDTH: f32 = 500.;
 /// The dialog surface's inner padding; the footer band bleeds by this much to reach its edges.
 const DIALOG_PADDING: f32 = 16.;
+/// Fixed slot for a Model card's actions, so changing buttons never move the tags.
+/// shortcut: fits the widest state (Downloaded plus Delete, ~191px); widen it if the actions grow.
+const MODEL_ACTIONS_WIDTH: f32 = 200.;
+/// Fixed slot for the download status text, so ticking numbers never resize the bar.
+/// shortcut: fits today's longest readout, "951 MB of 952 MB \u{00b7} 80 MB/s \u{00b7} 1s left"
+/// (~284px at `text_sm`); widen it if the copy grows.
+const DOWNLOAD_STATUS_WIDTH: f32 = 320.;
+/// The download status readout mixes numbers with labels, so its digits must be tabular;
+/// Geist Mono is loaded in `main.rs`. No other text uses it.
+const STATUS_FONT: &str = "Geist Mono";
 /// Heading text: 15px at the theme's base size, a touch over normal.
 const HEADING_WEIGHT: FontWeight = FontWeight(530.);
 /// Everything that is not a heading; inherited from each view root.
@@ -82,6 +92,18 @@ fn install_app_menus(has_project: bool, cx: &mut App) {
             .map(Menu::owned)
             .collect(),
     );
+}
+
+/// Pins content to the end of a fixed-width slot, so a card's other children never move
+/// when the content's own width changes between states.
+fn fixed_slot(width: f32, child: impl IntoElement) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_end()
+        .w(px(width))
+        .child(child)
 }
 
 pub struct BedubApp {
@@ -798,15 +820,7 @@ impl BedubApp {
             .child(tag(if model.voice.female { "Female" } else { "Male" }))
             .child(tag("Sinhala"))
             .child(tag("VITS \u{00b7} 22 kHz"))
-            .child(tag(models::format_mb(model.bytes)))
             .child(tag("MPL-2.0"));
-
-        let status = match download.state {
-            DownloadState::Downloading | DownloadState::Paused | DownloadState::Failed => {
-                Some(self.download_status(index, model, download, cx))
-            }
-            _ => None,
-        };
 
         div()
             .flex()
@@ -843,9 +857,12 @@ impl BedubApp {
                             ),
                     )
                     .child(tags)
-                    .child(self.model_actions(index, cx)),
+                    .child(fixed_slot(
+                        MODEL_ACTIONS_WIDTH,
+                        self.model_actions(index, cx),
+                    )),
             )
-            .when_some(status, |this, status| this.child(status))
+            .child(self.download_status(index, model, download, cx))
             .into_any_element()
     }
 
@@ -857,17 +874,7 @@ impl BedubApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let failed = download.state == DownloadState::Failed;
-        let done = models::format_mb(download.bytes);
-        let total = models::format_mb(model.bytes);
-        let text = match download.state {
-            DownloadState::Paused => format!("Paused \u{00b7} {done} of {total}"),
-            DownloadState::Failed => format!("Download failed \u{00b7} {done} of {total}"),
-            _ => format!(
-                "{done} of {total} \u{00b7} {} MB/s \u{00b7} {}s left",
-                models::SPEED_MB_PER_SEC,
-                download.eta_seconds(model.bytes)
-            ),
-        };
+        let text = download.status_text(model.bytes);
         let mut bar = Progress::new(ElementId::Name(format!("progress-{index}").into()))
             .value(download.percent(model.bytes));
         if failed {
@@ -879,16 +886,18 @@ impl BedubApp {
             .items_center()
             .gap_3()
             .child(div().flex_1().min_w(px(0.)).child(bar))
-            .child(
+            .child(fixed_slot(
+                DOWNLOAD_STATUS_WIDTH,
                 Label::new(text)
                     .text_sm()
+                    .font_family(STATUS_FONT)
                     .text_color(if failed {
                         cx.theme().danger
                     } else {
                         cx.theme().muted_foreground
                     })
                     .whitespace_nowrap(),
-            )
+            ))
             .into_any_element()
     }
 

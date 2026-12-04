@@ -18,10 +18,17 @@ fn main() {
                 KeyBinding::new("ctrl-w", CloseProject, None),
             ]);
 
-            let fonts = vec![include_bytes!("../assets/fonts/geist/Geist[wght].ttf")
-                .as_slice()
-                .into()];
-            cx.text_system().add_fonts(fonts).expect("load Geist");
+            let fonts = vec![
+                include_bytes!("../assets/fonts/geist/Geist[wght].ttf")
+                    .as_slice()
+                    .into(),
+                include_bytes!("../assets/fonts/geist/GeistMono[wght].ttf")
+                    .as_slice()
+                    .into(),
+            ];
+            cx.text_system()
+                .add_fonts(fonts)
+                .expect("load the Geist fonts");
             theme::init(cx);
             Theme::update(cx, |theme| theme.font_family = "Geist".into());
 
