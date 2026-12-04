@@ -1034,9 +1034,9 @@ impl BedubApp {
                 "Gender",
                 if model.voice.female { "Female" } else { "Male" }.to_owned(),
             ),
-            ("Language", "Sinhala".to_owned()),
-            ("Architecture", "VITS \u{00b7} 22 kHz".to_owned()),
-            ("Licence", "MPL-2.0".to_owned()),
+            ("Language", models::LANGUAGE.to_owned()),
+            ("Architecture", models::ARCHITECTURE.to_owned()),
+            ("Licence", models::LICENCE.to_owned()),
         ];
 
         window.open_dialog(cx, move |dialog, _, cx| {
@@ -1077,9 +1077,9 @@ impl BedubApp {
             .items_center()
             .gap_1()
             .child(tag(if model.voice.female { "Female" } else { "Male" }))
-            .child(tag("Sinhala"))
-            .child(tag("VITS \u{00b7} 22 kHz"))
-            .child(tag("MPL-2.0"));
+            .child(tag(models::LANGUAGE))
+            .child(tag(models::ARCHITECTURE))
+            .child(tag(models::LICENCE));
 
         let info = Button::new(ElementId::Name(format!("info-{index}").into()))
             .ghost()

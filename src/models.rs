@@ -19,6 +19,13 @@ pub struct Model {
     pub bytes: u64,
 }
 
+/// The language every Model in the catalogue speaks.
+pub const LANGUAGE: &str = "Sinhala";
+/// The architecture and sample rate every Model in the catalogue shares.
+pub const ARCHITECTURE: &str = "VITS \u{00b7} 22 kHz";
+/// The licence every Model in the catalogue is published under.
+pub const LICENCE: &str = "MPL-2.0";
+
 /// The Model catalogue, in page order.
 pub static CATALOGUE: [Model; 4] = [
     Model {
