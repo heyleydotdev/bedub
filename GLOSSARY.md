@@ -71,6 +71,12 @@ _Avoid_: Downloads page, transfers, jobs
 The cause a failed Model download reports in a dialog opened from its card.
 _Avoid_: Log, failure page
 
+**Title-bar menu**:
+One of the File, Edit and Help menus in the app's title bar: a trigger and the panel of
+app-wide actions it opens. Its contents depend on whether a Project is open, not on the
+current screen.
+_Avoid_: Menu bar, application menu, top menu, dropdown
+
 **Navigation history**:
 The trail of visited screens the title bar's Back and Forward chevrons move through.
 _Avoid_: Breadcrumbs, stack

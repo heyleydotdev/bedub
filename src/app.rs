@@ -334,8 +334,15 @@ impl BedubApp {
     /// so the Close Project disabled state follows the open Project without a rebuild.
     fn menu_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let app = cx.entity().downgrade();
-        div().flex().items_center().h_full().gap_x_1().children(
-            app_menus(self.open.is_some()).into_iter().map(|menu| {
+        // Occlude on the container, behind the dropdown's own popup hitboxes, so the
+        // title bar's drag area never sees the click and the menus still open.
+        div()
+            .flex()
+            .items_center()
+            .h_full()
+            .gap_x_1()
+            .occlude()
+            .children(app_menus(self.open.is_some()).into_iter().map(|menu| {
                 let name = menu.name.clone();
                 let items = menu.owned().items;
                 let app = app.clone();
@@ -345,7 +352,6 @@ impl BedubApp {
                     .py_0p5()
                     .compact()
                     .ghost()
-                    .occlude()
                     // Capture before the press moves focus, so Edit acts on the field
                     // the user was typing in, not on the dropdown.
                     .on_mouse_down(
@@ -368,8 +374,7 @@ impl BedubApp {
                             None => menu,
                         }
                     })
-            }),
-        )
+            }))
     }
 
     fn open_new_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -859,7 +864,7 @@ impl BedubApp {
     }
 
     fn on_about(&mut self, _: &About, window: &mut Window, cx: &mut Context<Self>) {
-        // The menu bar gives focus back to the field it took it from while
+        // The menu panel gives focus back to the field it took it from while
         // dismissing; wait for that, then open so the dialog keeps focus.
         let app = cx.entity().downgrade();
         window.defer(cx, move |window, cx| {
@@ -2015,11 +2020,12 @@ fn ago(timestamp: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        app_menus, grid_cols, has_unfinished_downloads, queue_actions, queue_tone, History,
-        Location, MenuItem, QueueAction, QueueTone, CARD_MIN_WIDTH, GRID_MAX_COLS,
+        app_menus, grid_cols, has_unfinished_downloads, queue_actions, queue_tone, BedubApp,
+        History, Location, MenuItem, QueueAction, QueueTone, CARD_MIN_WIDTH, GRID_MAX_COLS,
         MODEL_CARD_MIN_WIDTH, MODEL_GRID_MAX_COLS,
     };
     use crate::models::{Download, DownloadState};
+    use gpui_kit::{test::TestWindowExt as _, AppContext as _, TestAppContext, WindowOptions};
 
     fn menu_labels(menu: &str, has_project: bool) -> Vec<String> {
         let menus = app_menus(has_project);
@@ -2223,6 +2229,29 @@ mod tests {
         for (state, actions) in cases {
             assert_eq!(queue_actions(state), actions, "{state:?}");
         }
+    }
+
+    #[gpui_kit::test]
+    fn the_file_menu_panel_opens(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let (window, _app) = cx
+            .update(|cx| {
+                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                    cx.new(|cx| BedubApp::new(window, cx))
+                })
+            })
+            .expect("open the Bedub window");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("File", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("popup-menu").is_some(), "the File panel");
+        })
+        .unwrap();
     }
 
     #[test]
