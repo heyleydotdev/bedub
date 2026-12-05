@@ -332,7 +332,7 @@ impl BedubApp {
 
     /// The title bar's File/Edit/Help triggers. Each dropdown is built when it opens,
     /// so the Close Project disabled state follows the open Project without a rebuild.
-    fn menu_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn title_bar_menus(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let app = cx.entity().downgrade();
         // Occlude on the container, behind the dropdown's own popup hitboxes, so the
         // title bar's drag area never sees the click and the menus still open.
@@ -1640,7 +1640,7 @@ impl Render for BedubApp {
                             .flex_1()
                             .min_w(px(0.))
                             .h_full()
-                            .child(self.menu_bar(cx)),
+                            .child(self.title_bar_menus(cx)),
                     )
                     .child(self.downloads_button(cx)),
             )
@@ -2024,8 +2024,93 @@ mod tests {
         History, Location, MenuItem, QueueAction, QueueTone, CARD_MIN_WIDTH, GRID_MAX_COLS,
         MODEL_CARD_MIN_WIDTH, MODEL_GRID_MAX_COLS,
     };
-    use crate::models::{Download, DownloadState};
-    use gpui_kit::{test::TestWindowExt as _, AppContext as _, TestAppContext, WindowOptions};
+    use crate::{
+        models::{Download, DownloadState},
+        project::{now_millis, Project, Store},
+    };
+    use gpui_kit::px;
+    use gpui_kit::{
+        test::{TestAppContextExt as _, TestWindowExt as _},
+        AnyWindowHandle, AppContext as _, Entity, TestAppContext, WindowOptions,
+    };
+    use std::{fs, path::PathBuf, time::Duration};
+
+    const UI_TIMEOUT: Duration = Duration::from_secs(1);
+
+    fn open_bedub(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<BedubApp>) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| BedubApp::new(window, cx))
+            })
+        })
+        .expect("open the Bedub window")
+    }
+
+    fn open_bedub_with_project(
+        cx: &mut TestAppContext,
+        label: &str,
+    ) -> (AnyWindowHandle, Entity<BedubApp>, PathBuf, Project) {
+        let (window, app) = open_bedub(cx);
+        let dir =
+            std::env::temp_dir().join(format!("bedub-title-bar-menus-{label}-{}", now_millis()));
+        fs::create_dir_all(&dir).unwrap();
+        let store = Store::at(dir.clone());
+        let project = store.create("Test Project", &dir).unwrap();
+        app.update(cx, |app, _| {
+            app.store = store;
+            app.projects = vec![project.clone()];
+        });
+        (window, app, dir, project)
+    }
+
+    /// Opens one title-bar menu and leaves it on screen for the caller's assertions.
+    fn open_menu(window: &mut gpui_kit::Window, cx: &mut gpui_kit::App, trigger: &'static str) {
+        window.render_frame(cx);
+        window.click(trigger, cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("popup-menu").label(),
+            Some(trigger),
+            "the {trigger} panel still opens"
+        );
+    }
+
+    /// Dismisses the open title-bar menu and waits for it to leave the screen.
+    async fn dismiss_menu(cx: &mut TestAppContext, window: AnyWindowHandle) {
+        cx.update_window(window, |_, window, cx| window.press("escape", cx))
+            .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            window.try_find("popup-menu").is_none()
+        })
+        .await;
+    }
+
+    async fn open_each_menu(cx: &mut TestAppContext, window: AnyWindowHandle) {
+        for trigger in ["File", "Edit", "Help"] {
+            cx.update_window(window, |_, window, cx| open_menu(window, cx, trigger))
+                .unwrap();
+            dismiss_menu(cx, window).await;
+        }
+    }
+
+    async fn close_project_disabled(cx: &mut TestAppContext, window: AnyWindowHandle) -> bool {
+        let disabled = cx
+            .update_window(window, |_, window, cx| {
+                open_menu(window, cx, "File");
+                window
+                    .within("popup-menu")
+                    .find_by_label("Close Project")
+                    .disabled()
+                    .unwrap_or(false)
+            })
+            .unwrap();
+        dismiss_menu(cx, window).await;
+        disabled
+    }
 
     fn menu_labels(menu: &str, has_project: bool) -> Vec<String> {
         let menus = app_menus(has_project);
@@ -2233,17 +2318,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn the_file_menu_panel_opens(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            crate::theme::init(cx);
-        });
-        let (window, _app) = cx
-            .update(|cx| {
-                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                    cx.new(|cx| BedubApp::new(window, cx))
-                })
-            })
-            .expect("open the Bedub window");
+        let (window, _app) = open_bedub(cx);
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
@@ -2252,6 +2327,138 @@ mod tests {
             assert!(window.try_find("popup-menu").is_some(), "the File panel");
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn each_title_bar_menu_opens_its_own_panel(cx: &mut TestAppContext) {
+        let (window, _app) = open_bedub(cx);
+
+        for (trigger, items) in [
+            ("File", &["Models", "Close Project", "Exit"][..]),
+            (
+                "Edit",
+                &["Undo", "Redo", "Cut", "Copy", "Paste", "Select All"][..],
+            ),
+            ("Help", &["About Bedub"][..]),
+        ] {
+            cx.update_window(window, |_, window, cx| {
+                open_menu(window, cx, trigger);
+                let panel = window.find("popup-menu");
+                assert!(
+                    panel.bounds().size.width >= px(200.),
+                    "the {trigger} panel fits its labels and shortcut hints"
+                );
+                for item in items {
+                    assert!(
+                        window
+                            .within("popup-menu")
+                            .try_find_by_label(item)
+                            .is_some(),
+                        "the {trigger} panel lists {item}"
+                    );
+                }
+            })
+            .unwrap();
+            dismiss_menu(cx, window).await;
+        }
+    }
+
+    #[gpui_kit::test]
+    async fn file_menu_opens_the_models_page(cx: &mut TestAppContext) {
+        let (window, app) = open_bedub(cx);
+
+        cx.update_window(window, |_, window, cx| {
+            open_menu(window, cx, "File");
+            window.within("popup-menu").click(0usize, cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| app.read(cx).models_open)
+            .await;
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("popup-menu").is_none(),
+                "the File panel dismisses after Models"
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn help_menu_opens_about_bedub(cx: &mut TestAppContext) {
+        let (window, _app) = open_bedub(cx);
+
+        cx.update_window(window, |_, window, cx| {
+            open_menu(window, cx, "Help");
+            window.within("popup-menu").click(0usize, cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            window.try_find("about-close").is_some()
+        })
+        .await;
+    }
+
+    #[gpui_kit::test]
+    async fn close_project_follows_the_open_project_without_a_restart(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "close");
+
+        assert!(close_project_disabled(cx, window).await);
+
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+        })
+        .unwrap();
+        assert!(!close_project_disabled(cx, window).await);
+
+        cx.update_window(window, |_, _window, cx| {
+            app.update(cx, |app, cx| app.close_project(cx));
+        })
+        .unwrap();
+        assert!(close_project_disabled(cx, window).await);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[gpui_kit::test]
+    async fn menus_keep_opening_after_navigation(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "navigation");
+
+        // Project Browser.
+        open_each_menu(cx, window).await;
+
+        // Editor.
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+        })
+        .unwrap();
+        open_each_menu(cx, window).await;
+
+        // Models page.
+        cx.update_window(window, |_, window, cx| {
+            open_menu(window, cx, "File");
+            window.within("popup-menu").click(0usize, cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| app.read(cx).models_open)
+            .await;
+        open_each_menu(cx, window).await;
+
+        // Back to the Editor, then close the Project.
+        cx.update_window(window, |_, window, cx| window.click("nav-back", cx))
+            .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| !app.read(cx).models_open)
+            .await;
+        open_each_menu(cx, window).await;
+        cx.update_window(window, |_, _window, cx| {
+            app.update(cx, |app, cx| app.close_project(cx));
+        })
+        .unwrap();
+
+        // Project Browser again.
+        open_each_menu(cx, window).await;
+
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
