@@ -13,7 +13,7 @@ use gpui_kit::component::{
         Undo as UndoAction,
     },
     label::Label,
-    menu::{AppMenuBar, ContextMenuExt as _, PopupMenuItem},
+    menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
     popover::Popover,
     progress::{Progress, ProgressCircle},
     separator::Separator,
@@ -48,6 +48,8 @@ const DIALOG_WIDTH: f32 = 500.;
 const DIALOG_PADDING: f32 = 16.;
 /// The download queue popover's width.
 const QUEUE_WIDTH: f32 = 340.;
+/// The title bar's dropdown panels; the kit's default fits the short labels too tightly.
+const MENU_WIDTH: f32 = 200.;
 /// The download status readout mixes numbers with labels, so its digits must be tabular;
 /// Geist Mono is loaded in `main.rs`. No other text uses it.
 const STATUS_FONT: &str = "Geist Mono";
@@ -58,7 +60,10 @@ const BODY_WEIGHT: FontWeight = FontWeight(440.);
 /// How long typing must pause before the Script is written.
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 
-actions!(bedub, [NextField, CloseProject, Exit, About, Models]);
+actions!(
+    bedub,
+    [NextField, CloseProject, Exit, About, Models, Back, Forward]
+);
 
 /// A screen the title bar's back and forward chevrons can return to.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -204,14 +209,22 @@ fn app_menus(has_project: bool) -> Vec<Menu> {
     ]
 }
 
-/// Replaces the stored menus; the menu bar renders from that store.
-fn install_app_menus(has_project: bool, cx: &mut App) {
-    GlobalState::global_mut(cx).set_app_menus(
-        app_menus(has_project)
-            .into_iter()
-            .map(Menu::owned)
-            .collect(),
-    );
+/// Adds one title-bar menu's items to its dropdown panel.
+fn fill_menu(mut menu: PopupMenu, items: &[OwnedMenuItem]) -> PopupMenu {
+    for item in items {
+        menu = match item {
+            OwnedMenuItem::Action {
+                name,
+                action,
+                disabled,
+                ..
+            } => menu.menu_with_disabled(name.clone(), action.boxed_clone(), *disabled),
+            OwnedMenuItem::Separator => menu.separator(),
+            // No Bedub menu defines a submenu or a system menu yet.
+            OwnedMenuItem::Submenu(_) | OwnedMenuItem::SystemMenu(_) => menu,
+        };
+    }
+    menu
 }
 
 /// The top band shared by the Editor and Models page: title row over the content.
@@ -247,7 +260,9 @@ pub struct BedubApp {
     downloads: Vec<Download>,
     downloads_ticking: bool,
     script: Entity<TextareaState>,
-    menu_bar: Entity<AppMenuBar>,
+    /// The focus active when a title-bar menu trigger was pressed; its dropdown
+    /// dispatches there so Edit reaches the field being edited.
+    menu_focus: Option<FocusHandle>,
     save_generation: u64,
     error: Option<String>,
     _search_sub: Subscription,
@@ -292,9 +307,6 @@ impl BedubApp {
             let _ = exit.update(cx, |this, cx| this.exit_app(cx));
         });
 
-        install_app_menus(false, cx);
-        let menu_bar = AppMenuBar::new(cx);
-
         Self {
             projects: store.list(),
             store,
@@ -306,7 +318,7 @@ impl BedubApp {
             downloads: vec![Download::default(); models::CATALOGUE.len()],
             downloads_ticking: false,
             script,
-            menu_bar,
+            menu_focus: None,
             save_generation: 0,
             error: None,
             _search_sub: search_sub,
@@ -316,6 +328,48 @@ impl BedubApp {
 
     fn reload(&mut self) {
         self.projects = self.store.list();
+    }
+
+    /// The title bar's File/Edit/Help triggers. Each dropdown is built when it opens,
+    /// so the Close Project disabled state follows the open Project without a rebuild.
+    fn menu_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let app = cx.entity().downgrade();
+        div().flex().items_center().h_full().gap_x_1().children(
+            app_menus(self.open.is_some()).into_iter().map(|menu| {
+                let name = menu.name.clone();
+                let items = menu.owned().items;
+                let app = app.clone();
+                Button::new(name.clone())
+                    .label(name.clone())
+                    .small()
+                    .py_0p5()
+                    .compact()
+                    .ghost()
+                    .occlude()
+                    // Capture before the press moves focus, so Edit acts on the field
+                    // the user was typing in, not on the dropdown.
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.menu_focus = window.focused(cx);
+                        }),
+                    )
+                    .dropdown_menu(move |menu, _, cx| {
+                        let menu = fill_menu(
+                            menu.accessibility_label(name.clone()).min_w(px(MENU_WIDTH)),
+                            &items,
+                        );
+                        let focus = app
+                            .read_with(cx, |app, _| app.menu_focus.clone())
+                            .ok()
+                            .flatten();
+                        match focus {
+                            Some(focus) => menu.action_context(focus),
+                            None => menu,
+                        }
+                    })
+            }),
+        )
     }
 
     fn open_new_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -348,7 +402,6 @@ impl BedubApp {
             Ok(project) => {
                 self.show_editor(&project, window, cx);
                 self.history.record(Location::Editor(id.to_owned()));
-                self.refresh_menus(cx);
                 cx.notify();
             }
             Err(e) => self.error = Some(e),
@@ -442,14 +495,8 @@ impl BedubApp {
         }
         if self.apply_location(&location, window, cx) {
             self.history.record(location);
-            self.refresh_menus(cx);
         }
         cx.notify();
-    }
-
-    fn refresh_menus(&self, cx: &mut Context<Self>) {
-        install_app_menus(self.open.is_some(), cx);
-        self.menu_bar.update(cx, |bar, cx| bar.reload(cx));
     }
 
     fn close_project(&mut self, cx: &mut Context<Self>) {
@@ -461,7 +508,6 @@ impl BedubApp {
         self.models_open = false;
         self.error = None;
         self.history.record(Location::Browser);
-        self.refresh_menus(cx);
         cx.notify();
     }
 
@@ -481,7 +527,6 @@ impl BedubApp {
             let location = self.history.entries[index].clone();
             if self.apply_location(&location, window, cx) {
                 self.history.index = index;
-                self.refresh_menus(cx);
                 cx.notify();
                 return;
             }
@@ -497,7 +542,6 @@ impl BedubApp {
             let location = self.history.entries[index].clone();
             if self.apply_location(&location, window, cx) {
                 self.history.index = index;
-                self.refresh_menus(cx);
                 cx.notify();
                 return;
             }
@@ -804,6 +848,14 @@ impl BedubApp {
 
     fn on_models(&mut self, _: &Models, window: &mut Window, cx: &mut Context<Self>) {
         self.open_models(window, cx);
+    }
+
+    fn on_back(&mut self, _: &Back, window: &mut Window, cx: &mut Context<Self>) {
+        self.history_back(window, cx);
+    }
+
+    fn on_forward(&mut self, _: &Forward, window: &mut Window, cx: &mut Context<Self>) {
+        self.history_forward(window, cx);
     }
 
     fn on_about(&mut self, _: &About, window: &mut Window, cx: &mut Context<Self>) {
@@ -1503,7 +1555,25 @@ impl Render for BedubApp {
             .size_full()
             .on_action(cx.listener(Self::on_about))
             .on_action(cx.listener(Self::on_models))
+            .on_action(cx.listener(Self::on_back))
+            .on_action(cx.listener(Self::on_forward))
             .on_key_down(cx.listener(Self::on_root_key))
+            // Capture so an open menu has not yet dismissed when this runs: mouse
+            // navigation must not fire behind a menu or dialog.
+            .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                if GlobalState::is_in_deferred_context(cx) {
+                    return;
+                }
+                match event.button {
+                    MouseButton::Navigate(NavigationDirection::Back) => {
+                        this.history_back(window, cx)
+                    }
+                    MouseButton::Navigate(NavigationDirection::Forward) => {
+                        this.history_forward(window, cx)
+                    }
+                    _ => {}
+                }
+            }))
             .child(
                 TitleBar::new()
                     .bg(cx.theme().secondary)
@@ -1565,7 +1635,7 @@ impl Render for BedubApp {
                             .flex_1()
                             .min_w(px(0.))
                             .h_full()
-                            .child(self.menu_bar.clone()),
+                            .child(self.menu_bar(cx)),
                     )
                     .child(self.downloads_button(cx)),
             )

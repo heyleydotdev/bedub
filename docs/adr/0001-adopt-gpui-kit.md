@@ -14,9 +14,15 @@ and it re-implements behaviour a component library already provides.
 ## Decision
 
 Depend on `gpui-kit = "0.12"` and use it for the whole interface: `Label`, `Button`,
-`Input`, `Textarea`, `Dialog`, `context_menu`, and the kit theme. No bespoke text input
-or overlay rendering remains; the only app-level keys are Tab between the New Project
-fields and Escape blurring the search field.
+`Input`, `Textarea`, `Dialog`, `PopupMenu` dropdowns, `context_menu`, and the kit theme.
+No bespoke text input or overlay rendering remains; the only app-level keys are Tab
+between the New Project fields, Escape blurring the search field, Ctrl+W closing the
+Project, and Alt+Left / Alt+Right for Back and Forward.
+
+The title bar's File, Edit and Help menus are dropdown triggers rather than the kit's
+application-installed `AppMenuBar`. Each trigger builds its dropdown when it opens, which
+keeps the menus reliable while the page changes and lets the dropdown panels set their own
+minimum width. The items still come from one menu definition.
 
 `gpui-kit` re-exports GPUI and pins its own published snapshot of it (`gpui-pre`, exact
 versions) rather than tracking Zed's `main`. The app therefore depends on `gpui-kit`
