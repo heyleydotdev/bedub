@@ -65,6 +65,39 @@ actions!(
     [NextField, CloseProject, Exit, About, Models, Back, Forward]
 );
 
+/// The topmost window, for global actions that need one; headless windows have no platform focus.
+fn front_window(cx: &App) -> Option<AnyWindowHandle> {
+    cx.active_window().or_else(|| cx.windows().first().copied())
+}
+
+/// Runs a history move after the current update, because a global action has no window of its own.
+fn on_navigation_action<A: Action>(
+    cx: &mut App,
+    app: WeakEntity<BedubApp>,
+    history: fn(&mut BedubApp, &mut Window, &mut Context<BedubApp>),
+) {
+    App::on_action(cx, move |_: &A, cx| {
+        let app = app.clone();
+        cx.defer(move |cx| {
+            if let Some(window) = front_window(cx) {
+                let _ = window.update(cx, |_, window, cx| {
+                    let _ = app.update(cx, |this, cx| history(this, window, cx));
+                });
+            }
+        });
+    });
+}
+
+/// Binds the application-wide shortcuts; registered once at startup.
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("tab", NextField, Some("new-project")),
+        KeyBinding::new("ctrl-w", CloseProject, None),
+        KeyBinding::new("alt-left", Back, None),
+        KeyBinding::new("alt-right", Forward, None),
+    ]);
+}
+
 /// A screen the title bar's back and forward chevrons can return to.
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum Location {
@@ -306,6 +339,9 @@ impl BedubApp {
         App::on_action(cx, move |_: &Exit, cx| {
             let _ = exit.update(cx, |this, cx| this.exit_app(cx));
         });
+        // Global so Back and Forward work with nothing focused, not only inside the window tree.
+        on_navigation_action::<Back>(cx, this.clone(), BedubApp::history_back);
+        on_navigation_action::<Forward>(cx, this.clone(), BedubApp::history_forward);
 
         Self {
             projects: store.list(),
@@ -526,32 +562,39 @@ impl BedubApp {
     }
 
     fn history_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Check the trail before saving, so a Back with nowhere to go leaves the Project untouched.
+        let Some(index) = (0..self.history.index)
+            .rev()
+            .find(|&index| self.location_available(&self.history.entries[index]))
+        else {
+            return;
+        };
         if !self.save_script(cx) {
             cx.notify();
             return;
         }
-        for index in (0..self.history.index).rev() {
-            let location = self.history.entries[index].clone();
-            if self.apply_location(&location, window, cx) {
-                self.history.index = index;
-                cx.notify();
-                return;
-            }
+        let location = self.history.entries[index].clone();
+        if self.apply_location(&location, window, cx) {
+            self.history.index = index;
+            cx.notify();
         }
     }
 
     fn history_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Check the trail before saving, so Forward with nowhere to go leaves the Project untouched.
+        let Some(index) = (self.history.index + 1..self.history.entries.len())
+            .find(|&index| self.location_available(&self.history.entries[index]))
+        else {
+            return;
+        };
         if !self.save_script(cx) {
             cx.notify();
             return;
         }
-        for index in self.history.index + 1..self.history.entries.len() {
-            let location = self.history.entries[index].clone();
-            if self.apply_location(&location, window, cx) {
-                self.history.index = index;
-                cx.notify();
-                return;
-            }
+        let location = self.history.entries[index].clone();
+        if self.apply_location(&location, window, cx) {
+            self.history.index = index;
+            cx.notify();
         }
     }
 
@@ -855,14 +898,6 @@ impl BedubApp {
 
     fn on_models(&mut self, _: &Models, window: &mut Window, cx: &mut Context<Self>) {
         self.open_models(window, cx);
-    }
-
-    fn on_back(&mut self, _: &Back, window: &mut Window, cx: &mut Context<Self>) {
-        self.history_back(window, cx);
-    }
-
-    fn on_forward(&mut self, _: &Forward, window: &mut Window, cx: &mut Context<Self>) {
-        self.history_forward(window, cx);
     }
 
     fn on_about(&mut self, _: &About, window: &mut Window, cx: &mut Context<Self>) {
@@ -1567,8 +1602,6 @@ impl Render for BedubApp {
             .size_full()
             .on_action(cx.listener(Self::on_about))
             .on_action(cx.listener(Self::on_models))
-            .on_action(cx.listener(Self::on_back))
-            .on_action(cx.listener(Self::on_forward))
             .on_key_down(cx.listener(Self::on_root_key))
             // Capture so an open menu has not yet dismissed when this runs: mouse
             // navigation must not fire behind a menu or dialog.
@@ -2029,9 +2062,9 @@ fn ago(timestamp: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        app_menus, grid_cols, has_unfinished_downloads, queue_actions, queue_tone, BedubApp,
-        History, Location, MenuItem, QueueAction, QueueTone, CARD_MIN_WIDTH, GRID_MAX_COLS,
-        MODEL_CARD_MIN_WIDTH, MODEL_GRID_MAX_COLS,
+        app_menus, bind_keys, grid_cols, has_unfinished_downloads, queue_actions, queue_tone,
+        BedubApp, History, Location, MenuItem, QueueAction, QueueTone, CARD_MIN_WIDTH,
+        GRID_MAX_COLS, MODEL_CARD_MIN_WIDTH, MODEL_GRID_MAX_COLS,
     };
     use crate::{
         models::{Download, DownloadState},
@@ -2040,8 +2073,9 @@ mod tests {
     use gpui_kit::point;
     use gpui_kit::px;
     use gpui_kit::{
-        test::{TestAppContextExt as _, TestWindowExt as _},
-        AnyWindowHandle, AppContext as _, Entity, TestAppContext, WindowOptions,
+        test::{ClickOptions, TestAppContextExt as _, TestWindowExt as _},
+        AnyWindowHandle, AppContext as _, Entity, MouseButton, NavigationDirection, TestAppContext,
+        WindowOptions,
     };
     use std::{fs, path::PathBuf, time::Duration};
 
@@ -2050,6 +2084,7 @@ mod tests {
     fn open_bedub(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<BedubApp>) {
         cx.update(|cx| {
             gpui_kit::init(cx);
+            bind_keys(cx);
             crate::theme::init(cx);
         });
         cx.update(|cx| {
@@ -2111,6 +2146,28 @@ mod tests {
                 .unwrap();
             dismiss_menu(cx, window).await;
         }
+    }
+
+    async fn open_models_from_the_file_menu(
+        cx: &mut TestAppContext,
+        window: AnyWindowHandle,
+        app: &Entity<BedubApp>,
+    ) {
+        cx.update_window(window, |_, window, cx| {
+            open_menu(window, cx, "File");
+            window.within("popup-menu").click(0usize, cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| app.read(cx).models_open)
+            .await;
+    }
+
+    fn click_options(button: MouseButton) -> ClickOptions {
+        ClickOptions::new().with_button(button)
+    }
+
+    fn models_open(cx: &TestAppContext, app: &Entity<BedubApp>) -> bool {
+        cx.read(|cx| app.read(cx).models_open)
     }
 
     async fn close_project_disabled(cx: &mut TestAppContext, window: AnyWindowHandle) -> bool {
@@ -2438,14 +2495,8 @@ mod tests {
     #[gpui_kit::test]
     async fn file_menu_opens_the_models_page(cx: &mut TestAppContext) {
         let (window, app) = open_bedub(cx);
+        open_models_from_the_file_menu(cx, window, &app).await;
 
-        cx.update_window(window, |_, window, cx| {
-            open_menu(window, cx, "File");
-            window.within("popup-menu").click(0usize, cx);
-        })
-        .unwrap();
-        cx.wait_for(window, UI_TIMEOUT, |_, cx| app.read(cx).models_open)
-            .await;
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             assert!(
@@ -2454,6 +2505,108 @@ mod tests {
             );
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn keyboard_back_and_forward_share_the_navigation_history(cx: &mut TestAppContext) {
+        let (window, app) = open_bedub(cx);
+        open_models_from_the_file_menu(cx, window, &app).await;
+        cx.update_window(window, |_, window, cx| window.press("alt-left", cx))
+            .unwrap();
+        assert!(!models_open(cx, &app), "Alt+Left goes Back");
+
+        cx.update_window(window, |_, window, cx| window.press("alt-right", cx))
+            .unwrap();
+        assert!(models_open(cx, &app), "Alt+Right goes Forward");
+    }
+
+    #[gpui_kit::test]
+    async fn forward_with_nothing_ahead_does_not_save_the_project(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "forward-end");
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+        })
+        .unwrap();
+        app.update(cx, |app, _| {
+            app.open.as_mut().unwrap().updated_at = 0;
+        });
+
+        cx.update_window(window, |_, window, cx| window.press("alt-right", cx))
+            .unwrap();
+
+        assert_eq!(
+            cx.read(|cx| app.read(cx).open.as_ref().unwrap().updated_at),
+            0,
+            "Forward with nowhere to go leaves the Project untouched"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[gpui_kit::test]
+    async fn mouse_navigation_buttons_share_the_navigation_history(cx: &mut TestAppContext) {
+        let (window, app) = open_bedub(cx);
+        open_models_from_the_file_menu(cx, window, &app).await;
+
+        cx.update_window(window, |_, window, cx| {
+            window.click_with_options(
+                "download-0",
+                click_options(MouseButton::Navigate(NavigationDirection::Back)),
+                cx,
+            );
+        })
+        .unwrap();
+        assert!(!models_open(cx, &app), "mouse Back goes Back");
+
+        cx.update_window(window, |_, window, cx| {
+            window.click_with_options(
+                "search",
+                click_options(MouseButton::Navigate(NavigationDirection::Forward)),
+                cx,
+            );
+        })
+        .unwrap();
+        assert!(models_open(cx, &app), "mouse Forward goes Forward");
+    }
+
+    #[gpui_kit::test]
+    async fn an_open_menu_suppresses_mouse_navigation(cx: &mut TestAppContext) {
+        let (window, app) = open_bedub(cx);
+        open_models_from_the_file_menu(cx, window, &app).await;
+
+        cx.update_window(window, |_, window, cx| {
+            window.click_with_options(
+                "download-0",
+                click_options(MouseButton::Navigate(NavigationDirection::Back)),
+                cx,
+            );
+        })
+        .unwrap();
+        assert!(!models_open(cx, &app));
+
+        cx.update_window(window, |_, window, cx| {
+            open_menu(window, cx, "File");
+            window.click_with_options(
+                "search",
+                click_options(MouseButton::Navigate(NavigationDirection::Forward)),
+                cx,
+            );
+        })
+        .unwrap();
+        assert!(
+            !models_open(cx, &app),
+            "an open menu suppresses mouse navigation"
+        );
+        dismiss_menu(cx, window).await;
+
+        cx.update_window(window, |_, window, cx| {
+            window.click_with_options(
+                "search",
+                click_options(MouseButton::Navigate(NavigationDirection::Forward)),
+                cx,
+            );
+        })
+        .unwrap();
+        assert!(models_open(cx, &app), "Forward works once the menu is gone");
     }
 
     #[gpui_kit::test]

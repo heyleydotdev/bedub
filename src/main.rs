@@ -4,7 +4,7 @@ mod project;
 mod script;
 mod theme;
 
-use app::{Back, BedubApp, CloseProject, Forward, NextField, APP_NAME};
+use app::{bind_keys, BedubApp, APP_NAME};
 use gpui_kit::component::{theme::Theme, TitleBar};
 use gpui_kit::*;
 
@@ -13,12 +13,7 @@ fn main() {
         .with_assets(assets::Assets)
         .run(|cx: &mut App| {
             init(cx);
-            cx.bind_keys([
-                KeyBinding::new("tab", NextField, Some("new-project")),
-                KeyBinding::new("ctrl-w", CloseProject, None),
-                KeyBinding::new("alt-left", Back, None),
-                KeyBinding::new("alt-right", Forward, None),
-            ]);
+            bind_keys(cx);
 
             let fonts = vec![
                 include_bytes!("../assets/fonts/geist/Geist[wght].ttf")
