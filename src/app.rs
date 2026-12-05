@@ -352,14 +352,16 @@ impl BedubApp {
                     .py_0p5()
                     .compact()
                     .ghost()
-                    // Capture before the press moves focus, so Edit acts on the field
-                    // the user was typing in, not on the dropdown.
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            this.menu_focus = window.focused(cx);
-                        }),
-                    )
+                    // The title bar paints before page content, so this capture runs
+                    // before a field's click-outside blur: Edit acts on the field the
+                    // user was typing in, not on the dropdown.
+                    .capture_any_mouse_down(cx.listener(
+                        |this, event: &MouseDownEvent, window, cx| {
+                            if event.button == MouseButton::Left {
+                                this.menu_focus = window.focused(cx);
+                            }
+                        },
+                    ))
                     .dropdown_menu(move |menu, _, cx| {
                         let menu = fill_menu(
                             menu.accessibility_label(name.clone()).min_w(px(MENU_WIDTH)),
@@ -1017,9 +1019,14 @@ impl BedubApp {
                     .on_mouse_down_out(
                         cx.listener(|this, _, window, cx| this.blur_search(window, cx)),
                     )
-                    .child(Input::new(&self.search).bg(cx.theme().muted).prefix(
-                        Icon::new(IconName::Search).text_color(cx.theme().muted_foreground),
-                    )),
+                    .child(
+                        Input::new(&self.search)
+                            .id("search")
+                            .bg(cx.theme().muted)
+                            .prefix(
+                                Icon::new(IconName::Search).text_color(cx.theme().muted_foreground),
+                            ),
+                    ),
             )
             .child(self.sort_group(cx))
             .child(create);
@@ -2079,6 +2086,12 @@ mod tests {
         );
     }
 
+    /// Focuses the Project Browser search field and types a query.
+    fn type_search(window: &mut gpui_kit::Window, cx: &mut gpui_kit::App, query: &str) {
+        window.click("search", cx);
+        window.input(query, cx);
+    }
+
     /// Dismisses the open title-bar menu and waits for it to leave the screen.
     async fn dismiss_menu(cx: &mut TestAppContext, window: AnyWindowHandle) {
         cx.update_window(window, |_, window, cx| window.press("escape", cx))
@@ -2364,6 +2377,62 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    async fn edit_select_all_targets_the_search_field(cx: &mut TestAppContext) {
+        let (window, _app) = open_bedub(cx);
+        let select_all = menu_labels("Edit", false)
+            .iter()
+            .position(|label| label == "Select All")
+            .expect("Select All in the Edit menu");
+
+        // Edit must act on the search field the press captured, not on the panel.
+        cx.update_window(window, |_, window, cx| {
+            type_search(window, cx, "bedub");
+            open_menu(window, cx, "Edit");
+            window.within("popup-menu").click(select_all, cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            window.try_find("popup-menu").is_none()
+        })
+        .await;
+
+        // Deleting the selection proves Select All reached the field, not the panel.
+        cx.update_window(window, |_, window, cx| {
+            assert!(
+                window.find("search").focused().unwrap_or(false),
+                "focus returns to the search field"
+            );
+            window.press("backspace", cx);
+            assert_eq!(
+                window.find("search").value().unwrap_or_default(),
+                "",
+                "Select All selected the search field"
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn dismissing_the_edit_menu_returns_focus_to_the_search_field(cx: &mut TestAppContext) {
+        let (window, _app) = open_bedub(cx);
+
+        cx.update_window(window, |_, window, cx| {
+            type_search(window, cx, "bedub");
+            open_menu(window, cx, "Edit");
+        })
+        .unwrap();
+        dismiss_menu(cx, window).await;
+
+        cx.update_window(window, |_, window, _cx| {
+            assert!(
+                window.find("search").focused().unwrap_or(false),
+                "Escape returns focus to the search field"
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
     async fn file_menu_opens_the_models_page(cx: &mut TestAppContext) {
         let (window, app) = open_bedub(cx);
 
@@ -2389,6 +2458,7 @@ mod tests {
         let (window, _app) = open_bedub(cx);
 
         cx.update_window(window, |_, window, cx| {
+            type_search(window, cx, "bedub");
             open_menu(window, cx, "Help");
             window.within("popup-menu").click(0usize, cx);
         })
@@ -2397,6 +2467,13 @@ mod tests {
             window.try_find("about-close").is_some()
         })
         .await;
+        cx.update_window(window, |_, window, _| {
+            assert!(
+                !window.find("search").focused().unwrap_or(false),
+                "the About dialog keeps focus instead of the field the menu came from"
+            );
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]
