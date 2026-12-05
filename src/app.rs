@@ -1644,6 +1644,8 @@ impl Render for BedubApp {
                     )
                     .child(
                         div()
+                            .flex()
+                            .items_center()
                             .flex_1()
                             .min_w(px(0.))
                             .h_full()
@@ -2035,6 +2037,7 @@ mod tests {
         models::{Download, DownloadState},
         project::{now_millis, Project, Store},
     };
+    use gpui_kit::point;
     use gpui_kit::px;
     use gpui_kit::{
         test::{TestAppContextExt as _, TestWindowExt as _},
@@ -2495,6 +2498,22 @@ mod tests {
         assert!(close_project_disabled(cx, window).await);
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    /// The test platform's `start_window_move` is unimplemented, so an empty
+    /// stretch of title bar that still drags shows up as this panic.
+    #[gpui_kit::test]
+    #[should_panic(expected = "not implemented")]
+    fn empty_title_bar_space_still_drags_the_window(cx: &mut TestAppContext) {
+        let (window, _app) = open_bedub(cx);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let help = window.find("Help").bounds();
+            let empty = point(help.right() + px(40.), help.center().y);
+            window.drag(empty, point(empty.x + px(1.), empty.y), cx);
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]
