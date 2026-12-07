@@ -17,6 +17,7 @@ use gpui_kit::component::{
     popover::Popover,
     progress::{Progress, ProgressCircle},
     separator::Separator,
+    sidebar::{Sidebar, SidebarMenu, SidebarMenuItem},
     tag::Tag,
     ActiveTheme as _, Disableable as _, GlobalState, Icon, IconName, Selectable as _, Sizable as _,
     TitleBar, WindowExt as _, TITLE_BAR_HEIGHT,
@@ -41,8 +42,10 @@ const MODEL_GRID_MAX_COLS: u16 = 4;
 const GRID_GAP: f32 = 16.;
 /// The Browser's `p_6` on both sides, in px (24 each); move with the root padding.
 const GRID_PADDING: f32 = 48.;
-/// The header band shared by the Editor and Models page.
+/// The header band shared by the Editor, Models and Settings page.
 const HEADER_HEIGHT: f32 = 48.;
+/// The Settings page's section sidebar; the content column takes the rest.
+const SETTINGS_SIDEBAR_WIDTH: f32 = 240.;
 const DIALOG_WIDTH: f32 = 500.;
 /// The dialog surface's inner padding; the footer band bleeds by this much to reach its edges.
 const DIALOG_PADDING: f32 = 16.;
@@ -62,7 +65,16 @@ const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 
 actions!(
     bedub,
-    [NextField, CloseProject, Exit, About, Models, Back, Forward]
+    [
+        NextField,
+        CloseProject,
+        Exit,
+        About,
+        Settings,
+        Models,
+        Back,
+        Forward
+    ]
 );
 
 /// The topmost window, for global actions that need one; headless windows have no platform focus.
@@ -105,6 +117,60 @@ enum Location {
     Browser,
     Editor(String),
     Models { under: Option<String> },
+    Settings { under: Option<String> },
+}
+
+/// One entry in the Settings page's sidebar. Every section is a placeholder until
+/// the options it names exist.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum SettingsSection {
+    #[default]
+    General,
+    Editor,
+    Models,
+    Downloads,
+    Advanced,
+}
+
+impl SettingsSection {
+    const ALL: [Self; 5] = [
+        Self::General,
+        Self::Editor,
+        Self::Models,
+        Self::Downloads,
+        Self::Advanced,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::General => "General",
+            Self::Editor => "Editor",
+            Self::Models => "Models",
+            Self::Downloads => "Downloads",
+            Self::Advanced => "Advanced",
+        }
+    }
+
+    fn description(self) -> &'static str {
+        match self {
+            Self::General => "Language, appearance and updates.",
+            Self::Editor => "How the Script editor behaves: line breaks, auto-save, zoom.",
+            Self::Models => "The Model catalogue: download and manage Models.",
+            Self::Downloads => "Where Models download to, and how many at once.",
+            Self::Advanced => "Data folder, logs and reset.",
+        }
+    }
+
+    // Only the icons bundled with the default assets.
+    fn icon(self) -> IconName {
+        match self {
+            Self::General => IconName::Settings2,
+            Self::Editor => IconName::FileText,
+            Self::Models => IconName::Cpu,
+            Self::Downloads => IconName::ArrowDown,
+            Self::Advanced => IconName::HardDrive,
+        }
+    }
 }
 
 /// The trail of visited locations, with a cursor for Back and Forward.
@@ -223,6 +289,7 @@ const ABOUT_DESCRIPTION: &str =
 fn app_menus(has_project: bool) -> Vec<Menu> {
     vec![
         Menu::new("File").items([
+            MenuItem::action("Settings", Settings),
             MenuItem::action("Models", Models),
             MenuItem::separator(),
             MenuItem::action("Close Project", CloseProject).disabled(!has_project),
@@ -261,7 +328,7 @@ fn fill_menu(mut menu: PopupMenu, items: &[OwnedMenuItem]) -> PopupMenu {
     menu
 }
 
-/// The top band shared by the Editor and Models page: title row over the content.
+/// The top band shared by the Editor, Models and Settings page: title row over the content.
 fn page_header(cx: &App) -> Div {
     div()
         .flex()
@@ -290,6 +357,10 @@ pub struct BedubApp {
     search: Entity<InputState>,
     open: Option<Project>,
     models_open: bool,
+    settings_open: bool,
+    settings_section: SettingsSection,
+    /// The Settings page root; Escape needs focus inside the page to reach it.
+    settings_focus: FocusHandle,
     history: History,
     downloads: Vec<Download>,
     downloads_ticking: bool,
@@ -348,6 +419,7 @@ impl BedubApp {
         // path, which never reaches this view's `on_action` handlers. The deferred
         // dispatch also lets the menu dismiss before About takes focus.
         on_window_action::<About>(cx, this.clone(), BedubApp::open_about);
+        on_window_action::<Settings>(cx, this.clone(), BedubApp::open_settings);
         on_window_action::<Models>(cx, this.clone(), BedubApp::open_models);
 
         Self {
@@ -357,6 +429,9 @@ impl BedubApp {
             search,
             open: None,
             models_open: false,
+            settings_open: false,
+            settings_section: SettingsSection::default(),
+            settings_focus: cx.focus_handle(),
             history: History::new(),
             downloads: vec![Download::default(); models::CATALOGUE.len()],
             downloads_ticking: false,
@@ -463,8 +538,10 @@ impl BedubApp {
         let text = script::join_lines(&project.script);
         self.script
             .update(cx, |state, cx| state.set_value(text, window, cx));
+        window.focus(&self.script.read(cx).focus_handle(cx), cx);
         self.open = Some(project.clone());
         self.models_open = false;
+        self.settings_open = false;
         self.error = None;
     }
 
@@ -472,6 +549,10 @@ impl BedubApp {
     fn current_location(&self) -> Location {
         if self.models_open {
             Location::Models {
+                under: self.open.as_ref().map(|project| project.id.clone()),
+            }
+        } else if self.settings_open {
+            Location::Settings {
                 under: self.open.as_ref().map(|project| project.id.clone()),
             }
         } else if let Some(project) = &self.open {
@@ -485,7 +566,7 @@ impl BedubApp {
     fn location_available(&self, location: &Location) -> bool {
         match location {
             Location::Editor(id) => self.projects.iter().any(|project| &project.id == id),
-            Location::Browser | Location::Models { .. } => true,
+            Location::Browser | Location::Models { .. } | Location::Settings { .. } => true,
         }
     }
 
@@ -500,6 +581,7 @@ impl BedubApp {
             Location::Browser => {
                 self.open = None;
                 self.models_open = false;
+                self.settings_open = false;
                 self.error = None;
                 true
             }
@@ -516,22 +598,37 @@ impl BedubApp {
                 true
             }
             Location::Models { under } => {
-                let project = under.as_ref().and_then(|id| {
-                    self.projects
-                        .iter()
-                        .find(|project| &project.id == id)
-                        .cloned()
-                });
+                let project = Self::project_under(under, &self.projects);
                 if let Some(project) = project {
                     self.show_editor(&project, window, cx);
                 } else {
                     self.open = None;
                 }
                 self.models_open = true;
+                self.settings_open = false;
                 self.error = None;
                 true
             }
+            Location::Settings { under } => {
+                let project = Self::project_under(under, &self.projects);
+                if let Some(project) = project {
+                    self.show_editor(&project, window, cx);
+                } else {
+                    self.open = None;
+                }
+                self.models_open = false;
+                self.settings_open = true;
+                self.error = None;
+                window.focus(&self.settings_focus, cx);
+                true
+            }
         }
+    }
+
+    fn project_under(under: &Option<String>, projects: &[Project]) -> Option<Project> {
+        under
+            .as_ref()
+            .and_then(|id| projects.iter().find(|project| &project.id == id).cloned())
     }
 
     /// Navigates to a location, saving the Script first and clearing the Forward trail.
@@ -556,6 +653,7 @@ impl BedubApp {
         }
         self.open = None;
         self.models_open = false;
+        self.settings_open = false;
         self.error = None;
         self.history.record(Location::Browser);
         cx.notify();
@@ -566,6 +664,13 @@ impl BedubApp {
     fn open_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let under = self.open.as_ref().map(|project| project.id.clone());
         self.navigate_to(Location::Models { under }, window, cx);
+    }
+
+    /// Settings sits above the Browser and Editor; opening it saves the Script and keeps
+    /// the Project open, so Back returns to the Editor.
+    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let under = self.open.as_ref().map(|project| project.id.clone());
+        self.navigate_to(Location::Settings { under }, window, cx);
     }
 
     fn history_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -896,9 +1001,10 @@ impl BedubApp {
         }
     }
 
-    /// Escape leaves the Models page; dialogs render outside this tree and handle their own.
+    /// Escape leaves the Models or Settings page; dialogs render outside this tree and
+    /// handle their own.
     fn on_root_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.models_open && event.keystroke.key == "escape" {
+        if (self.models_open || self.settings_open) && event.keystroke.key == "escape" {
             self.history_back(window, cx);
         }
     }
@@ -1091,6 +1197,7 @@ impl BedubApp {
             .into_any_element()
     }
 
+    /// The Models screen, opened from File > Models until the catalogue moves into Settings.
     fn models_page(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let width = window.viewport_size().width.as_f32();
         let cols = grid_cols(width, MODEL_CARD_MIN_WIDTH, MODEL_GRID_MAX_COLS);
@@ -1122,6 +1229,90 @@ impl BedubApp {
                     .overflow_y_scroll()
                     .child(grid),
             )
+            .into_any_element()
+    }
+
+    /// The Settings screen: section sidebar beside the selected section's content.
+    fn settings_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        let section = self.settings_section;
+        let content = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                Label::new(section.description())
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground),
+            )
+            .child(
+                Label::new("Nothing to configure yet.")
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground),
+            )
+            .into_any_element();
+
+        let header = page_header(cx).id("settings-header").child(
+            Label::new(section.label())
+                .text_base()
+                .font_weight(HEADING_WEIGHT),
+        );
+
+        div()
+            .flex()
+            .size_full()
+            .font_weight(BODY_WEIGHT)
+            .overflow_hidden()
+            .track_focus(&self.settings_focus)
+            // Keep focus inside the page so Escape reaches its key handler.
+            .on_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                this.settings_focus.focus(window, cx);
+            }))
+            .child(self.settings_sidebar(cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(header)
+                    .child(
+                        div()
+                            .id("settings-content")
+                            .flex_1()
+                            .min_h(px(0.))
+                            .p_6()
+                            .overflow_y_scroll()
+                            .child(content),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn settings_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let app = cx.entity();
+        let mut menu = SidebarMenu::new();
+        for section in SettingsSection::ALL {
+            let app = app.clone();
+            menu = menu.child(
+                SidebarMenuItem::new(section.label())
+                    .icon(section.icon())
+                    .active(section == self.settings_section)
+                    .on_click(move |_, window, cx| {
+                        app.update(cx, |this, cx| {
+                            if this.settings_section != section {
+                                this.settings_section = section;
+                                cx.notify();
+                            }
+                            this.settings_focus.focus(window, cx);
+                        });
+                    }),
+            );
+        }
+
+        Sidebar::new("settings-sidebar")
+            .collapsible(false)
+            .w(px(SETTINGS_SIDEBAR_WIDTH))
+            .child(menu)
             .into_any_element()
     }
 
@@ -1578,6 +1769,8 @@ impl Render for BedubApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content = if self.models_open {
             self.models_page(window, cx)
+        } else if self.settings_open {
+            self.settings_page(cx)
         } else if let Some(project) = self.open.clone() {
             self.editor_view(&project, cx)
         } else {
@@ -2055,13 +2248,14 @@ fn ago(timestamp: u64) -> String {
 mod tests {
     use super::{
         app_menus, bind_keys, grid_cols, has_unfinished_downloads, queue_actions, queue_tone,
-        BedubApp, History, Location, MenuItem, QueueAction, QueueTone, CARD_MIN_WIDTH,
-        GRID_MAX_COLS, MODEL_CARD_MIN_WIDTH, MODEL_GRID_MAX_COLS,
+        BedubApp, History, Location, MenuItem, QueueAction, QueueTone, SettingsSection,
+        CARD_MIN_WIDTH, GRID_MAX_COLS, MODEL_CARD_MIN_WIDTH, MODEL_GRID_MAX_COLS,
     };
     use crate::{
         models::{Download, DownloadState},
         project::{now_millis, Project, Store},
     };
+    use gpui_kit::base::test_support;
     use gpui_kit::point;
     use gpui_kit::px;
     use gpui_kit::{
@@ -2072,6 +2266,24 @@ mod tests {
     use std::{fs, path::PathBuf, time::Duration};
 
     const UI_TIMEOUT: Duration = Duration::from_secs(1);
+
+    /// Whether the last drawn frame paints this text.
+    fn drawn(window: &gpui_kit::Window, text: &str) -> bool {
+        test_support::texts(window)
+            .iter()
+            .any(|snapshot| snapshot.text() == text)
+    }
+
+    /// Whether the last drawn frame paints this text under a named element.
+    fn drawn_under(window: &gpui_kit::Window, scope: &str, text: &str) -> bool {
+        test_support::texts(window).iter().any(|snapshot| {
+            snapshot.text() == text
+                && snapshot
+                    .path()
+                    .iter()
+                    .any(|id| format!("{id:?}").contains(scope))
+        })
+    }
 
     fn open_bedub(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<BedubApp>) {
         cx.update(|cx| {
@@ -2140,7 +2352,7 @@ mod tests {
         }
     }
 
-    async fn open_models_from_the_file_menu(
+    async fn open_settings_from_the_file_menu(
         cx: &mut TestAppContext,
         window: AnyWindowHandle,
         app: &Entity<BedubApp>,
@@ -2148,6 +2360,20 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             open_menu(window, cx, "File");
             window.within("popup-menu").click(0usize, cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| app.read(cx).settings_open)
+            .await;
+    }
+
+    async fn open_models_from_the_file_menu(
+        cx: &mut TestAppContext,
+        window: AnyWindowHandle,
+        app: &Entity<BedubApp>,
+    ) {
+        cx.update_window(window, |_, window, cx| {
+            open_menu(window, cx, "File");
+            window.within("popup-menu").click(1usize, cx);
         })
         .unwrap();
         cx.wait_for(window, UI_TIMEOUT, |_, cx| app.read(cx).models_open)
@@ -2158,8 +2384,30 @@ mod tests {
         ClickOptions::new().with_button(button)
     }
 
+    fn settings_open(cx: &TestAppContext, app: &Entity<BedubApp>) -> bool {
+        cx.read(|cx| app.read(cx).settings_open)
+    }
+
     fn models_open(cx: &TestAppContext, app: &Entity<BedubApp>) -> bool {
         cx.read(|cx| app.read(cx).models_open)
+    }
+
+    /// Clicks a Settings section row in the sidebar, by its index there.
+    fn select_settings_section(
+        cx: &mut TestAppContext,
+        window: AnyWindowHandle,
+        section: SettingsSection,
+    ) {
+        let index = SettingsSection::ALL
+            .iter()
+            .position(|candidate| *candidate == section)
+            .expect("a settings section");
+        cx.update_window(window, |_, window, cx| {
+            window
+                .within("settings-sidebar")
+                .click(format!("0-{index}"), cx);
+        })
+        .unwrap();
     }
 
     async fn close_project_disabled(cx: &mut TestAppContext, window: AnyWindowHandle) -> bool {
@@ -2217,15 +2465,15 @@ mod tests {
     }
 
     #[test]
-    fn file_offers_models_then_the_project_then_exit() {
+    fn file_offers_settings_models_then_the_project_then_exit() {
         assert_eq!(
             menu_labels("File", false),
-            ["Models", "-", "Close Project", "-", "Exit"]
+            ["Settings", "Models", "-", "Close Project", "-", "Exit"]
         );
     }
 
     #[test]
-    fn models_is_enabled_with_or_without_a_project() {
+    fn settings_is_enabled_with_or_without_a_project() {
         let disabled = |has_project, item| {
             app_menus(has_project)
                 .into_iter()
@@ -2241,6 +2489,8 @@ mod tests {
                 .expect("a File menu item")
         };
 
+        assert!(!disabled(false, "Settings"));
+        assert!(!disabled(true, "Settings"));
         assert!(!disabled(false, "Models"));
         assert!(!disabled(true, "Models"));
     }
@@ -2300,7 +2550,7 @@ mod tests {
     fn history_drops_the_forward_trail_after_a_new_navigation() {
         let mut history = History::new();
         history.record(Location::Editor("a".to_owned()));
-        history.record(Location::Models {
+        history.record(Location::Settings {
             under: Some("a".to_owned()),
         });
 
@@ -2399,7 +2649,7 @@ mod tests {
         let (window, _app) = open_bedub(cx);
 
         for (trigger, items) in [
-            ("File", &["Models", "Close Project", "Exit"][..]),
+            ("File", &["Settings", "Models", "Close Project", "Exit"][..]),
             (
                 "Edit",
                 &["Undo", "Redo", "Cut", "Copy", "Paste", "Select All"][..],
@@ -2485,31 +2735,185 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    async fn file_menu_opens_the_models_page(cx: &mut TestAppContext) {
+    async fn file_menu_opens_the_settings_page(cx: &mut TestAppContext) {
         let (window, app) = open_bedub(cx);
-        open_models_from_the_file_menu(cx, window, &app).await;
+        open_settings_from_the_file_menu(cx, window, &app).await;
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             assert!(
                 window.try_find("popup-menu").is_none(),
-                "the File panel dismisses after Models"
+                "the File panel dismisses after Settings"
             );
         })
         .unwrap();
     }
 
     #[gpui_kit::test]
-    async fn keyboard_back_and_forward_share_the_navigation_history(cx: &mut TestAppContext) {
+    async fn settings_lists_every_section_and_remembers_the_chosen_one(cx: &mut TestAppContext) {
         let (window, app) = open_bedub(cx);
-        open_models_from_the_file_menu(cx, window, &app).await;
+        open_settings_from_the_file_menu(cx, window, &app).await;
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let sidebar = window.within("settings-sidebar");
+            for section in SettingsSection::ALL {
+                let row = sidebar.find_by_label(section.label());
+                assert_eq!(
+                    row.role(),
+                    Some(gpui_kit::Role::TreeItem),
+                    "the sidebar lists {}",
+                    section.label()
+                );
+                assert_eq!(
+                    row.selected(),
+                    Some(section == SettingsSection::General),
+                    "{} is selected only when chosen",
+                    section.label()
+                );
+            }
+            assert!(
+                drawn(window, "Nothing to configure yet."),
+                "General shows the placeholder"
+            );
+            assert!(
+                window.try_find("download-0").is_none(),
+                "General holds no catalogue"
+            );
+        })
+        .unwrap();
+
+        select_settings_section(cx, window, SettingsSection::Models);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window
+                    .within("settings-sidebar")
+                    .find_by_label("Models")
+                    .selected(),
+                Some(true),
+                "the chosen section is highlighted"
+            );
+            assert!(
+                drawn(window, "The Model catalogue: download and manage Models."),
+                "the content follows the selected section"
+            );
+            assert!(
+                drawn_under(window, "settings-header", "Models"),
+                "the header names the selected section"
+            );
+            assert!(
+                window.try_find("download-0").is_none(),
+                "Models still shows the placeholder in this ticket"
+            );
+        })
+        .unwrap();
+
+        // Leaving and reopening Settings restores the last section.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.press("escape", cx);
+        })
+        .unwrap();
+        assert!(!settings_open(cx, &app), "Escape leaves Settings");
+        open_settings_from_the_file_menu(cx, window, &app).await;
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window
+                    .within("settings-sidebar")
+                    .find_by_label("Models")
+                    .selected(),
+                Some(true),
+                "Settings reopens on the section viewed last"
+            );
+            assert!(drawn(
+                window,
+                "The Model catalogue: download and manage Models."
+            ));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn opening_settings_saves_the_script_and_back_returns_to_the_editor(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "settings-save");
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                app.open_project(&project.id, window, cx);
+                app.script
+                    .update(cx, |state, cx| state.set_value("Saved line", window, cx));
+            });
+        })
+        .unwrap();
+
+        open_settings_from_the_file_menu(cx, window, &app).await;
+        let (script, open) = cx.read(|cx| {
+            let app = app.read(cx);
+            let script = app
+                .store
+                .list()
+                .into_iter()
+                .find(|candidate| candidate.id == project.id)
+                .expect("the project")
+                .script;
+            (script, app.open.as_ref().map(|open| open.id.clone()))
+        });
+        assert_eq!(script, ["Saved line"], "Settings saves the Script");
+        assert_eq!(
+            open,
+            Some(project.id.clone()),
+            "Settings keeps the Project open"
+        );
+
         cx.update_window(window, |_, window, cx| window.press("alt-left", cx))
             .unwrap();
-        assert!(!models_open(cx, &app), "Alt+Left goes Back");
+        assert!(!settings_open(cx, &app));
+        assert!(
+            cx.read(|cx| app.read(cx).open.is_some()),
+            "Back returns to the Editor with the Project open"
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[gpui_kit::test]
+    async fn file_menu_still_opens_the_models_screen(cx: &mut TestAppContext) {
+        let (window, app) = open_bedub(cx);
+        open_models_from_the_file_menu(cx, window, &app).await;
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("download-0").is_some(),
+                "File > Models still shows the catalogue"
+            );
+        })
+        .unwrap();
+        assert!(models_open(cx, &app));
+
+        cx.update_window(window, |_, window, cx| window.press("alt-left", cx))
+            .unwrap();
+        assert!(!models_open(cx, &app), "Back still leaves the Models page");
+    }
+
+    #[gpui_kit::test]
+    async fn keyboard_back_and_forward_share_the_navigation_history(cx: &mut TestAppContext) {
+        let (window, app) = open_bedub(cx);
+        open_settings_from_the_file_menu(cx, window, &app).await;
+        cx.update_window(window, |_, window, cx| window.press("alt-left", cx))
+            .unwrap();
+        assert!(!settings_open(cx, &app), "Alt+Left goes Back");
+        assert!(
+            cx.read(|cx| app.read(cx).open.is_none()),
+            "Back returns to the Project Browser when no Project is open"
+        );
 
         cx.update_window(window, |_, window, cx| window.press("alt-right", cx))
             .unwrap();
-        assert!(models_open(cx, &app), "Alt+Right goes Forward");
+        assert!(settings_open(cx, &app), "Alt+Right goes Forward");
     }
 
     #[gpui_kit::test]
@@ -2537,17 +2941,17 @@ mod tests {
     #[gpui_kit::test]
     async fn mouse_navigation_buttons_share_the_navigation_history(cx: &mut TestAppContext) {
         let (window, app) = open_bedub(cx);
-        open_models_from_the_file_menu(cx, window, &app).await;
+        open_settings_from_the_file_menu(cx, window, &app).await;
 
         cx.update_window(window, |_, window, cx| {
-            window.click_with_options(
-                "download-0",
+            window.within("settings-sidebar").click_with_options(
+                "0-2",
                 click_options(MouseButton::Navigate(NavigationDirection::Back)),
                 cx,
             );
         })
         .unwrap();
-        assert!(!models_open(cx, &app), "mouse Back goes Back");
+        assert!(!settings_open(cx, &app), "mouse Back goes Back");
 
         cx.update_window(window, |_, window, cx| {
             window.click_with_options(
@@ -2557,23 +2961,23 @@ mod tests {
             );
         })
         .unwrap();
-        assert!(models_open(cx, &app), "mouse Forward goes Forward");
+        assert!(settings_open(cx, &app), "mouse Forward goes Forward");
     }
 
     #[gpui_kit::test]
     async fn an_open_menu_suppresses_mouse_navigation(cx: &mut TestAppContext) {
         let (window, app) = open_bedub(cx);
-        open_models_from_the_file_menu(cx, window, &app).await;
+        open_settings_from_the_file_menu(cx, window, &app).await;
 
         cx.update_window(window, |_, window, cx| {
-            window.click_with_options(
-                "download-0",
+            window.within("settings-sidebar").click_with_options(
+                "0-2",
                 click_options(MouseButton::Navigate(NavigationDirection::Back)),
                 cx,
             );
         })
         .unwrap();
-        assert!(!models_open(cx, &app));
+        assert!(!settings_open(cx, &app));
 
         cx.update_window(window, |_, window, cx| {
             open_menu(window, cx, "File");
@@ -2585,7 +2989,7 @@ mod tests {
         })
         .unwrap();
         assert!(
-            !models_open(cx, &app),
+            !settings_open(cx, &app),
             "an open menu suppresses mouse navigation"
         );
         dismiss_menu(cx, window).await;
@@ -2598,7 +3002,10 @@ mod tests {
             );
         })
         .unwrap();
-        assert!(models_open(cx, &app), "Forward works once the menu is gone");
+        assert!(
+            settings_open(cx, &app),
+            "Forward works once the menu is gone"
+        );
     }
 
     #[gpui_kit::test]
@@ -2675,20 +3082,20 @@ mod tests {
         .unwrap();
         open_each_menu(cx, window).await;
 
-        // Models page.
+        // Settings page.
         cx.update_window(window, |_, window, cx| {
             open_menu(window, cx, "File");
             window.within("popup-menu").click(0usize, cx);
         })
         .unwrap();
-        cx.wait_for(window, UI_TIMEOUT, |_, cx| app.read(cx).models_open)
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| app.read(cx).settings_open)
             .await;
         open_each_menu(cx, window).await;
 
         // Back to the Editor, then close the Project.
         cx.update_window(window, |_, window, cx| window.click("nav-back", cx))
             .unwrap();
-        cx.wait_for(window, UI_TIMEOUT, |_, cx| !app.read(cx).models_open)
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| !app.read(cx).settings_open)
             .await;
         open_each_menu(cx, window).await;
         cx.update_window(window, |_, _window, cx| {
@@ -2711,10 +3118,10 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             type_search(window, cx, "bedub");
             open_menu(window, cx, "File");
-            window.within("popup-menu").click(0usize, cx); // Models
+            window.within("popup-menu").click(0usize, cx); // Settings
         })
         .unwrap();
-        cx.wait_for(window, UI_TIMEOUT, |_, cx| app.read(cx).models_open)
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| app.read(cx).settings_open)
             .await;
 
         // Edit > Undo, then Help > About Bedub.

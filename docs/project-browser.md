@@ -13,8 +13,8 @@ Entry screen of Bedub. Premiere-Pro-like structure, minimal behavior.
 - The title bar has Back and Forward chevrons between the app name and the title-bar menus.
   Alt+Left / Alt+Right and the mouse's back/forward buttons navigate the same way from
   anywhere in the window.
-- They move through visited screens: Project Browser, Editor and Models page. Opening a
-  Project or the Models page, closing a Project, and opening Models from the Editor are new
+- They move through visited screens: Project Browser, Editor, Models page and Settings page.
+  Opening a Project, the Models page or the Settings page, and closing a Project are new
   navigations; a new navigation clears the Forward trail.
 - Back and Forward save the Script before leaving the Editor; a Project deleted since it
   was visited is skipped.

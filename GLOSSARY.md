@@ -52,6 +52,16 @@ _Avoid_: Model store, repository list
 The speaker a Model speaks with. Today each Model has exactly one Voice; a Model may later carry several.
 _Avoid_: Model, speaker file, preset
 
+**Settings page**:
+The screen holding the app's settings, opened from File > Settings: a sidebar of Settings
+sections beside the selected section's content.
+_Avoid_: Preferences, options, dashboard, control panel
+
+**Settings section**:
+One entry in the Settings page's sidebar. The sections name app-wide settings; Models becomes
+the Model catalogue once it moves in.
+_Avoid_: Tab, panel, subpage
+
 **Models page**:
 The screen listing the Model catalogue, where a Model is downloaded and deleted. Started
 downloads report progress and offer pause, resume, retry and cancel in the Download queue.
