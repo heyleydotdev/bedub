@@ -70,18 +70,19 @@ fn front_window(cx: &App) -> Option<AnyWindowHandle> {
     cx.active_window().or_else(|| cx.windows().first().copied())
 }
 
-/// Runs a history move after the current update, because a global action has no window of its own.
-fn on_navigation_action<A: Action>(
+/// Runs a view-changing action after the current update, because a global action has
+/// no window of its own.
+fn on_window_action<A: Action>(
     cx: &mut App,
     app: WeakEntity<BedubApp>,
-    history: fn(&mut BedubApp, &mut Window, &mut Context<BedubApp>),
+    action: fn(&mut BedubApp, &mut Window, &mut Context<BedubApp>),
 ) {
     App::on_action(cx, move |_: &A, cx| {
         let app = app.clone();
         cx.defer(move |cx| {
             if let Some(window) = front_window(cx) {
                 let _ = window.update(cx, |_, window, cx| {
-                    let _ = app.update(cx, |this, cx| history(this, window, cx));
+                    let _ = app.update(cx, |this, cx| action(this, window, cx));
                 });
             }
         });
@@ -340,8 +341,14 @@ impl BedubApp {
             let _ = exit.update(cx, |this, cx| this.exit_app(cx));
         });
         // Global so Back and Forward work with nothing focused, not only inside the window tree.
-        on_navigation_action::<Back>(cx, this.clone(), BedubApp::history_back);
-        on_navigation_action::<Forward>(cx, this.clone(), BedubApp::history_forward);
+        on_window_action::<Back>(cx, this.clone(), BedubApp::history_back);
+        on_window_action::<Forward>(cx, this.clone(), BedubApp::history_forward);
+        // Global so the title-bar menus still act after navigation leaves focus on a
+        // field the new screen no longer shows: the menu dispatches along that stale
+        // path, which never reaches this view's `on_action` handlers. The deferred
+        // dispatch also lets the menu dismiss before About takes focus.
+        on_window_action::<About>(cx, this.clone(), BedubApp::open_about);
+        on_window_action::<Models>(cx, this.clone(), BedubApp::open_models);
 
         Self {
             projects: store.list(),
@@ -894,19 +901,6 @@ impl BedubApp {
         if self.models_open && event.keystroke.key == "escape" {
             self.history_back(window, cx);
         }
-    }
-
-    fn on_models(&mut self, _: &Models, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_models(window, cx);
-    }
-
-    fn on_about(&mut self, _: &About, window: &mut Window, cx: &mut Context<Self>) {
-        // The menu panel gives focus back to the field it took it from while
-        // dismissing; wait for that, then open so the dialog keeps focus.
-        let app = cx.entity().downgrade();
-        window.defer(cx, move |window, cx| {
-            let _ = app.update(cx, |this, cx| this.open_about(window, cx));
-        });
     }
 
     fn blur_search(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1600,8 +1594,6 @@ impl Render for BedubApp {
             .flex()
             .flex_col()
             .size_full()
-            .on_action(cx.listener(Self::on_about))
-            .on_action(cx.listener(Self::on_models))
             .on_key_down(cx.listener(Self::on_root_key))
             // Capture so an open menu has not yet dismissed when this runs: mouse
             // navigation must not fire behind a menu or dialog.
@@ -2708,6 +2700,42 @@ mod tests {
         open_each_menu(cx, window).await;
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[gpui_kit::test]
+    async fn menus_still_act_after_leaving_a_focused_field(cx: &mut TestAppContext) {
+        let (window, app) = open_bedub(cx);
+
+        // Leaving the Browser with its search focused unmounts that field, while
+        // the window keeps dispatching menu actions along its old focus path.
+        cx.update_window(window, |_, window, cx| {
+            type_search(window, cx, "bedub");
+            open_menu(window, cx, "File");
+            window.within("popup-menu").click(0usize, cx); // Models
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| app.read(cx).models_open)
+            .await;
+
+        // Edit > Undo, then Help > About Bedub.
+        cx.update_window(window, |_, window, cx| {
+            open_menu(window, cx, "Edit");
+            window.within("popup-menu").click(0usize, cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            window.try_find("popup-menu").is_none()
+        })
+        .await;
+        cx.update_window(window, |_, window, cx| {
+            open_menu(window, cx, "Help");
+            window.within("popup-menu").click(0usize, cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            window.try_find("about-close").is_some()
+        })
+        .await;
     }
 
     #[test]
