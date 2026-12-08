@@ -85,13 +85,15 @@ _Avoid_: Log, failure page
 **Title-bar menu**:
 One of the File, Edit and Help menus in the app's title bar: a trigger and the panel of
 app-wide actions it opens. Its contents and availability depend on whether a Project is
-open and whether a text field has focus, not on the current screen.
+open and on the capabilities of the text field focused when the trigger was pressed, not
+on the current screen.
 _Avoid_: Menu bar, application menu, top menu, dropdown
 
 **Menu availability**:
-Whether a Title-bar menu item can act right now. File items follow the open Project, Edit
-items follow the text field focused when the trigger was pressed, and Settings, Exit and
-About are always available. An unavailable item stays visible but disabled.
+Whether a Title-bar menu item can act right now. File items follow the open Project; Edit
+items follow the focused field's editability, selection and text, captured when the trigger
+was pressed; Settings, Exit and About are always available. An unavailable item stays
+visible but disabled.
 _Avoid_: Enabled state, menu state, greyed state
 
 **Navigation history**:

@@ -27,6 +27,12 @@ stack is Rust + GPUI (a desktop app), so web/React/API conventions do not apply 
 - Capture what availability depends on when the trigger is pressed, and build the panel
   from that state when it opens. The panel must not reuse items captured by the previous
   render, which can show stale focus or Project state.
+- Edit items follow the focused field's capabilities. Cut needs an editable field with a
+  copyable selection; Copy needs a copyable selection, so it stays enabled in a read-only
+  field; Paste needs an editable field and never reads the clipboard to decide; Undo and
+  Redo need an editable field; Select All needs text that is not already all selected.
+- Undo and Redo stay enabled on an empty history because the kit exposes no history query;
+  record that limitation as a `shortcut:` note on their predicate.
 
 ## Naming
 

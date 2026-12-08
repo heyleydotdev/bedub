@@ -1,5 +1,6 @@
 use std::{path::PathBuf, time::Duration};
 
+use gpui_kit::base::input::{InputBaseState, InputContextMenuCapabilities, InputModeKind};
 use gpui_kit::component::{
     button::{
         Button, ButtonCustomVariant, ButtonGroup, ButtonRounded, ButtonVariants as _,
@@ -8,9 +9,9 @@ use gpui_kit::component::{
     dialog::DialogFooter,
     form::{Field, Form},
     input::{
-        Copy as CopyAction, Cut as CutAction, Input, InputEvent, InputState, Paste as PasteAction,
-        Redo as RedoAction, SelectAll as SelectAllAction, Textarea, TextareaState,
-        Undo as UndoAction,
+        AnyInputState, Copy as CopyAction, Cut as CutAction, Input, InputEvent, InputState,
+        Paste as PasteAction, Redo as RedoAction, SelectAll as SelectAllAction, Textarea,
+        TextareaState, Undo as UndoAction,
     },
     label::Label,
     menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
@@ -283,11 +284,19 @@ pub const APP_NAME: &str = "Bedub";
 const ABOUT_DESCRIPTION: &str =
     "Desktop app for producing TTS audio from written material, using AI voice models.";
 
+/// The focused text field as the menu trigger saw it.
+#[derive(Clone, Copy)]
+struct TextFieldSnapshot {
+    capabilities: InputContextMenuCapabilities,
+    has_text: bool,
+    all_selected: bool,
+}
+
 /// The app state every menu item's availability is derived from.
 #[derive(Clone, Copy, Default)]
 struct MenuState {
     has_project: bool,
-    text_focused: bool,
+    text: Option<TextFieldSnapshot>,
 }
 
 impl MenuState {
@@ -296,8 +305,65 @@ impl MenuState {
     }
 
     fn can_edit(self) -> bool {
-        self.text_focused
+        self.text
+            .is_some_and(|text| text.capabilities.is_editable())
     }
+
+    fn can_cut(self) -> bool {
+        self.text
+            .is_some_and(|text| text.capabilities.is_editable() && text.capabilities.is_copyable())
+    }
+
+    fn can_copy(self) -> bool {
+        self.text
+            .is_some_and(|text| text.capabilities.is_copyable())
+    }
+
+    fn can_paste(self) -> bool {
+        self.can_edit()
+    }
+
+    // shortcut: Undo/Redo stay enabled on an empty history, upgrade when the kit can report undo state.
+    fn can_undo(self) -> bool {
+        self.can_edit()
+    }
+
+    fn can_redo(self) -> bool {
+        self.can_undo()
+    }
+
+    fn can_select_all(self) -> bool {
+        self.text
+            .is_some_and(|text| text.has_text && !text.all_selected)
+    }
+}
+
+/// The text capabilities, text length and selection of any kit text input.
+fn read_text_capabilities<M: InputModeKind>(
+    state: &InputBaseState<M>,
+) -> (InputContextMenuCapabilities, usize, std::ops::Range<usize>) {
+    (
+        state.context_menu_capabilities(),
+        state.text().len(),
+        state.selected_range(),
+    )
+}
+
+/// The focused field's text capabilities, or `None` when no text field has focus.
+fn text_capabilities(window: &mut Window, cx: &mut App) -> Option<TextFieldSnapshot> {
+    let input = window.focused_input(cx)?;
+    let (capabilities, text_len, selected) = match &input {
+        AnyInputState::Input(state) => read_text_capabilities(state.read(cx)),
+        AnyInputState::Textarea(state) => read_text_capabilities(state.read(cx)),
+        AnyInputState::Editor(state) => read_text_capabilities(state.read(cx)),
+        // The kit's OTP state exposes no text capabilities, and Bedub has no OTP field.
+        AnyInputState::Otp(_) => return None,
+    };
+    Some(TextFieldSnapshot {
+        capabilities,
+        has_text: text_len > 0,
+        all_selected: selected == (0..text_len),
+    })
 }
 
 /// The title-bar menus for `state`; each conditional item's disabled flag comes from a predicate.
@@ -311,14 +377,14 @@ fn app_menus(state: MenuState) -> Vec<Menu> {
             MenuItem::action("Exit", Exit),
         ]),
         Menu::new("Edit").items([
-            MenuItem::action("Undo", UndoAction).disabled(!state.can_edit()),
-            MenuItem::action("Redo", RedoAction).disabled(!state.can_edit()),
+            MenuItem::action("Undo", UndoAction).disabled(!state.can_undo()),
+            MenuItem::action("Redo", RedoAction).disabled(!state.can_redo()),
             MenuItem::separator(),
-            MenuItem::action("Cut", CutAction).disabled(!state.can_edit()),
-            MenuItem::action("Copy", CopyAction).disabled(!state.can_edit()),
-            MenuItem::action("Paste", PasteAction).disabled(!state.can_edit()),
+            MenuItem::action("Cut", CutAction).disabled(!state.can_cut()),
+            MenuItem::action("Copy", CopyAction).disabled(!state.can_copy()),
+            MenuItem::action("Paste", PasteAction).disabled(!state.can_paste()),
             MenuItem::separator(),
-            MenuItem::action("Select All", SelectAllAction).disabled(!state.can_edit()),
+            MenuItem::action("Select All", SelectAllAction).disabled(!state.can_select_all()),
         ]),
         Menu::new("Help").items([MenuItem::action(format!("About {APP_NAME}"), About)]),
     ]
@@ -381,9 +447,9 @@ pub struct BedubApp {
     /// The focus active when a title-bar menu trigger was pressed; its dropdown
     /// dispatches there so Edit reaches the field being edited.
     menu_focus: Option<FocusHandle>,
-    /// Whether that focus was a text field, captured with the same press so Edit
-    /// availability and its action refer to the same field.
-    menu_text_focused: bool,
+    /// The field's text capabilities from the same press, so Edit availability
+    /// and its action refer to the same field.
+    menu_text: Option<TextFieldSnapshot>,
     save_generation: u64,
     error: Option<String>,
     _search_sub: Subscription,
@@ -451,7 +517,7 @@ impl BedubApp {
             downloads_ticking: false,
             script,
             menu_focus: None,
-            menu_text_focused: false,
+            menu_text: None,
             save_generation: 0,
             error: None,
             _search_sub: search_sub,
@@ -466,7 +532,7 @@ impl BedubApp {
     fn menu_state(&self) -> MenuState {
         MenuState {
             has_project: self.open.is_some(),
-            text_focused: self.menu_text_focused,
+            text: self.menu_text,
         }
     }
 
@@ -498,7 +564,7 @@ impl BedubApp {
                         |this, event: &MouseDownEvent, window, cx| {
                             if event.button == MouseButton::Left {
                                 this.menu_focus = window.focused(cx);
-                                this.menu_text_focused = window.has_focused_input(cx);
+                                this.menu_text = text_capabilities(window, cx);
                             }
                         },
                     ))
@@ -2233,12 +2299,14 @@ mod tests {
     use super::{
         app_menus, bind_keys, grid_cols, has_unfinished_downloads, queue_actions, queue_tone,
         BedubApp, History, Location, MenuItem, MenuState, QueueAction, QueueTone, SettingsSection,
-        CARD_MIN_WIDTH, GRID_MAX_COLS, MODEL_CARD_MIN_WIDTH, MODEL_GRID_MAX_COLS,
+        TextFieldSnapshot, CARD_MIN_WIDTH, GRID_MAX_COLS, MODEL_CARD_MIN_WIDTH,
+        MODEL_GRID_MAX_COLS,
     };
     use crate::{
         models::{Download, DownloadState},
         project::{now_millis, Project, Store},
     };
+    use gpui_kit::base::input::InputContextMenuCapabilities;
     use gpui_kit::base::test_support;
     use gpui_kit::point;
     use gpui_kit::px;
@@ -2423,6 +2491,22 @@ mod tests {
             .unwrap_or_else(|| panic!("a {item} item in the {menu} menu"))
     }
 
+    /// A menu state whose focused field has these text capabilities.
+    fn text_state(
+        capabilities: InputContextMenuCapabilities,
+        text: &str,
+        all_selected: bool,
+    ) -> MenuState {
+        MenuState {
+            has_project: false,
+            text: Some(TextFieldSnapshot {
+                capabilities,
+                has_text: !text.is_empty(),
+                all_selected,
+            }),
+        }
+    }
+
     #[test]
     fn edit_offers_text_actions_in_groups() {
         assert_eq!(
@@ -2442,20 +2526,98 @@ mod tests {
 
     #[test]
     fn edit_items_need_a_focused_text_field() {
-        let focused = MenuState {
-            text_focused: true,
-            ..Default::default()
-        };
         for item in ["Undo", "Redo", "Cut", "Copy", "Paste", "Select All"] {
             assert!(
                 menu_item_disabled("Edit", item, MenuState::default()),
                 "{item} is disabled without a text field"
             );
+        }
+    }
+
+    #[test]
+    fn cut_and_copy_require_a_selection() {
+        let no_selection = text_state(InputContextMenuCapabilities::new(), "bedub", false);
+        let selection = text_state(
+            InputContextMenuCapabilities::new().selection(true),
+            "bedub",
+            false,
+        );
+        for item in ["Cut", "Copy"] {
             assert!(
-                !menu_item_disabled("Edit", item, focused),
-                "{item} is enabled with a text field"
+                menu_item_disabled("Edit", item, no_selection),
+                "{item} needs a selection"
+            );
+            assert!(
+                !menu_item_disabled("Edit", item, selection),
+                "{item} acts on a selection"
             );
         }
+    }
+
+    #[test]
+    fn copy_stays_available_in_a_read_only_field_but_cut_does_not() {
+        let read_only = text_state(
+            InputContextMenuCapabilities::new()
+                .readonly(true)
+                .selection(true),
+            "bedub",
+            false,
+        );
+        assert!(!menu_item_disabled("Edit", "Copy", read_only));
+        assert!(menu_item_disabled("Edit", "Cut", read_only));
+    }
+
+    #[test]
+    fn undo_redo_and_paste_require_an_editable_field() {
+        // An editable field with no text is an empty history; Undo and Redo stay enabled.
+        let editable = text_state(InputContextMenuCapabilities::new(), "", false);
+        let read_only = text_state(
+            InputContextMenuCapabilities::new().readonly(true),
+            "",
+            false,
+        );
+        for item in ["Undo", "Redo", "Paste"] {
+            assert!(
+                !menu_item_disabled("Edit", item, editable),
+                "{item} is enabled in an editable field"
+            );
+            assert!(
+                menu_item_disabled("Edit", item, read_only),
+                "{item} is disabled in a read-only field"
+            );
+        }
+    }
+
+    #[test]
+    fn select_all_needs_text_that_is_not_already_all_selected() {
+        assert!(menu_item_disabled(
+            "Edit",
+            "Select All",
+            text_state(InputContextMenuCapabilities::new(), "", false)
+        ));
+        assert!(menu_item_disabled(
+            "Edit",
+            "Select All",
+            text_state(
+                InputContextMenuCapabilities::new().selection(true),
+                "bedub",
+                true
+            )
+        ));
+        assert!(!menu_item_disabled(
+            "Edit",
+            "Select All",
+            text_state(InputContextMenuCapabilities::new(), "bedub", false)
+        ));
+        assert!(!menu_item_disabled(
+            "Edit",
+            "Select All",
+            text_state(
+                InputContextMenuCapabilities::new().readonly(true),
+                "bedub",
+                false
+            )
+        ));
     }
 
     #[test]
@@ -2732,6 +2894,78 @@ mod tests {
             assert!(
                 window.try_find("popup-menu").is_some(),
                 "a disabled Edit item does not activate"
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn edit_items_follow_the_search_field_text_and_selection(cx: &mut TestAppContext) {
+        let (window, _app) = open_bedub(cx);
+        let assert_items = |window: &mut gpui_kit::Window, expected: &[(&str, bool)]| {
+            for (item, disabled) in expected {
+                assert_eq!(
+                    window
+                        .within("popup-menu")
+                        .find_by_label(item)
+                        .disabled()
+                        .unwrap_or(false),
+                    *disabled,
+                    "{item}"
+                );
+            }
+        };
+
+        cx.update_window(window, |_, window, cx| {
+            window.click("search", cx);
+            open_menu(window, cx, "Edit");
+            assert_items(
+                window,
+                &[
+                    ("Undo", false),
+                    ("Redo", false),
+                    ("Cut", true),
+                    ("Copy", true),
+                    ("Paste", false),
+                    ("Select All", true),
+                ],
+            );
+        })
+        .unwrap();
+        dismiss_menu(cx, window).await;
+
+        cx.update_window(window, |_, window, cx| {
+            type_search(window, cx, "bedub");
+            open_menu(window, cx, "Edit");
+            assert_items(
+                window,
+                &[
+                    ("Undo", false),
+                    ("Redo", false),
+                    ("Cut", true),
+                    ("Copy", true),
+                    ("Paste", false),
+                    ("Select All", false),
+                ],
+            );
+        })
+        .unwrap();
+        dismiss_menu(cx, window).await;
+
+        cx.update_window(window, |_, window, cx| {
+            window.click("search", cx);
+            window.press("ctrl-a", cx);
+            open_menu(window, cx, "Edit");
+            assert_items(
+                window,
+                &[
+                    ("Undo", false),
+                    ("Redo", false),
+                    ("Cut", false),
+                    ("Copy", false),
+                    ("Paste", false),
+                    ("Select All", true),
+                ],
             );
         })
         .unwrap();
