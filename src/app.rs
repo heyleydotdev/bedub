@@ -1197,15 +1197,21 @@ impl BedubApp {
             .into_any_element()
     }
 
-    /// The Models screen, opened from File > Models until the catalogue moves into Settings.
-    fn models_page(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let width = window.viewport_size().width.as_f32();
-        let cols = grid_cols(width, MODEL_CARD_MIN_WIDTH, MODEL_GRID_MAX_COLS);
+    /// The Model catalogue grid, sized to the width actually available to its cards.
+    fn model_grid(&self, available_width: f32, cx: &mut Context<Self>) -> AnyElement {
+        let cols = grid_cols(available_width, MODEL_CARD_MIN_WIDTH, MODEL_GRID_MAX_COLS);
 
         let mut grid = div().grid().grid_cols(cols).items_start().gap_4();
         for (index, model) in models::CATALOGUE.iter().enumerate() {
             grid = grid.child(self.model_card(index, model, cx));
         }
+        grid.into_any_element()
+    }
+
+    /// The Models screen, kept for File > Models alongside the Settings catalogue.
+    fn models_page(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let width = window.viewport_size().width.as_f32();
+        let grid = self.model_grid(width, cx);
 
         let header = page_header(cx)
             .child(Label::new("Models").text_base().font_weight(HEADING_WEIGHT))
@@ -1233,23 +1239,29 @@ impl BedubApp {
     }
 
     /// The Settings screen: section sidebar beside the selected section's content.
-    fn settings_page(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn settings_page(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let section = self.settings_section;
-        let content = div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(
-                Label::new(section.description())
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground),
-            )
-            .child(
-                Label::new("Nothing to configure yet.")
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground),
-            )
-            .into_any_element();
+        let content = if section == SettingsSection::Models {
+            // The catalogue sits beside the sidebar, so it only gets what is left.
+            let width = window.viewport_size().width.as_f32() - SETTINGS_SIDEBAR_WIDTH;
+            self.model_grid(width, cx)
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    Label::new(section.description())
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground),
+                )
+                .child(
+                    Label::new("Nothing to configure yet.")
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground),
+                )
+                .into_any_element()
+        };
 
         let header = page_header(cx).id("settings-header").child(
             Label::new(section.label())
@@ -1770,7 +1782,7 @@ impl Render for BedubApp {
         let content = if self.models_open {
             self.models_page(window, cx)
         } else if self.settings_open {
-            self.settings_page(cx)
+            self.settings_page(window, cx)
         } else if let Some(project) = self.open.clone() {
             self.editor_view(&project, cx)
         } else {
@@ -2547,6 +2559,20 @@ mod tests {
     }
 
     #[test]
+    fn the_settings_catalogue_counts_columns_beside_the_sidebar() {
+        // A 1600px window leaves a 1360px content column beside the sidebar; 1024 leaves 784.
+        assert_eq!(
+            grid_cols(1360., MODEL_CARD_MIN_WIDTH, MODEL_GRID_MAX_COLS),
+            4
+        );
+        assert_eq!(
+            grid_cols(784., MODEL_CARD_MIN_WIDTH, MODEL_GRID_MAX_COLS),
+            2,
+            "a normal window keeps more than one column"
+        );
+    }
+
+    #[test]
     fn history_drops_the_forward_trail_after_a_new_navigation() {
         let mut history = History::new();
         history.record(Location::Editor("a".to_owned()));
@@ -2795,16 +2821,12 @@ mod tests {
                 "the chosen section is highlighted"
             );
             assert!(
-                drawn(window, "The Model catalogue: download and manage Models."),
-                "the content follows the selected section"
-            );
-            assert!(
                 drawn_under(window, "settings-header", "Models"),
                 "the header names the selected section"
             );
             assert!(
-                window.try_find("download-0").is_none(),
-                "Models still shows the placeholder in this ticket"
+                window.try_find("download-0").is_some(),
+                "Models shows the catalogue"
             );
         })
         .unwrap();
@@ -2827,12 +2849,57 @@ mod tests {
                 Some(true),
                 "Settings reopens on the section viewed last"
             );
-            assert!(drawn(
-                window,
-                "The Model catalogue: download and manage Models."
-            ));
+            assert!(
+                window.try_find("download-0").is_some(),
+                "the catalogue returns with the remembered section"
+            );
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn the_models_section_downloads_its_models(cx: &mut TestAppContext) {
+        let (window, app) = open_bedub(cx);
+        open_settings_from_the_file_menu(cx, window, &app).await;
+        select_settings_section(cx, window, SettingsSection::Models);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("download-0").is_some(),
+                "the catalogue replaces the placeholder"
+            );
+            window.click("download-0", cx);
+        })
+        .unwrap();
+
+        assert_eq!(
+            cx.read(|cx| app.read(cx).downloads[0].state),
+            DownloadState::Downloading,
+            "Download acts from the Models section"
+        );
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("pause-0", cx);
+        })
+        .unwrap();
+        assert_eq!(
+            cx.read(|cx| app.read(cx).downloads[0].state),
+            DownloadState::Paused,
+            "Pause acts from the Models section"
+        );
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("resume-0", cx);
+        })
+        .unwrap();
+        assert_eq!(
+            cx.read(|cx| app.read(cx).downloads[0].state),
+            DownloadState::Downloading,
+            "Resume acts from the Models section"
+        );
     }
 
     #[gpui_kit::test]
