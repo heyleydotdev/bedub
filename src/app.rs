@@ -283,13 +283,25 @@ pub const APP_NAME: &str = "Bedub";
 const ABOUT_DESCRIPTION: &str =
     "Desktop app for producing TTS audio from written material, using AI voice models.";
 
-/// Close Project disables while no Project is open.
-fn app_menus(has_project: bool) -> Vec<Menu> {
+/// The app state every menu item's availability is derived from.
+#[derive(Clone, Copy, Default)]
+struct MenuState {
+    has_project: bool,
+}
+
+impl MenuState {
+    fn can_close_project(self) -> bool {
+        self.has_project
+    }
+}
+
+/// The title-bar menus for `state`; each conditional item's disabled flag comes from a predicate.
+fn app_menus(state: MenuState) -> Vec<Menu> {
     vec![
         Menu::new("File").items([
             MenuItem::action("Settings", Settings),
             MenuItem::separator(),
-            MenuItem::action("Close Project", CloseProject).disabled(!has_project),
+            MenuItem::action("Close Project", CloseProject).disabled(!state.can_close_project()),
             MenuItem::separator(),
             MenuItem::action("Exit", Exit),
         ]),
@@ -442,8 +454,14 @@ impl BedubApp {
         self.projects = self.store.list();
     }
 
-    /// The title bar's File/Edit/Help triggers. Each dropdown is built when it opens,
-    /// so the Close Project disabled state follows the open Project without a rebuild.
+    fn menu_state(&self) -> MenuState {
+        MenuState {
+            has_project: self.open.is_some(),
+        }
+    }
+
+    /// The title bar's File/Edit/Help triggers. Each trigger's panel is built when it
+    /// opens, so the disabled states follow the Project at that moment.
     fn title_bar_menus(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let app = cx.entity().downgrade();
         // Occlude on the container, behind the dropdown's own popup hitboxes, so the
@@ -454,9 +472,8 @@ impl BedubApp {
             .h_full()
             .gap_x_1()
             .occlude()
-            .children(app_menus(self.open.is_some()).into_iter().map(|menu| {
+            .children(app_menus(self.menu_state()).into_iter().map(|menu| {
                 let name = menu.name.clone();
-                let items = menu.owned().items;
                 let app = app.clone();
                 Button::new(name.clone())
                     .label(name.clone())
@@ -475,6 +492,15 @@ impl BedubApp {
                         },
                     ))
                     .dropdown_menu(move |menu, _, cx| {
+                        let items = app
+                            .read_with(cx, |app, _| {
+                                app_menus(app.menu_state())
+                                    .into_iter()
+                                    .find(|candidate| candidate.name == name)
+                                    .map(|candidate| candidate.owned().items)
+                                    .unwrap_or_default()
+                            })
+                            .unwrap_or_default();
                         let menu = fill_menu(
                             menu.accessibility_label(name.clone()).min_w(px(MENU_WIDTH)),
                             &items,
@@ -2195,7 +2221,7 @@ fn ago(timestamp: u64) -> String {
 mod tests {
     use super::{
         app_menus, bind_keys, grid_cols, has_unfinished_downloads, queue_actions, queue_tone,
-        BedubApp, History, Location, MenuItem, QueueAction, QueueTone, SettingsSection,
+        BedubApp, History, Location, MenuItem, MenuState, QueueAction, QueueTone, SettingsSection,
         CARD_MIN_WIDTH, GRID_MAX_COLS, MODEL_CARD_MIN_WIDTH, MODEL_GRID_MAX_COLS,
     };
     use crate::{
@@ -2354,8 +2380,8 @@ mod tests {
         disabled
     }
 
-    fn menu_labels(menu: &str, has_project: bool) -> Vec<String> {
-        let menus = app_menus(has_project);
+    fn menu_labels(menu: &str, state: MenuState) -> Vec<String> {
+        let menus = app_menus(state);
         let found = menus
             .iter()
             .find(|candidate| candidate.name == menu)
@@ -2374,7 +2400,7 @@ mod tests {
     #[test]
     fn edit_offers_text_actions_in_groups() {
         assert_eq!(
-            menu_labels("Edit", false),
+            menu_labels("Edit", MenuState::default()),
             [
                 "Undo",
                 "Redo",
@@ -2390,13 +2416,13 @@ mod tests {
 
     #[test]
     fn help_offers_about_bedub() {
-        assert_eq!(menu_labels("Help", false), ["About Bedub"]);
+        assert_eq!(menu_labels("Help", MenuState::default()), ["About Bedub"]);
     }
 
     #[test]
     fn file_offers_settings_then_the_project_then_exit() {
         assert_eq!(
-            menu_labels("File", false),
+            menu_labels("File", MenuState::default()),
             ["Settings", "-", "Close Project", "-", "Exit"]
         );
     }
@@ -2404,7 +2430,7 @@ mod tests {
     #[test]
     fn settings_is_enabled_with_or_without_a_project() {
         let disabled = |has_project, item| {
-            app_menus(has_project)
+            app_menus(MenuState { has_project })
                 .into_iter()
                 .find(|menu| menu.name.as_ref() == "File")
                 .and_then(|menu| {
@@ -2425,7 +2451,7 @@ mod tests {
     #[test]
     fn close_project_is_disabled_until_a_project_opens() {
         let disabled = |has_project| {
-            app_menus(has_project)
+            app_menus(MenuState { has_project })
                 .into_iter()
                 .find(|menu| menu.name.as_ref() == "File")
                 .and_then(|menu| {
@@ -2622,7 +2648,7 @@ mod tests {
     #[gpui_kit::test]
     async fn edit_select_all_targets_the_search_field(cx: &mut TestAppContext) {
         let (window, _app) = open_bedub(cx);
-        let select_all = menu_labels("Edit", false)
+        let select_all = menu_labels("Edit", MenuState::default())
             .iter()
             .position(|label| label == "Select All")
             .expect("Select All in the Edit menu");
