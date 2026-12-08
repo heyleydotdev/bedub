@@ -96,6 +96,12 @@ was pressed; Settings, Exit and About are always available. An unavailable item 
 visible but disabled.
 _Avoid_: Enabled state, menu state, greyed state
 
+**Screen focus**:
+The one element the screen on show gives focus to: the Script in the Editor, the page
+itself in Settings, and nothing in the Project Browser. Leaving a screen drops the focus it
+held, so no hidden field stays the target of typing or Edit items.
+_Avoid_: Last focused, stale focus, global focus
+
 **Navigation history**:
 The trail of visited screens the title bar's Back and Forward chevrons move through.
 _Avoid_: Breadcrumbs, stack

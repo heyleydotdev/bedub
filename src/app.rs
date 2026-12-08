@@ -484,11 +484,9 @@ impl BedubApp {
                 .unwrap_or(true)
         });
 
-        // Global so Ctrl+W works with nothing focused, not only inside the Editor.
-        let close = this.clone();
-        App::on_action(cx, move |_: &CloseProject, cx| {
-            let _ = close.update(cx, |this, cx| this.close_project(cx));
-        });
+        // Global so Ctrl+W works with nothing focused, not only inside the Editor;
+        // the window lets Close Project drop the Script focus the Editor leaves behind.
+        on_window_action::<CloseProject>(cx, this.clone(), BedubApp::close_project);
         let exit = this.clone();
         App::on_action(cx, move |_: &Exit, cx| {
             let _ = exit.update(cx, |this, cx| this.exit_app(cx));
@@ -674,6 +672,8 @@ impl BedubApp {
                 self.open = None;
                 self.settings_open = false;
                 self.error = None;
+                // The Browser shows no text field, so no hidden field may keep focus and Edit's target.
+                window.blur(cx);
                 true
             }
             Location::Editor(id) => {
@@ -724,14 +724,12 @@ impl BedubApp {
         cx.notify();
     }
 
-    fn close_project(&mut self, cx: &mut Context<Self>) {
+    fn close_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.open.is_none() || !self.save_script(cx) {
             cx.notify();
             return;
         }
-        self.open = None;
-        self.settings_open = false;
-        self.error = None;
+        self.apply_location(&Location::Browser, window, cx);
         self.history.record(Location::Browser);
         cx.notify();
     }
@@ -2380,6 +2378,17 @@ mod tests {
         );
     }
 
+    /// Asserts every Edit item is disabled, as it is with no text field focused.
+    fn assert_edit_items_disabled(window: &mut gpui_kit::Window) {
+        for item in ["Undo", "Redo", "Cut", "Copy", "Paste", "Select All"] {
+            assert_eq!(
+                window.within("popup-menu").find_by_label(item).disabled(),
+                Some(true),
+                "{item} is disabled without a focused text field"
+            );
+        }
+    }
+
     /// Focuses the Project Browser search field and types a query.
     fn type_search(window: &mut gpui_kit::Window, cx: &mut gpui_kit::App, query: &str) {
         window.click("search", cx);
@@ -2883,13 +2892,7 @@ mod tests {
 
         cx.update_window(window, |_, window, cx| {
             open_menu(window, cx, "Edit");
-            for item in ["Undo", "Redo", "Cut", "Copy", "Paste", "Select All"] {
-                assert_eq!(
-                    window.within("popup-menu").find_by_label(item).disabled(),
-                    Some(true),
-                    "{item} is disabled without a focused text field"
-                );
-            }
+            assert_edit_items_disabled(window);
             window.within("popup-menu").click(0usize, cx); // Undo
             assert!(
                 window.try_find("popup-menu").is_some(),
@@ -3321,8 +3324,8 @@ mod tests {
         .unwrap();
         assert!(!close_project_disabled(cx, window).await);
 
-        cx.update_window(window, |_, _window, cx| {
-            app.update(cx, |app, cx| app.close_project(cx));
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.close_project(window, cx));
         })
         .unwrap();
         assert!(close_project_disabled(cx, window).await);
@@ -3376,8 +3379,8 @@ mod tests {
         cx.wait_for(window, UI_TIMEOUT, |_, cx| !app.read(cx).settings_open)
             .await;
         open_each_menu(cx, window).await;
-        cx.update_window(window, |_, _window, cx| {
-            app.update(cx, |app, cx| app.close_project(cx));
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.close_project(window, cx));
         })
         .unwrap();
 
@@ -3424,6 +3427,53 @@ mod tests {
             window.try_find("about-close").is_some()
         })
         .await;
+    }
+
+    #[gpui_kit::test]
+    async fn returning_to_the_browser_drops_the_screen_focus(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "browser-focus");
+
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+            window.render_frame(cx);
+            window.click("nav-back", cx);
+        })
+        .unwrap();
+        assert!(
+            cx.read(|cx| app.read(cx).open.is_none()),
+            "Back shows the Project Browser"
+        );
+
+        cx.update_window(window, |_, window, cx| {
+            open_menu(window, cx, "Edit");
+            assert_edit_items_disabled(window);
+        })
+        .unwrap();
+        dismiss_menu(cx, window).await;
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[gpui_kit::test]
+    async fn closing_the_project_drops_the_screen_focus(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "close-focus");
+
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+            window.press("ctrl-w", cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| app.read(cx).open.is_none())
+            .await;
+
+        cx.update_window(window, |_, window, cx| {
+            open_menu(window, cx, "Edit");
+            assert_edit_items_disabled(window);
+        })
+        .unwrap();
+        dismiss_menu(cx, window).await;
+
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
