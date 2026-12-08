@@ -287,11 +287,16 @@ const ABOUT_DESCRIPTION: &str =
 #[derive(Clone, Copy, Default)]
 struct MenuState {
     has_project: bool,
+    text_focused: bool,
 }
 
 impl MenuState {
     fn can_close_project(self) -> bool {
         self.has_project
+    }
+
+    fn can_edit(self) -> bool {
+        self.text_focused
     }
 }
 
@@ -306,14 +311,14 @@ fn app_menus(state: MenuState) -> Vec<Menu> {
             MenuItem::action("Exit", Exit),
         ]),
         Menu::new("Edit").items([
-            MenuItem::action("Undo", UndoAction),
-            MenuItem::action("Redo", RedoAction),
+            MenuItem::action("Undo", UndoAction).disabled(!state.can_edit()),
+            MenuItem::action("Redo", RedoAction).disabled(!state.can_edit()),
             MenuItem::separator(),
-            MenuItem::action("Cut", CutAction),
-            MenuItem::action("Copy", CopyAction),
-            MenuItem::action("Paste", PasteAction),
+            MenuItem::action("Cut", CutAction).disabled(!state.can_edit()),
+            MenuItem::action("Copy", CopyAction).disabled(!state.can_edit()),
+            MenuItem::action("Paste", PasteAction).disabled(!state.can_edit()),
             MenuItem::separator(),
-            MenuItem::action("Select All", SelectAllAction),
+            MenuItem::action("Select All", SelectAllAction).disabled(!state.can_edit()),
         ]),
         Menu::new("Help").items([MenuItem::action(format!("About {APP_NAME}"), About)]),
     ]
@@ -376,6 +381,9 @@ pub struct BedubApp {
     /// The focus active when a title-bar menu trigger was pressed; its dropdown
     /// dispatches there so Edit reaches the field being edited.
     menu_focus: Option<FocusHandle>,
+    /// Whether that focus was a text field, captured with the same press so Edit
+    /// availability and its action refer to the same field.
+    menu_text_focused: bool,
     save_generation: u64,
     error: Option<String>,
     _search_sub: Subscription,
@@ -443,6 +451,7 @@ impl BedubApp {
             downloads_ticking: false,
             script,
             menu_focus: None,
+            menu_text_focused: false,
             save_generation: 0,
             error: None,
             _search_sub: search_sub,
@@ -457,6 +466,7 @@ impl BedubApp {
     fn menu_state(&self) -> MenuState {
         MenuState {
             has_project: self.open.is_some(),
+            text_focused: self.menu_text_focused,
         }
     }
 
@@ -488,6 +498,7 @@ impl BedubApp {
                         |this, event: &MouseDownEvent, window, cx| {
                             if event.button == MouseButton::Left {
                                 this.menu_focus = window.focused(cx);
+                                this.menu_text_focused = window.has_focused_input(cx);
                             }
                         },
                     ))
@@ -2397,6 +2408,21 @@ mod tests {
             .collect()
     }
 
+    fn menu_item_disabled(menu: &str, item: &str, state: MenuState) -> bool {
+        app_menus(state)
+            .into_iter()
+            .find(|candidate| candidate.name.as_ref() == menu)
+            .and_then(|menu| {
+                menu.items.into_iter().find_map(|entry| match entry {
+                    MenuItem::Action { name, disabled, .. } if name.as_ref() == item => {
+                        Some(disabled)
+                    }
+                    _ => None,
+                })
+            })
+            .unwrap_or_else(|| panic!("a {item} item in the {menu} menu"))
+    }
+
     #[test]
     fn edit_offers_text_actions_in_groups() {
         assert_eq!(
@@ -2415,6 +2441,24 @@ mod tests {
     }
 
     #[test]
+    fn edit_items_need_a_focused_text_field() {
+        let focused = MenuState {
+            text_focused: true,
+            ..Default::default()
+        };
+        for item in ["Undo", "Redo", "Cut", "Copy", "Paste", "Select All"] {
+            assert!(
+                menu_item_disabled("Edit", item, MenuState::default()),
+                "{item} is disabled without a text field"
+            );
+            assert!(
+                !menu_item_disabled("Edit", item, focused),
+                "{item} is enabled with a text field"
+            );
+        }
+    }
+
+    #[test]
     fn help_offers_about_bedub() {
         assert_eq!(menu_labels("Help", MenuState::default()), ["About Bedub"]);
     }
@@ -2429,42 +2473,32 @@ mod tests {
 
     #[test]
     fn settings_is_enabled_with_or_without_a_project() {
-        let disabled = |has_project, item| {
-            app_menus(MenuState { has_project })
-                .into_iter()
-                .find(|menu| menu.name.as_ref() == "File")
-                .and_then(|menu| {
-                    menu.items.into_iter().find_map(|entry| match entry {
-                        MenuItem::Action { name, disabled, .. } if name.as_ref() == item => {
-                            Some(disabled)
-                        }
-                        _ => None,
-                    })
-                })
-                .expect("a File menu item")
-        };
-
-        assert!(!disabled(false, "Settings"));
-        assert!(!disabled(true, "Settings"));
+        for has_project in [false, true] {
+            assert!(
+                !menu_item_disabled(
+                    "File",
+                    "Settings",
+                    MenuState {
+                        has_project,
+                        ..Default::default()
+                    },
+                ),
+                "Settings is enabled with has_project={has_project}"
+            );
+        }
     }
 
     #[test]
     fn close_project_is_disabled_until_a_project_opens() {
         let disabled = |has_project| {
-            app_menus(MenuState { has_project })
-                .into_iter()
-                .find(|menu| menu.name.as_ref() == "File")
-                .and_then(|menu| {
-                    menu.items.into_iter().find_map(|item| match item {
-                        MenuItem::Action { name, disabled, .. }
-                            if name.as_ref() == "Close Project" =>
-                        {
-                            Some(disabled)
-                        }
-                        _ => None,
-                    })
-                })
-                .expect("a Close Project item")
+            menu_item_disabled(
+                "File",
+                "Close Project",
+                MenuState {
+                    has_project,
+                    ..Default::default()
+                },
+            )
         };
 
         assert!(disabled(false));
@@ -2676,6 +2710,28 @@ mod tests {
                 window.find("search").value().unwrap_or_default(),
                 "",
                 "Select All selected the search field"
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn edit_items_are_disabled_with_no_text_field_focused(cx: &mut TestAppContext) {
+        let (window, _app) = open_bedub(cx);
+
+        cx.update_window(window, |_, window, cx| {
+            open_menu(window, cx, "Edit");
+            for item in ["Undo", "Redo", "Cut", "Copy", "Paste", "Select All"] {
+                assert_eq!(
+                    window.within("popup-menu").find_by_label(item).disabled(),
+                    Some(true),
+                    "{item} is disabled without a focused text field"
+                );
+            }
+            window.within("popup-menu").click(0usize, cx); // Undo
+            assert!(
+                window.try_find("popup-menu").is_some(),
+                "a disabled Edit item does not activate"
             );
         })
         .unwrap();
@@ -3098,11 +3154,13 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    async fn menus_still_act_after_leaving_a_focused_field(cx: &mut TestAppContext) {
+    async fn edit_is_disabled_after_its_field_leaves_the_screen_but_help_still_opens(
+        cx: &mut TestAppContext,
+    ) {
         let (window, app) = open_bedub(cx);
 
-        // Leaving the Browser with its search focused unmounts that field, while
-        // the window keeps dispatching menu actions along its old focus path.
+        // Leaving the Browser with its search focused unmounts that field, so Edit
+        // loses its target, while app-wide actions still reach the window.
         cx.update_window(window, |_, window, cx| {
             type_search(window, cx, "bedub");
             open_menu(window, cx, "File");
@@ -3112,16 +3170,17 @@ mod tests {
         cx.wait_for(window, UI_TIMEOUT, |_, cx| app.read(cx).settings_open)
             .await;
 
-        // Edit > Undo, then Help > About Bedub.
+        // Edit has no target field now, but Help > About Bedub still opens.
         cx.update_window(window, |_, window, cx| {
             open_menu(window, cx, "Edit");
-            window.within("popup-menu").click(0usize, cx);
+            assert_eq!(
+                window.within("popup-menu").find_by_label("Undo").disabled(),
+                Some(true),
+                "Undo is disabled after its field leaves the screen"
+            );
         })
         .unwrap();
-        cx.wait_for(window, UI_TIMEOUT, |window, _| {
-            window.try_find("popup-menu").is_none()
-        })
-        .await;
+        dismiss_menu(cx, window).await;
         cx.update_window(window, |_, window, cx| {
             open_menu(window, cx, "Help");
             window.within("popup-menu").click(0usize, cx);

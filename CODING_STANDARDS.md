@@ -17,6 +17,17 @@ stack is Rust + GPUI (a desktop app), so web/React/API conventions do not apply 
 - Validation, defaults and path rules live in the tested model (`Store`); a GPUI event handler
   only wires input to a model call. Check this before reviewing UI state.
 
+## Menus
+
+- A conditional menu item's disabled state comes from a named `can_*` predicate on the
+  menu state; the menu builder only calls predicates and never computes availability
+  inline.
+- An unavailable item stays visible and disabled, so the menu keeps a stable shape and
+  still shows what the app can do.
+- Capture what availability depends on when the trigger is pressed, and build the panel
+  from that state when it opens. The panel must not reuse items captured by the previous
+  render, which can show stale focus or Project state.
+
 ## Naming
 
 - Names describe what a thing is or does: `visible_projects`, `open_project`,
