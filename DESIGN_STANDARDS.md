@@ -22,7 +22,7 @@ Weights live in `src/app.rs`: `HEADING_WEIGHT = 530`, `BODY_WEIGHT = 440`. Never
 `Geist Mono` is loaded alongside Geist for the Download queue's progress percentage, so its
 digits stay tabular as they tick, and for the failed-download dialog's cause text in its code
 box. Those are the only places Geist Mono may be used; every other label, including the
-byte readout beside the percentage and prose on the Models page, stays Geist.
+byte readout beside the percentage and prose in the Models section, stays Geist.
 
 ### Heading Base
 

@@ -1,4 +1,4 @@
-//! The curated Model catalogue and the in-memory download state behind the Models page.
+//! The curated Model catalogue and the in-memory download state behind the Models section.
 //! Nothing here touches the network or the disk.
 
 use std::time::Duration;
@@ -26,7 +26,7 @@ pub const ARCHITECTURE: &str = "VITS \u{00b7} 22 kHz";
 /// The licence every Model in the catalogue is published under.
 pub const LICENCE: &str = "MPL-2.0";
 
-/// The Model catalogue, in page order.
+/// The Model catalogue, in catalogue order.
 pub static CATALOGUE: [Model; 4] = [
     Model {
         voice: Voice {
@@ -62,12 +62,12 @@ pub static CATALOGUE: [Model; 4] = [
     },
 ];
 
-/// Rounds bytes to whole MiB the way the page shows sizes.
+/// Rounds bytes to whole MiB the way the catalogue shows sizes.
 fn rounded_mb(bytes: u64) -> u64 {
     (bytes + MIB / 2) / MIB
 }
 
-/// Formats a byte count the way the page shows it.
+/// Formats a byte count the way the catalogue shows it.
 pub fn format_mb(bytes: u64) -> String {
     format!("{} MB", rounded_mb(bytes))
 }
@@ -180,7 +180,7 @@ mod tests {
     const TOTAL: u64 = 100 * MIB;
 
     #[test]
-    fn catalogue_lists_the_sinhala_voices_in_page_order() {
+    fn catalogue_lists_the_sinhala_voices_in_catalogue_order() {
         let entries: Vec<_> = CATALOGUE
             .iter()
             .map(|model| (model.voice.name, model.repo))

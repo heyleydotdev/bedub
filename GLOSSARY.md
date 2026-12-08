@@ -45,7 +45,7 @@ A speech-synthesis model Bedub can run locally, identified by its Hugging Face r
 _Avoid_: Checkpoint, weights, model file
 
 **Model catalogue**:
-The fixed, app-defined set of Models the Models page lists. Only Models in the catalogue can be downloaded.
+The fixed, app-defined set of Models the Models section lists. Only Models in the catalogue can be downloaded.
 _Avoid_: Model store, repository list
 
 **Voice**:
@@ -58,14 +58,15 @@ sections beside the selected section's content.
 _Avoid_: Preferences, options, dashboard, control panel
 
 **Settings section**:
-One entry in the Settings page's sidebar. The sections name app-wide settings; Models becomes
-the Model catalogue once it moves in.
+One entry in the Settings page's sidebar. The sections name app-wide settings; Models is
+the Model catalogue.
 _Avoid_: Tab, panel, subpage
 
-**Models page**:
-The screen listing the Model catalogue, where a Model is downloaded and deleted. Started
-downloads report progress and offer pause, resume, retry and cancel in the Download queue.
-_Avoid_: Model store, downloads screen
+**Models section**:
+The Settings section listing the Model catalogue, where a Model is downloaded and deleted.
+Started downloads report progress and offer pause, resume, retry and cancel in the Download
+queue.
+_Avoid_: Models page, Model store, downloads screen
 
 **Model info**:
 A read-only dialog listing a Model's repository, size and metadata, opened from a Model

@@ -1,11 +1,11 @@
-# Models (v1)
+# Models section (v1)
 
 The Model catalogue: download the Sinhala speech Models Bedub can run. UI only; the
 downloader is a mock.
 
 ## Layout
 
-- The Editor's 48px header band in the title bar's colour: a `Models` heading only.
+- The Settings page's 48px header band in the title bar's colour: a `Models` heading only.
 - A responsive grid of Model cards on the Project Browser's column math, with a 280px
   minimum because a card carries more, capped at four columns. Cards size to their content;
   the tags section has no fixed height.
@@ -20,9 +20,9 @@ downloader is a mock.
 
 ## Behaviour
 
-- File > Models opens the page. The Script is saved first; an open Project stays open, so
-  Back returns to the Editor, otherwise to the Project Browser. The title bar's Back
-  chevron or Escape does the same.
+- File > Settings opens the Settings page; its Models section shows the catalogue. The Script
+  is saved first; an open Project stays open, so Back returns to the Editor, otherwise to
+  the Project Browser. The title bar's Back chevron or Escape does the same.
 - The Model options menu always offers `Model Info`, which opens a dialog with the Voice's
   repository, size, gender, language, architecture and licence.
 - States: Not downloaded → Downloading → Paused → Downloaded, plus Failed.
