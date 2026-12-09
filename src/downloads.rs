@@ -221,8 +221,12 @@ impl Downloads {
                 } else {
                     apply_finish(&mut self.snapshots[index], index, finish);
                 }
+                // Only a requested stop restarts; a failure reports itself instead of retrying.
                 if std::mem::take(&mut self.restarts[index])
-                    && self.snapshots[index].state != DownloadState::Downloaded
+                    && matches!(
+                        self.snapshots[index].state,
+                        DownloadState::Paused | DownloadState::NotDownloaded
+                    )
                 {
                     self.spawn(index);
                 }
@@ -335,7 +339,11 @@ enum ControlState {
 
 impl Control {
     fn pause(&self) {
-        *self.lock() = ControlState::Paused;
+        let mut state = self.lock();
+        // Cancel wins: a late Pause must not let the cancelled worker keep its part files.
+        if *state == ControlState::Running {
+            *state = ControlState::Paused;
+        }
     }
 
     fn cancel(&self) {
@@ -817,6 +825,61 @@ mod tests {
                 .unwrap();
         }
         dir
+    }
+
+    /// A worker whose thread stays alive until the test reports how it ended.
+    fn running_worker(control: Arc<Control>) -> (Worker, mpsc::Sender<Finish>) {
+        let (report, wait) = mpsc::channel();
+        let finish = Arc::new(Mutex::new(None));
+        let handle = {
+            let finish = Arc::clone(&finish);
+            thread::spawn(move || {
+                if let Ok(outcome) = wait.recv() {
+                    *finish.lock().unwrap_or_else(poisoned) = Some(outcome);
+                }
+            })
+        };
+        (
+            Worker {
+                control,
+                progress: Arc::new(AtomicU64::new(0)),
+                finish,
+                handle,
+            },
+            report,
+        )
+    }
+
+    /// Polls until every worker has stopped.
+    fn drain(downloads: &mut Downloads) {
+        for _ in 0..5_000 {
+            if !downloads.poll() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        panic!("the downloads did not settle");
+    }
+
+    /// A downloading Model whose part file is already written and whose worker still runs.
+    fn downloading_with_part(
+        label: &str,
+    ) -> (PathBuf, Downloads, Arc<Control>, mpsc::Sender<Finish>) {
+        let root = temp_root(label);
+        let model = &models::CATALOGUE[0];
+        let dir = root.join(model.repo);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(part_path(&dir.join(model.files[0].name)), b"ab").unwrap();
+        let mut downloads = Downloads::at(root.clone(), "http://127.0.0.1:9");
+        let control = Arc::new(Control::default());
+        let (worker, report) = running_worker(Arc::clone(&control));
+        downloads.snapshots[0] = Download {
+            state: DownloadState::Downloading,
+            bytes: 2,
+            error: None,
+        };
+        downloads.workers[0] = Some(worker);
+        (root, downloads, control, report)
     }
 
     /// A worker whose thread has already stopped, reporting `finish` if it ever did.
@@ -1366,6 +1429,307 @@ mod tests {
 
         assert_eq!(downloads[0].state, DownloadState::NotDownloaded);
         assert!(!dir.exists(), "Cancel removes the copy it raced with");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn cancelling_a_downloading_model_removes_every_file_and_returns_to_not_downloaded() {
+        let (root, mut downloads, control, report) = downloading_with_part("cancel-downloading");
+        let dir = root.join(models::CATALOGUE[0].repo);
+
+        downloads.cancel(0);
+
+        assert!(control.is_cancelled(), "Cancel tells the transfer to stop");
+        assert_eq!(
+            downloads[0].state,
+            DownloadState::NotDownloaded,
+            "the card returns to Not downloaded at once"
+        );
+
+        report.send(Finish::Cancelled).unwrap();
+        drain(&mut downloads);
+
+        assert_eq!(downloads[0].state, DownloadState::NotDownloaded);
+        assert!(!dir.exists(), "Cancel removes every file the Model stored");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn cancelling_a_paused_model_removes_every_file_and_returns_to_not_downloaded() {
+        let root = temp_root("cancel-paused");
+        let model = &models::CATALOGUE[0];
+        let dir = root.join(model.repo);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(part_path(&dir.join(model.files[0].name)), b"ab").unwrap();
+        let mut downloads = Downloads::at(root.clone(), "http://127.0.0.1:9");
+        assert_eq!(downloads[0].state, DownloadState::Paused);
+
+        downloads.cancel(0);
+
+        assert_eq!(downloads[0].state, DownloadState::NotDownloaded);
+        assert!(!dir.exists(), "Cancel removes every file the Model stored");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_download_started_during_cancel_cleanup_waits_for_the_worker_to_stop() {
+        let (root, mut downloads, _control, report) = downloading_with_part("cancel-then-start");
+
+        downloads.cancel(0);
+        downloads.start(0);
+
+        assert_eq!(
+            downloads[0].state,
+            DownloadState::NotDownloaded,
+            "the new download waits while the cancelled worker stops"
+        );
+        assert!(downloads.poll(), "the stopping worker is still running");
+        assert_eq!(
+            downloads[0].state,
+            DownloadState::NotDownloaded,
+            "no second transfer starts before the first has stopped"
+        );
+
+        report.send(Finish::Cancelled).unwrap();
+        for _ in 0..5_000 {
+            downloads.poll();
+            if downloads[0].state == DownloadState::Downloading {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        assert_eq!(
+            downloads[0].state,
+            DownloadState::Downloading,
+            "the deferred download starts once the cancelled worker has stopped"
+        );
+        downloads.cancel(0);
+        drain(&mut downloads);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_cancelled_attempt_leaves_no_bytes_for_the_next_one() {
+        let body = b"0123456789abcdef".to_vec();
+        let model = test_model(vec![ModelFile {
+            name: "voice.pth",
+            bytes: body.len() as u64,
+            sha256: Some(checksum(&body)),
+        }]);
+        let root = temp_root("cancel-restart");
+        let dir = root.join("test/repo");
+        fs::create_dir_all(&dir).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let (release, wait) = mpsc::channel::<()>();
+        let served = body.clone();
+        let server = thread::spawn(move || {
+            let mut ranges = Vec::new();
+
+            // Deliver half the file, then stand still until the test cancels.
+            let (mut stream, _) = listener.accept().unwrap();
+            let (_, range) = read_request(&stream);
+            ranges.push(range.unwrap_or_default());
+            stream
+                .write_all(response_head(served.len(), 0).as_bytes())
+                .unwrap();
+            stream.write_all(&served[..8]).unwrap();
+            wait.recv().unwrap();
+            stream.write_all(&served[8..]).unwrap();
+            drop(stream);
+
+            let (mut stream, _) = listener.accept().unwrap();
+            let (_, range) = read_request(&stream);
+            let start = range_start(&range);
+            ranges.push(range.unwrap_or_default());
+            respond(&mut stream, &served, start);
+            ranges
+        });
+
+        let control = Arc::new(Control::default());
+        let progress = Arc::new(AtomicU64::new(0));
+        let cancelled = thread::scope(|scope| {
+            let worker = {
+                let control = Arc::clone(&control);
+                let progress = Arc::clone(&progress);
+                let model = &model;
+                let base_url = &base_url;
+                let root = &root;
+                scope.spawn(move || run(model, base_url, root, &control, &progress))
+            };
+            let part = dir.join("voice.pth.part");
+            let mut have = 0;
+            for _ in 0..5_000 {
+                have = file_len(&part).unwrap_or(0);
+                if have == 8 {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(have, 8, "the first attempt wrote some bytes");
+            control.cancel();
+            release.send(()).unwrap();
+            worker.join().unwrap()
+        });
+        assert!(matches!(cancelled, Err(Stop::Cancelled)));
+
+        // The engine deletes a cancelled Model's folder before any restart.
+        forget(&root, &model).unwrap();
+        assert!(!dir.exists(), "the cancelled attempt left nothing behind");
+
+        let outcome = finish(&model, &base_url, &root);
+
+        assert!(matches!(outcome, Finish::Done));
+        assert_eq!(fs::read(dir.join("voice.pth")).unwrap(), body);
+        assert_eq!(
+            server.join().unwrap(),
+            ["", ""],
+            "the next attempt requests the whole file instead of resuming stale bytes"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn restarting_after_a_cancel_requests_the_whole_file_again() {
+        let root = temp_root("cancel-engine-restart");
+        let model = &models::CATALOGUE[0];
+        let part = part_path(&root.join(model.repo).join(model.files[0].name));
+        let weights = model.files[0].bytes;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let (release, wait) = mpsc::channel::<()>();
+        let (ranges, restarted) = mpsc::channel::<String>();
+        let server = thread::spawn(move || {
+            // Deliver a few bytes of the weights, then stand still until the test cancels.
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = read_request(&stream);
+            stream
+                .write_all(response_head(weights as usize, 0).as_bytes())
+                .unwrap();
+            stream.write_all(&[7; 8]).unwrap();
+            wait.recv().unwrap();
+            // Another chunk lets the worker notice the cancel and remove its files.
+            stream.write_all(&[9; 8]).unwrap();
+            drop(stream);
+
+            let (mut stream, _) = listener.accept().unwrap();
+            let (_, range) = read_request(&stream);
+            ranges.send(range.unwrap_or_default()).unwrap();
+        });
+
+        let mut downloads = Downloads::at(root.clone(), &base_url);
+        downloads.start(0);
+        for _ in 0..5_000 {
+            if file_len(&part).unwrap_or(0) == 8 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            file_len(&part),
+            Some(8),
+            "the first attempt wrote some bytes"
+        );
+
+        downloads.cancel(0);
+        downloads.start(0);
+        release.send(()).unwrap();
+
+        let mut range = None;
+        for _ in 0..5_000 {
+            downloads.poll();
+            if let Ok(served) = restarted.try_recv() {
+                range = Some(served);
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        assert_eq!(
+            range.as_deref(),
+            Some(""),
+            "the restarted attempt downloads from zero instead of the cancelled part"
+        );
+        downloads.cancel(0);
+        drain(&mut downloads);
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_pause_after_cancel_does_not_resurrect_the_transfer() {
+        let (root, mut downloads, _control, report) = downloading_with_part("pause-after-cancel");
+        let dir = root.join(models::CATALOGUE[0].repo);
+
+        downloads.cancel(0);
+        downloads.pause(0);
+        report.send(Finish::Paused).unwrap();
+        drain(&mut downloads);
+
+        assert_eq!(
+            downloads[0].state,
+            DownloadState::NotDownloaded,
+            "Cancel stays in force after a late Pause"
+        );
+        assert!(!dir.exists(), "the cancelled files stay removed");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_delete_that_cannot_remove_the_files_reports_the_failure() {
+        let root = temp_root("delete-failure");
+        let model = &models::CATALOGUE[0];
+        let dir = store_complete_model(&root, model);
+        let mut downloads = Downloads::at(root.clone(), "http://127.0.0.1:9");
+        assert_eq!(downloads[0].state, DownloadState::Downloaded);
+        // A plain file where the Model folder belongs makes removal fail.
+        fs::remove_dir_all(&dir).unwrap();
+        fs::write(&dir, b"not a folder").unwrap();
+
+        downloads.delete(0);
+
+        assert_eq!(
+            downloads[0].state,
+            DownloadState::Failed,
+            "a failed delete is reported instead of showing Not downloaded"
+        );
+        assert!(downloads[0]
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Could not delete"));
+        let _ = fs::remove_file(&dir);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_failed_cancel_cleanup_is_reported_instead_of_restarting() {
+        let (root, mut downloads, _control, report) =
+            downloading_with_part("cancel-cleanup-failure");
+        let dir = root.join(models::CATALOGUE[0].repo);
+
+        downloads.cancel(0);
+        downloads.start(0);
+        // A plain file where the Model folder belongs makes the cleanup fail.
+        fs::remove_dir_all(&dir).unwrap();
+        fs::write(&dir, b"not a folder").unwrap();
+        report.send(Finish::Cancelled).unwrap();
+        drain(&mut downloads);
+
+        assert_eq!(
+            downloads[0].state,
+            DownloadState::Failed,
+            "the cleanup failure is reported instead of starting a transfer"
+        );
+        assert!(downloads[0]
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Could not delete"));
+        let _ = fs::remove_file(&dir);
         let _ = fs::remove_dir_all(root);
     }
 
