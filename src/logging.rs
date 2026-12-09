@@ -136,15 +136,41 @@ impl Entry {
 
 static SINK: OnceLock<Mutex<Option<Sink>>> = OnceLock::new();
 static SUBSCRIBERS: OnceLock<Mutex<Vec<SyncSender<Entry>>>> = OnceLock::new();
+/// The first reason logging stopped or degraded, shown on the Logs page.
+static FAILURE: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 
 /// The folder holding the Log files.
 pub fn dir() -> PathBuf {
     crate::project::app_data_dir().join("logs")
 }
 
+/// Why logging stopped or degraded, until a Clear recovers it.
+pub fn failure() -> Option<String> {
+    FAILURE.get()?.lock().ok()?.clone()
+}
+
+fn record_failure(reason: String) {
+    if let Some(failure) = FAILURE.get() {
+        if let Ok(mut failure) = failure.lock() {
+            failure.get_or_insert(reason);
+        }
+    }
+}
+
+fn clear_failure() {
+    if let Some(failure) = FAILURE.get() {
+        if let Ok(mut failure) = failure.lock() {
+            *failure = None;
+        }
+    }
+}
+
 /// Opens the Log for appending; safe to call once at startup.
 pub fn init() {
-    let sink = Sink::open(&dir()).ok();
+    let _ = FAILURE.set(Mutex::new(None));
+    let sink = Sink::open(&dir())
+        .map_err(|error| record_failure(format!("Logging stopped: {error}")))
+        .ok();
     let _ = SINK.set(Mutex::new(sink));
     let _ = SUBSCRIBERS.set(Mutex::new(Vec::new()));
 }
@@ -163,12 +189,11 @@ pub fn install_panic_hook() {
             .copied()
             .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
             .unwrap_or("panic");
-        Entry::new(
+        write_on_panic(Entry::new(
             Level::Error,
             Source::App,
             format!("Panic at {location}: {message}"),
-        )
-        .write();
+        ));
         previous(info);
     }));
 }
@@ -190,17 +215,35 @@ pub fn read_recent(dir: &Path, limit: usize) -> Vec<Entry> {
     entries.into()
 }
 
-/// Deletes every kept file and starts a fresh one.
-pub fn clear() -> io::Result<()> {
-    let Some(sink) = SINK.get() else {
-        return remove_files(&dir());
+/// Deletes every kept file under `dir` and starts a fresh one.
+pub fn clear(dir: &Path) -> io::Result<()> {
+    let Some(global) = SINK.get() else {
+        // Tests never call `init`, so clear only the folder the page asked for.
+        return remove_files(dir);
     };
-    let mut sink = sink.lock().unwrap_or_else(|error| error.into_inner());
-    match sink.as_mut() {
-        Some(sink) => sink.clear(),
-        // Logging is off, but files from before the failure may still be there.
-        None => remove_files(&dir()),
+    let mut sink = global.lock().unwrap_or_else(|error| error.into_inner());
+    // A sink pointed elsewhere (a test's temp folder) must keep writing.
+    if sink.as_ref().is_some_and(|open| open.dir != dir) {
+        return remove_files(dir);
     }
+    if let Some(open) = sink.as_mut() {
+        open.clear()?;
+    } else {
+        // Logging is off; clearing the app's own folder is the retry that reopens it.
+        remove_files(dir)?;
+        if dir != self::dir() {
+            return Ok(());
+        }
+        match Sink::open(dir) {
+            Ok(open) => *sink = Some(open),
+            Err(error) => {
+                record_failure(format!("Logging stopped: {error}"));
+                return Err(error);
+            }
+        }
+    }
+    clear_failure();
+    Ok(())
 }
 
 fn remove_files(dir: &Path) -> io::Result<()> {
@@ -238,17 +281,35 @@ fn write(mut entry: Entry) {
     entry.message = redact(&entry.message);
     if let Some(sink) = SINK.get() {
         let mut sink = sink.lock().unwrap_or_else(|error| error.into_inner());
-        let failed = match sink.as_mut() {
-            Some(sink) => sink.write(&entry).is_err(),
-            None => false,
+        let failure = match sink.as_mut() {
+            Some(sink) => sink.write(&entry).err(),
+            None => None,
         };
         // A failed write (full disk, removed folder) disables logging instead of
-        // retrying and spamming every call site.
-        if failed {
+        // retrying and spamming every call site; Clear retries the open.
+        if let Some(error) = failure {
             *sink = None;
+            record_failure(format!("Logging stopped: {error}"));
         }
     }
     broadcast(&entry);
+}
+
+/// The panic path: takes no lock it could wait on, since a panic may hold one.
+fn write_on_panic(mut entry: Entry) {
+    entry.message = redact(&entry.message);
+    if let Some(sink) = SINK.get() {
+        if let Ok(mut sink) = sink.try_lock() {
+            if let Some(sink) = sink.as_mut() {
+                let _ = sink.write(&entry);
+            }
+        }
+    }
+    if let Some(subscribers) = SUBSCRIBERS.get() {
+        if let Ok(mut subscribers) = subscribers.try_lock() {
+            broadcast_to(&mut subscribers, &entry);
+        }
+    }
 }
 
 fn broadcast(entry: &Entry) {
@@ -258,7 +319,14 @@ fn broadcast(entry: &Entry) {
     let Ok(mut subscribers) = subscribers.lock() else {
         return;
     };
+    broadcast_to(&mut subscribers, entry);
+}
+
+fn broadcast_to(subscribers: &mut Vec<SyncSender<Entry>>, entry: &Entry) {
     subscribers.retain(|subscriber| match subscriber.try_send(entry.clone()) {
+        // shortcut: a full 256-entry buffer drops the entry from this page only; it is
+        // still on disk and the page shows the newest 5,000. Raise or count the drops if
+        // a burst above ~1,000 entries/s ever appears.
         Ok(()) | Err(TrySendError::Full(_)) => true,
         Err(TrySendError::Disconnected(_)) => false,
     });
@@ -337,7 +405,11 @@ impl Sink {
         file.flush()?;
         self.bytes += line.len() as u64;
         if self.bytes >= self.limit {
-            self.rotate()?;
+            // Rotation is maintenance: the current file still takes writes, so logging
+            // continues and the next write retries.
+            if let Err(error) = self.rotate() {
+                record_failure(format!("Log rotation failed: {error}"));
+            }
         }
         Ok(())
     }
@@ -346,15 +418,26 @@ impl Sink {
         self.file = None;
         let base = self.dir.join(FILE_NAME);
         let _ = fs::remove_file(self.dir.join(format!("{FILE_NAME}.{}", KEEP_FILES - 1)));
-        for number in (1..KEEP_FILES - 1).rev() {
-            let from = self.dir.join(format!("{FILE_NAME}.{number}"));
-            let to = self.dir.join(format!("{FILE_NAME}.{}", number + 1));
-            rename_if_present(&from, &to)?;
+        let rotated = (|| {
+            for number in (1..KEEP_FILES - 1).rev() {
+                let from = self.dir.join(format!("{FILE_NAME}.{number}"));
+                let to = self.dir.join(format!("{FILE_NAME}.{}", number + 1));
+                rename_if_present(&from, &to)?;
+            }
+            rename_if_present(&base, &self.dir.join(format!("{FILE_NAME}.1")))
+        })();
+        match rotated {
+            Ok(()) => {
+                self.file = Some(File::create(&base)?);
+                self.bytes = 0;
+                Ok(())
+            }
+            Err(error) => {
+                // The current file must keep taking writes after a failed rename.
+                self.file = Some(OpenOptions::new().create(true).append(true).open(&base)?);
+                Err(error)
+            }
         }
-        rename_if_present(&base, &self.dir.join(format!("{FILE_NAME}.1")))?;
-        self.file = Some(File::create(&base)?);
-        self.bytes = 0;
-        Ok(())
     }
 
     fn clear(&mut self) -> io::Result<()> {
@@ -478,6 +561,38 @@ mod tests {
         assert!(read_recent(&dir, 10).is_empty());
         assert!(!dir.join(format!("{FILE_NAME}.1")).exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotation_failure_keeps_writing() {
+        let dir = temp_dir("rotate-failure");
+        // A directory where the first rotation step renames, so the rename fails.
+        fs::write(dir.join(format!("{FILE_NAME}.1")), "old\n").unwrap();
+        fs::create_dir_all(dir.join(format!("{FILE_NAME}.2"))).unwrap();
+
+        let mut sink = Sink::open_with_limit(&dir, 120).unwrap();
+        for number in 0..20 {
+            sink.write(&entry(&format!("entry-{number:02}"))).unwrap();
+        }
+
+        let entries = read_recent(&dir, 100);
+        assert_eq!(entries.last().unwrap().message, "entry-19");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_only_touches_the_given_dir_before_init() {
+        let dir = temp_dir("clear-given");
+        let other = temp_dir("clear-other");
+        fs::write(dir.join(FILE_NAME), "given\n").unwrap();
+        fs::write(other.join(FILE_NAME), "other\n").unwrap();
+
+        clear(&dir).unwrap();
+
+        assert!(!dir.join(FILE_NAME).exists());
+        assert!(other.join(FILE_NAME).exists());
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&other);
     }
 
     #[test]

@@ -42,3 +42,15 @@ Script text, Project names and secrets are never logged.
   events, not per-frame or per-poll work, so this is a click-time cost, not a steady one.
   `app_data_dir()` is assumed to be a local disk; a redirected or network folder may freeze
   the window. `flush` does not `fsync`, so a power loss can still drop the newest entries.
+
+## Amendment — issue #75
+
+The newest entries are read on the background executor when the page opens, not on the UI
+thread; the page shows a loading state until they arrive and starts its live tail after
+that snapshot lands. A failed rotation no longer disables logging: the current file keeps
+taking writes, rotation retries on the next write, and the first failure is recorded. A
+failure that stops logging (opening or writing the file) is recorded too and shown as a
+line on the Logs page, and Clear retries opening the file. The panic hook uses `try_lock`,
+so a panic raised while a write holds the sink cannot deadlock it. The live feed still
+drops entries when its 256-entry buffer is full; they remain on disk and the page shows
+only the newest 5,000.

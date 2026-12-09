@@ -1636,6 +1636,16 @@ impl BedubApp {
             .track_focus(&self.logs_focus)
             .child(header)
             .child(self.logs_toolbar(cx))
+            .when_some(logging::failure(), |this, failure| {
+                this.child(
+                    div()
+                        .px_4()
+                        .py_2()
+                        .text_sm()
+                        .text_color(cx.theme().warning)
+                        .child(Label::new(failure)),
+                )
+            })
             .child(body)
             .into_any_element()
     }
@@ -1821,7 +1831,7 @@ impl BedubApp {
     }
 
     fn clear_logs(&mut self, cx: &mut Context<Self>) {
-        match logging::clear() {
+        match logging::clear(&self.logs_dir) {
             Ok(()) => {
                 self.logs_entries.clear();
                 self.logs_visible.clear();
@@ -3878,9 +3888,13 @@ mod tests {
                 window.try_find("clear-logs-confirm").is_some(),
                 "Clear asks before deleting the Log"
             );
-            window.click("clear-logs-cancel", cx);
+            window.click("clear-logs-confirm", cx);
         })
         .unwrap();
+        assert!(
+            !dir.join(FILE_NAME).exists(),
+            "Clear deletes the page's folder, not the real one"
+        );
 
         cx.update_window(window, |_, window, cx| window.click("nav-back", cx))
             .unwrap();
