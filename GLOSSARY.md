@@ -14,8 +14,9 @@ _Avoid_: Home screen, start screen, dashboard, launcher
 
 **Page header**:
 The band under the title bar that names the screen and holds its controls: search, filters,
-sort, the main action and the more-actions menu. Each screen has one; the Project Browser's
-title is "Projects", the Editor's is the Project name.
+sort, the main action and the more-actions menu. Each screen has one: the Project Browser
+shows "Projects", the Editor the Project name, Settings the selected section, and Logs
+"Logs".
 _Avoid_: Page title bar, toolbar, top bar
 
 **Project name**:

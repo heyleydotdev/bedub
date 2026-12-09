@@ -45,7 +45,7 @@ const MODEL_CARD_MIN_WIDTH: f32 = 280.;
 const MODEL_GRID_MAX_COLS: u16 = 4;
 /// The grid's `gap_4`, in px; column math runs before layout applies the class.
 const GRID_GAP: f32 = 16.;
-/// The Browser's `p_6` on both sides, in px (24 each); move with the root padding.
+/// The Browser grid's `p_6` on both sides, in px (24 each); move with the grid padding.
 const GRID_PADDING: f32 = 48.;
 /// The Page header band shared by every screen.
 const HEADER_HEIGHT: f32 = 48.;
@@ -441,7 +441,7 @@ fn page_header(cx: &App) -> Div {
 }
 
 /// The Page header's identity: the page title and an optional muted count.
-fn page_identity(cx: &App, title: String, detail: Option<String>) -> AnyElement {
+fn page_identity(cx: &App, title: impl Into<SharedString>, detail: Option<String>) -> AnyElement {
     div()
         .flex()
         .items_center()
@@ -1458,7 +1458,7 @@ impl BedubApp {
             .id("browser-header")
             .child(page_identity(
                 cx,
-                "Projects".to_owned(),
+                "Projects",
                 Some(self.projects.len().to_string()),
             ))
             .child(
@@ -1548,11 +1548,10 @@ impl BedubApp {
                 .into_any_element()
         };
 
-        let header = page_header(cx).id("settings-header").child(page_identity(
-            cx,
-            section.label().to_owned(),
-            None,
-        ));
+        let header =
+            page_header(cx)
+                .id("settings-header")
+                .child(page_identity(cx, section.label(), None));
 
         div()
             .flex()
@@ -1627,7 +1626,7 @@ impl BedubApp {
 
         let header = page_header(cx)
             .id("logs-header")
-            .child(page_identity(cx, "Logs".to_owned(), Some(count)))
+            .child(page_identity(cx, "Logs", Some(count)))
             .child(page_search(
                 Input::new(&self.logs_search)
                     .id("logs-search")
@@ -1745,6 +1744,7 @@ impl BedubApp {
                 Button::new("logs-filters-reset")
                     .ghost()
                     .small()
+                    .self_start()
                     .label("Reset")
                     .on_click(cx.listener(|this, _, _, cx| this.reset_log_filters(cx))),
             );
@@ -2394,7 +2394,7 @@ impl BedubApp {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .font_weight(BODY_WEIGHT)
-            .child(page_header(cx).child(page_identity(cx, project.name.clone(), None)))
+            .child(page_header(cx).child(page_identity(cx, project.name.as_str(), None)))
             .when_some(self.error.clone(), |this, error| {
                 this.child(page_error(cx, error))
             })
@@ -2894,8 +2894,8 @@ mod tests {
     use super::{
         app_menus, bind_keys, grid_cols, has_unfinished_downloads, queue_actions, queue_tone,
         BedubApp, History, Location, MenuItem, MenuState, QueueAction, QueueTone, SettingsSection,
-        TextFieldSnapshot, CARD_MIN_WIDTH, GRID_MAX_COLS, MODEL_CARD_MIN_WIDTH,
-        MODEL_GRID_MAX_COLS,
+        TextFieldSnapshot, CARD_MIN_WIDTH, GRID_MAX_COLS, HEADER_HEIGHT, MODEL_CARD_MIN_WIDTH,
+        MODEL_GRID_MAX_COLS, SEARCH_WIDTH,
     };
     use crate::{
         downloads::{Download, DownloadState, Downloads},
@@ -2985,6 +2985,25 @@ mod tests {
             app.projects = vec![project.clone()];
         });
         (window, app, dir, project)
+    }
+
+    /// Opens the Browser with Alpha and Beta, newest updated first.
+    fn open_browser_with_two_projects(
+        cx: &mut TestAppContext,
+    ) -> (AnyWindowHandle, Entity<BedubApp>, PathBuf) {
+        let (window, app) = open_bedub(cx);
+        let dir = std::env::temp_dir().join(format!("bedub-browser-{}", now_millis()));
+        fs::create_dir_all(&dir).unwrap();
+        let store = Store::at(dir.clone());
+        let mut alpha = store.create("Alpha", &dir).unwrap();
+        alpha.updated_at = 1;
+        let mut beta = store.create("Beta", &dir).unwrap();
+        beta.updated_at = 2;
+        app.update(cx, |app, _| {
+            app.store = store;
+            app.projects = vec![alpha, beta];
+        });
+        (window, app, dir)
     }
 
     /// Opens one title-bar menu and leaves it on screen for the caller's assertions.
@@ -3941,19 +3960,10 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    async fn browser_page_header_holds_every_control_and_the_error_band(cx: &mut TestAppContext) {
-        let (window, app) = open_bedub(cx);
-        let dir = std::env::temp_dir().join(format!("bedub-browser-header-{}", now_millis()));
-        fs::create_dir_all(&dir).unwrap();
-        let store = Store::at(dir.clone());
-        let mut alpha = store.create("Alpha", &dir).unwrap();
-        alpha.updated_at = 1;
-        let mut beta = store.create("Beta", &dir).unwrap();
-        beta.updated_at = 2;
-        app.update(cx, |app, _| {
-            app.store = store;
-            app.projects = vec![alpha, beta];
-        });
+    fn browser_page_header_shows_its_title_count_search_sort_and_primary_action(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, _app, dir) = open_browser_with_two_projects(cx);
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
@@ -3990,27 +4000,46 @@ mod tests {
                 .map(|element| element.bounds().bottom().as_f32())
                 .fold(f32::NEG_INFINITY, f32::max);
             assert!(
-                bottom - top <= 48.,
+                bottom - top <= HEADER_HEIGHT,
                 "the Page header keeps its controls on one row"
             );
             assert!(
-                window.find("search").bounds().size.width <= px(480.),
+                window.find("search").bounds().size.width <= px(SEARCH_WIDTH),
                 "the search field stays capped"
-            );
-            assert!(
-                text_origin(window, "Beta") < text_origin(window, "Alpha"),
-                "Last modified puts the newest card first"
             );
         })
         .unwrap();
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn browser_sort_reorders_the_grid(cx: &mut TestAppContext) {
+        let (window, _app, dir) = open_browser_with_two_projects(cx);
+
         cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                text_origin(window, "Beta") < text_origin(window, "Alpha"),
+                "Last modified puts the newest card first"
+            );
             window.click("Name A\u{2013}Z", cx);
             window.render_frame(cx);
             assert!(
                 text_origin(window, "Alpha") < text_origin(window, "Beta"),
-                "sort reorders the grid"
+                "Name A-Z reorders the grid"
             );
+        })
+        .unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn browser_search_filters_the_grid(cx: &mut TestAppContext) {
+        let (window, _app, dir) = open_browser_with_two_projects(cx);
+
+        cx.update_window(window, |_, window, cx| {
             window.click("search", cx);
             window.input("alp", cx);
             window.render_frame(cx);
@@ -4019,9 +4048,16 @@ mod tests {
         })
         .unwrap();
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn browser_error_sits_between_the_page_header_and_the_grid(cx: &mut TestAppContext) {
+        let (window, app, dir) = open_browser_with_two_projects(cx);
         app.update(cx, |app, _| {
             app.error = Some("Could not delete the project.".to_owned());
         });
+
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             let header_bottom = window
@@ -4103,8 +4139,29 @@ mod tests {
                 drawn(window, "0 of 3 entries"),
                 "the level toggle narrows the page"
             );
-            window.click("logs-filters", cx);
+            let trigger = window.find("logs-filters");
+            assert_eq!(
+                trigger.label(),
+                Some("Filters (1)"),
+                "the trigger counts the active filter"
+            );
+            window.click("logs-filters-reset", cx);
             window.render_frame(cx);
+            assert!(
+                drawn(window, "1 of 3 entries"),
+                "Reset restores every level"
+            );
+            assert_eq!(
+                window.find("logs-filters").label(),
+                Some("Filters"),
+                "Reset clears the active count"
+            );
+            window.press("escape", cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find("log-level-0").is_none(),
+                "Escape closes the filter popover"
+            );
             window.click("logs-more-actions", cx);
             window.render_frame(cx);
             assert!(
