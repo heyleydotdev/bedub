@@ -31,17 +31,25 @@ impl AssetSource for Assets {
 #[cfg(test)]
 mod tests {
     use super::Assets;
+    use gpui_kit::assets::Assets as DefaultAssets;
     use gpui_kit::AssetSource;
 
     #[test]
     fn layers_the_funnel_over_the_default_icons() {
-        let assets = Assets;
-        assert!(assets.load("icons/funnel.svg").unwrap().is_some());
-        assert!(assets.load("icons/search.svg").unwrap().is_some());
+        let defaults = DefaultAssets.list("icons/").unwrap();
+        let paths = Assets.list("icons/").unwrap();
 
-        let paths = assets.list("icons/").unwrap();
-        assert!(paths.iter().any(|path| path == "icons/funnel.svg"));
-        assert!(paths.iter().any(|path| path == "icons/search.svg"));
-        assert!(!paths.iter().any(|path| path == "icons/funnel-plus.svg"));
+        let mut expected = defaults.clone();
+        expected.push("icons/funnel.svg".into());
+        expected.sort();
+        expected.dedup();
+        assert_eq!(paths, expected, "the extra funnel is the only addition");
+
+        for path in defaults {
+            assert!(
+                Assets.load(&path).unwrap().is_some(),
+                "{path} still loads through the layered source"
+            );
+        }
     }
 }
