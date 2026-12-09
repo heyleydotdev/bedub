@@ -2972,6 +2972,11 @@ mod tests {
             .fold(f32::INFINITY, f32::min)
     }
 
+    /// How tall a named element's contents are, so a page header can be proven one row.
+    fn row_height(window: &mut gpui_kit::Window, scope: &'static str) -> f32 {
+        bottom_of(window, scope) - top_of(window, scope)
+    }
+
     fn open_bedub(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<BedubApp>) {
         cx.update(|cx| {
             gpui_kit::init(cx);
@@ -3027,6 +3032,40 @@ mod tests {
             app.store = store;
             app.projects = vec![alpha, beta];
         });
+        (window, app, dir)
+    }
+
+    /// Opens the Logs page over three known entries in a temp folder of its own.
+    async fn open_logs_page(
+        cx: &mut TestAppContext,
+        label: &str,
+    ) -> (AnyWindowHandle, Entity<BedubApp>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("bedub-logs-page-{label}-{}", now_millis()));
+        fs::create_dir_all(&dir).unwrap();
+        let entries = [
+            LogEntry::new(LogLevel::Info, LogSource::App, "Bedub started"),
+            LogEntry::new(LogLevel::Info, LogSource::Project, "Opened project").project("42"),
+            LogEntry::new(LogLevel::Error, LogSource::Download, "Download failed").model("repo"),
+        ];
+        let mut lines = String::new();
+        for entry in &entries {
+            lines.push_str(&serde_json::to_string(entry).unwrap());
+            lines.push('\n');
+        }
+        fs::write(dir.join(FILE_NAME), lines).unwrap();
+
+        let (window, app) = open_bedub(cx);
+        app.update(cx, |app, _| app.logs_dir = dir.clone());
+
+        cx.update_window(window, |_, window, cx| {
+            open_menu(window, cx, "Help");
+            window.within("popup-menu").click(0usize, cx); // Logs
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| app.read(cx).logs_open)
+            .await;
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| !app.read(cx).logs_loading)
+            .await;
         (window, app, dir)
     }
 
@@ -4014,17 +4053,8 @@ mod tests {
                 window.within("browser-header").try_find("create").is_some(),
                 "the primary action sits in the Page header"
             );
-            let elements = window.within("browser-header").elements();
-            let top = elements
-                .iter()
-                .map(|element| element.bounds().top().as_f32())
-                .fold(f32::INFINITY, f32::min);
-            let bottom = elements
-                .iter()
-                .map(|element| element.bounds().bottom().as_f32())
-                .fold(f32::NEG_INFINITY, f32::max);
             assert!(
-                bottom - top <= HEADER_HEIGHT,
+                row_height(window, "browser-header") <= HEADER_HEIGHT,
                 "the Page header keeps its controls on one row"
             );
             assert!(
@@ -4167,33 +4197,10 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    async fn logs_page_lists_filters_and_clears_entries(cx: &mut TestAppContext) {
-        let dir = std::env::temp_dir().join(format!("bedub-logs-page-{}", now_millis()));
-        fs::create_dir_all(&dir).unwrap();
-        let entries = [
-            LogEntry::new(LogLevel::Info, LogSource::App, "Bedub started"),
-            LogEntry::new(LogLevel::Info, LogSource::Project, "Opened project").project("42"),
-            LogEntry::new(LogLevel::Error, LogSource::Download, "Download failed").model("repo"),
-        ];
-        let mut lines = String::new();
-        for entry in &entries {
-            lines.push_str(&serde_json::to_string(entry).unwrap());
-            lines.push('\n');
-        }
-        fs::write(dir.join(FILE_NAME), lines).unwrap();
-
-        let (window, app) = open_bedub(cx);
-        app.update(cx, |app, _| app.logs_dir = dir.clone());
-
-        cx.update_window(window, |_, window, cx| {
-            open_menu(window, cx, "Help");
-            window.within("popup-menu").click(0usize, cx); // Logs
-        })
-        .unwrap();
-        cx.wait_for(window, UI_TIMEOUT, |_, cx| app.read(cx).logs_open)
-            .await;
-        cx.wait_for(window, UI_TIMEOUT, |_, cx| !app.read(cx).logs_loading)
-            .await;
+    async fn logs_page_header_holds_title_count_search_filters_and_more_actions(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, _app, dir) = open_logs_page(cx, "header").await;
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
@@ -4211,17 +4218,8 @@ mod tests {
                     "{control} sits in the Page header, not a second toolbar"
                 );
             }
-            let elements = window.within("logs-header").elements();
-            let top = elements
-                .iter()
-                .map(|element| element.bounds().top().as_f32())
-                .fold(f32::INFINITY, f32::min);
-            let bottom = elements
-                .iter()
-                .map(|element| element.bounds().bottom().as_f32())
-                .fold(f32::NEG_INFINITY, f32::max);
             assert!(
-                bottom - top <= HEADER_HEIGHT,
+                row_height(window, "logs-header") <= HEADER_HEIGHT,
                 "the Logs Page header keeps its controls on one row"
             );
             assert_eq!(
@@ -4231,6 +4229,13 @@ mod tests {
             );
         })
         .unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    async fn logs_filters_apply_live_and_reset_every_level_and_source(cx: &mut TestAppContext) {
+        let (window, _app, dir) = open_logs_page(cx, "filters").await;
 
         cx.update_window(window, |_, window, cx| {
             window.click("logs-filters", cx);
@@ -4282,20 +4287,36 @@ mod tests {
                 window.try_find("logs-filters-reset").is_none(),
                 "Reset leaves with the filters"
             );
-            assert_eq!(
-                window.find("log-level-0").checked(),
-                Some(true),
-                "Reset restores the Error level"
-            );
+            for level in ["log-level-0", "log-level-1", "log-level-2"] {
+                assert_eq!(
+                    window.find(level).checked(),
+                    Some(true),
+                    "Reset restores {level}"
+                );
+            }
             assert_eq!(
                 window.find("log-source-0").checked(),
                 Some(true),
                 "Reset restores Source to All"
             );
-            window.press("escape", cx);
         })
         .unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    async fn logs_filter_popover_closes_on_escape_and_outside_click(cx: &mut TestAppContext) {
+        let (window, _app, dir) = open_logs_page(cx, "dismiss").await;
+
         cx.update_window(window, |_, window, cx| {
+            window.click("logs-filters", cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find("log-level-0").is_some(),
+                "the filter popover opens"
+            );
+            window.press("escape", cx);
             window.render_frame(cx);
             assert!(
                 window.try_find("log-level-0").is_none(),
@@ -4311,6 +4332,13 @@ mod tests {
             );
         })
         .unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    async fn logs_search_narrows_the_count_without_counting_as_a_filter(cx: &mut TestAppContext) {
+        let (window, _app, dir) = open_logs_page(cx, "search").await;
 
         cx.update_window(window, |_, window, cx| {
             window.click("logs-search", cx);
@@ -4328,9 +4356,16 @@ mod tests {
         })
         .unwrap();
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    async fn logs_error_sits_below_the_page_header(cx: &mut TestAppContext) {
+        let (window, app, dir) = open_logs_page(cx, "error").await;
         app.update(cx, |app, _| {
             app.error = Some("Could not read the log.".to_owned());
         });
+
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             let band = text_bounds(window, "Could not read the log.");
@@ -4349,6 +4384,13 @@ mod tests {
         })
         .unwrap();
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    async fn logs_overflow_menu_clears_the_entries(cx: &mut TestAppContext) {
+        let (window, app, dir) = open_logs_page(cx, "overflow").await;
+
         cx.update_window(window, |_, window, cx| {
             window.click("logs-more-actions", cx);
             window.render_frame(cx);
@@ -4356,19 +4398,11 @@ mod tests {
                 window.try_find("popup-menu").is_some(),
                 "the page's more actions open"
             );
+            let open = window.within("popup-menu").find_by_label("Open folder");
+            let clear = window.within("popup-menu").find_by_label("Clear");
             assert!(
-                window
-                    .within("popup-menu")
-                    .try_find_by_label("Open folder")
-                    .is_some(),
-                "Open folder leads the overflow menu"
-            );
-            assert!(
-                window
-                    .within("popup-menu")
-                    .try_find_by_label("Clear")
-                    .is_some(),
-                "Clear follows the separator"
+                open.bounds().top() < clear.bounds().top(),
+                "Open folder leads and Clear follows"
             );
             window.within("popup-menu").click(2usize, cx); // Open folder, separator, Clear
         })
@@ -4390,11 +4424,6 @@ mod tests {
             cx.update(|cx| app.read(cx).logs_entries.is_empty()),
             "the page's entry list is empty after Clear"
         );
-
-        cx.update_window(window, |_, window, cx| window.click("nav-back", cx))
-            .unwrap();
-        cx.wait_for(window, UI_TIMEOUT, |_, cx| !app.read(cx).logs_open)
-            .await;
 
         let _ = fs::remove_dir_all(&dir);
     }
