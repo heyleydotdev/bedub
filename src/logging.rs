@@ -150,26 +150,45 @@ pub fn failure() -> Option<String> {
 }
 
 fn record_failure(reason: String) {
-    if let Some(failure) = FAILURE.get() {
-        if let Ok(mut failure) = failure.lock() {
-            failure.get_or_insert(reason);
-        }
+    record(reason, false);
+}
+
+/// A stop replaces an earlier degraded reason: it says entries are no longer saved.
+fn record_stop(reason: String) {
+    record(reason, true);
+}
+
+fn record(reason: String, stop: bool) {
+    let Some(failure) = FAILURE.get() else {
+        return;
+    };
+    let Ok(mut failure) = failure.lock() else {
+        return;
+    };
+    if stop || failure.is_none() {
+        *failure = Some(reason);
     }
 }
 
 fn clear_failure() {
-    if let Some(failure) = FAILURE.get() {
-        if let Ok(mut failure) = failure.lock() {
-            *failure = None;
-        }
-    }
+    let Some(failure) = FAILURE.get() else {
+        return;
+    };
+    let Ok(mut failure) = failure.lock() else {
+        return;
+    };
+    *failure = None;
+}
+
+fn stopped(error: &io::Error) -> String {
+    format!("Logging stopped: {error}")
 }
 
 /// Opens the Log for appending; safe to call once at startup.
 pub fn init() {
     let _ = FAILURE.set(Mutex::new(None));
     let sink = Sink::open(&dir())
-        .map_err(|error| record_failure(format!("Logging stopped: {error}")))
+        .map_err(|error| record_stop(stopped(&error)))
         .ok();
     let _ = SINK.set(Mutex::new(sink));
     let _ = SUBSCRIBERS.set(Mutex::new(Vec::new()));
@@ -237,7 +256,7 @@ pub fn clear(dir: &Path) -> io::Result<()> {
         match Sink::open(dir) {
             Ok(open) => *sink = Some(open),
             Err(error) => {
-                record_failure(format!("Logging stopped: {error}"));
+                record_stop(stopped(&error));
                 return Err(error);
             }
         }
@@ -289,7 +308,7 @@ fn write(mut entry: Entry) {
         // retrying and spamming every call site; Clear retries the open.
         if let Some(error) = failure {
             *sink = None;
-            record_failure(format!("Logging stopped: {error}"));
+            record_stop(stopped(&error));
         }
     }
     broadcast(&entry);

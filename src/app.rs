@@ -1604,14 +1604,14 @@ impl BedubApp {
             ));
 
         let body = if self.logs_loading {
-            Self::logs_empty(cx, "Loading log\u{2026}")
+            Self::logs_empty_state(cx, "Loading log\u{2026}")
         } else if self.logs_visible.is_empty() {
             let empty = if self.logs_entries.is_empty() {
                 "No log entries yet."
             } else {
                 "No entries match these filters."
             };
-            Self::logs_empty(cx, empty)
+            Self::logs_empty_state(cx, empty)
         } else {
             let sizes: Rc<Vec<Size<Pixels>>> = Rc::new(
                 (0..self.logs_visible.len())
@@ -1642,7 +1642,7 @@ impl BedubApp {
                         .px_4()
                         .py_2()
                         .text_sm()
-                        .text_color(cx.theme().warning)
+                        .text_color(cx.theme().danger)
                         .child(Label::new(failure)),
                 )
             })
@@ -1650,7 +1650,7 @@ impl BedubApp {
             .into_any_element()
     }
 
-    fn logs_empty(cx: &App, text: &str) -> AnyElement {
+    fn logs_empty_state(cx: &App, text: &str) -> AnyElement {
         div()
             .flex_1()
             .flex()
@@ -1833,10 +1833,14 @@ impl BedubApp {
     fn clear_logs(&mut self, cx: &mut Context<Self>) {
         match logging::clear(&self.logs_dir) {
             Ok(()) => {
+                // A snapshot still loading must not repaint entries Clear just deleted.
+                self.logs_generation += 1;
+                self.logs_loading = false;
                 self.logs_entries.clear();
                 self.logs_visible.clear();
                 self.error = None;
                 LogEntry::new(LogLevel::Info, LogSource::App, "Cleared logs").write();
+                self.start_logs_tail(cx);
             }
             Err(error) => {
                 self.error = Some(format!("Could not clear the log: {error}"));
