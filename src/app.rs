@@ -1744,6 +1744,7 @@ impl BedubApp {
 
         let footer = div()
             .id("logs-filters-footer")
+            .test_support()
             .flex()
             .items_center()
             .justify_end()
@@ -2971,7 +2972,7 @@ mod tests {
     use gpui_kit::px;
     use gpui_kit::size;
     use gpui_kit::{
-        test::{ClickOptions, TestAppContextExt as _, TestWindowExt as _},
+        test::{ClickOptions, ElementSnapshot, TestAppContextExt as _, TestWindowExt as _},
         AnyWindowHandle, AppContext as _, Entity, MouseButton, NavigationDirection, TestAppContext,
         WindowOptions,
     };
@@ -3020,6 +3021,19 @@ mod tests {
             .iter()
             .map(|element| element.bounds().bottom().as_f32())
             .fold(f32::NEG_INFINITY, f32::max)
+    }
+
+    /// The filters popover's footer band, found by id inside the popover scope.
+    fn logs_filters_footer(window: &mut gpui_kit::Window) -> ElementSnapshot {
+        window
+            .within("logs-filters-popover")
+            .elements()
+            .into_iter()
+            .find(|element| {
+                element.path().last()
+                    == Some(&gpui_kit::ElementId::Name("logs-filters-footer".into()))
+            })
+            .expect("the filters popover paints its footer band")
     }
 
     /// The highest edge of a named element, so a body can be placed below a header.
@@ -4386,21 +4400,9 @@ mod tests {
     async fn logs_filters_apply_live_and_reset_every_level_and_source(cx: &mut TestAppContext) {
         let (window, _app, dir) = open_logs_page(cx, "filters").await;
 
-        let mut resting_reset_top = None;
         cx.update_window(window, |_, window, cx| {
             window.click("logs-filters", cx);
             window.render_frame(cx);
-            let reset = window
-                .within("logs-filters-footer")
-                .find("logs-filters-reset");
-            assert!(
-                reset
-                    .path()
-                    .iter()
-                    .any(|id| format!("{id:?}").contains("logs-filters-popover")),
-                "the footer band is drawn inside the filters popover"
-            );
-            resting_reset_top = Some(reset.bounds().top());
             assert_eq!(
                 window.find("logs-filters-reset").disabled(),
                 Some(true),
@@ -4414,15 +4416,6 @@ mod tests {
             assert!(
                 drawn(window, "2 of 3 entries"),
                 "the level toggle narrows the page live"
-            );
-            assert_eq!(
-                window
-                    .within("logs-filters-footer")
-                    .find("logs-filters-reset")
-                    .bounds()
-                    .top(),
-                resting_reset_top.unwrap(),
-                "the popover keeps its height when the first filter is applied"
             );
             assert_eq!(
                 window.find("logs-filters").label(),
@@ -4448,29 +4441,11 @@ mod tests {
                 Some("Filters (2)"),
                 "the trigger counts the level and the source"
             );
-            assert_eq!(
-                window
-                    .within("logs-filters-footer")
-                    .find("logs-filters-reset")
-                    .bounds()
-                    .top(),
-                resting_reset_top.unwrap(),
-                "the popover keeps its height with both families active"
-            );
             window.click("logs-filters-reset", cx);
             window.render_frame(cx);
             assert!(
                 drawn(window, "3 entries"),
                 "Reset restores every level and Source to All"
-            );
-            assert_eq!(
-                window
-                    .within("logs-filters-footer")
-                    .find("logs-filters-reset")
-                    .bounds()
-                    .top(),
-                resting_reset_top.unwrap(),
-                "the popover keeps its height after Reset"
             );
             assert_eq!(
                 window.find("logs-filters").label(),
@@ -4493,6 +4468,51 @@ mod tests {
                 window.find("log-source-0").checked(),
                 Some(true),
                 "Reset restores Source to All"
+            );
+        })
+        .unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    async fn logs_filters_footer_band_stays_put_as_filters_change(cx: &mut TestAppContext) {
+        let (window, _app, dir) = open_logs_page(cx, "filters-footer").await;
+
+        cx.update_window(window, |_, window, cx| {
+            window.click("logs-filters", cx);
+            window.render_frame(cx);
+
+            let footer = logs_filters_footer(window);
+            assert_eq!(
+                footer.bounds().bottom().as_f32(),
+                bottom_of(window, "logs-filters-popover"),
+                "the bled footer band reaches the popover's bottom edge"
+            );
+            let reset_top = window.find("logs-filters-reset").bounds().top().as_f32();
+
+            window.click("log-level-0", cx); // Error off
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("logs-filters-reset").bounds().top().as_f32(),
+                reset_top,
+                "the panel keeps its height when the first filter is applied"
+            );
+
+            window.click("log-source-1", cx); // App
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("logs-filters-reset").bounds().top().as_f32(),
+                reset_top,
+                "the panel keeps its height with both families active"
+            );
+
+            window.click("logs-filters-reset", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("logs-filters-reset").bounds().top().as_f32(),
+                reset_top,
+                "the panel keeps its height after Reset"
             );
         })
         .unwrap();
