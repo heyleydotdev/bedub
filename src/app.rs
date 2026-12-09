@@ -3899,6 +3899,10 @@ mod tests {
             !dir.join(FILE_NAME).exists(),
             "Clear deletes the page's folder, not the real one"
         );
+        assert!(
+            cx.update(|cx| app.read(cx).logs_entries.is_empty()),
+            "the page's entry list is empty after Clear"
+        );
 
         cx.update_window(window, |_, window, cx| window.click("nav-back", cx))
             .unwrap();

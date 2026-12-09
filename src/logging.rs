@@ -579,6 +579,9 @@ mod tests {
         sink.clear().unwrap();
         assert!(read_recent(&dir, 10).is_empty());
         assert!(!dir.join(format!("{FILE_NAME}.1")).exists());
+        // Clear leaves a fresh, writable Log behind.
+        sink.write(&entry("after clear")).unwrap();
+        assert_eq!(read_recent(&dir, 10).last().unwrap().message, "after clear");
         let _ = fs::remove_dir_all(&dir);
     }
 
