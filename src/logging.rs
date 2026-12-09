@@ -24,6 +24,7 @@ const KEEP_FILES: usize = 3;
 pub const RECENT_LIMIT: usize = 5_000;
 pub(crate) const FILE_NAME: &str = "bedub.jsonl";
 
+/// How serious an entry is; the Logs page filters on it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Level {
@@ -33,6 +34,7 @@ pub enum Level {
 }
 
 impl Level {
+    /// The spaced label the Logs page shows.
     pub fn label(self) -> &'static str {
         match self {
             Self::Error => "Error",
@@ -51,6 +53,7 @@ impl Level {
     }
 }
 
+/// The part of Bedub an entry came from.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Source {
@@ -60,6 +63,7 @@ pub enum Source {
 }
 
 impl Source {
+    /// The label the Logs page shows.
     pub fn label(self) -> &'static str {
         match self {
             Self::App => "App",
@@ -69,20 +73,25 @@ impl Source {
     }
 }
 
-/// One recorded event. `project` and `model` carry ids, never names or Script text.
+/// One recorded event. Ids, never names or Script text, may be attached.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Entry {
+    /// Milliseconds since the Unix epoch.
     pub time: i64,
     pub level: Level,
     pub source: Source,
+    /// Redacted of the home folder when written.
     pub message: String,
+    /// The Project id, when the event belongs to one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    /// The Model repo id, when the event belongs to one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
 }
 
 impl Entry {
+    /// Builds an entry stamped with the current time.
     pub fn new(level: Level, source: Source, message: impl Into<String>) -> Self {
         Self {
             time: crate::project::now_millis() as i64,
@@ -94,11 +103,13 @@ impl Entry {
         }
     }
 
+    /// Attaches the Project id the event belongs to.
     pub fn project(mut self, id: impl Into<String>) -> Self {
         self.project = Some(id.into());
         self
     }
 
+    /// Attaches the Model repo id the event belongs to.
     pub fn model(mut self, repo: impl Into<String>) -> Self {
         self.model = Some(repo.into());
         self
@@ -117,6 +128,7 @@ impl Entry {
                 .is_some_and(|model| model.to_lowercase().contains(query))
     }
 
+    /// Writes the entry to the Log and any open Logs page.
     pub fn write(self) {
         write(self);
     }
@@ -179,13 +191,24 @@ pub fn read_recent(dir: &Path, limit: usize) -> Vec<Entry> {
 }
 
 /// Deletes every kept file and starts a fresh one.
-pub fn clear() {
-    if let Some(sink) = SINK.get() {
-        let mut sink = sink.lock().unwrap_or_else(|error| error.into_inner());
-        if let Some(sink) = sink.as_mut() {
-            let _ = sink.clear();
-        }
+pub fn clear() -> io::Result<()> {
+    let Some(sink) = SINK.get() else {
+        return remove_files(&dir());
+    };
+    let mut sink = sink.lock().unwrap_or_else(|error| error.into_inner());
+    match sink.as_mut() {
+        Some(sink) => sink.clear(),
+        // Logging is off, but files from before the failure may still be there.
+        None => remove_files(&dir()),
     }
+}
+
+fn remove_files(dir: &Path) -> io::Result<()> {
+    remove_if_present(&dir.join(FILE_NAME))?;
+    for number in 1..KEEP_FILES {
+        remove_if_present(&dir.join(format!("{FILE_NAME}.{number}")))?;
+    }
+    Ok(())
 }
 
 /// Reveals a Log folder in the platform file manager.
@@ -336,13 +359,11 @@ impl Sink {
 
     fn clear(&mut self) -> io::Result<()> {
         self.file = None;
-        remove_if_present(&self.dir.join(FILE_NAME))?;
-        for number in 1..KEEP_FILES {
-            remove_if_present(&self.dir.join(format!("{FILE_NAME}.{number}")))?;
-        }
+        let removed = remove_files(&self.dir);
+        // Reopen even after a failed delete, so logging keeps working.
         self.file = Some(File::create(self.dir.join(FILE_NAME))?);
         self.bytes = 0;
-        Ok(())
+        removed
     }
 }
 

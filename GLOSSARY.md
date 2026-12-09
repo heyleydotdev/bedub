@@ -105,7 +105,7 @@ _Avoid_: Menu bar, application menu, top menu, dropdown
 **Menu availability**:
 Whether a Title-bar menu item can act right now. File items follow the open Project; Edit
 items follow the focused field's editability, selection and text, captured when the trigger
-was pressed; Settings, Exit and About are always available. An unavailable item stays
+was pressed; Settings, Logs, Exit and About are always available. An unavailable item stays
 visible but disabled.
 _Avoid_: Enabled state, menu state, greyed state
 

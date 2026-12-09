@@ -182,14 +182,13 @@ impl Downloads {
             return;
         }
         self.restarts[index] = false;
+        log(Level::Info, index, "Cancelled download");
         if let Some(worker) = self.workers[index].as_ref() {
             // The engine removes the files once the stopping worker reports back.
             worker.control.cancel();
             self.mark_removing(index);
-            log(Level::Info, index, "Cancelled download");
             return;
         }
-        log(Level::Info, index, "Cancelled download");
         self.remove(index, model);
     }
 

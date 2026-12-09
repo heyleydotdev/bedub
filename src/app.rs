@@ -1561,6 +1561,9 @@ impl BedubApp {
                     .text_color(cx.theme().muted_foreground),
             )
             .child(div().flex_1())
+            .when_some(self.error.clone(), |this, error| {
+                this.child(Label::new(error).text_sm().text_color(cx.theme().danger))
+            })
             .child(
                 Button::new("logs-open-folder")
                     .label("Open folder")
@@ -1643,11 +1646,12 @@ impl BedubApp {
     fn level_toggles(&self, cx: &mut Context<Self>) -> AnyElement {
         let app = cx.entity();
         let mut group = div().flex().items_center().gap_1();
-        for (index, label) in ["Error", "Warn", "Info"].into_iter().enumerate() {
+        for level in [LogLevel::Error, LogLevel::Warn, LogLevel::Info] {
+            let index = level.index();
             let app = app.clone();
             group = group.child(
                 Toggle::new(format!("log-level-{index}"))
-                    .label(label)
+                    .label(level.label())
                     .small()
                     .checked(self.logs_levels[index])
                     .on_click(move |checked, _, cx| {
@@ -1782,10 +1786,17 @@ impl BedubApp {
     }
 
     fn clear_logs(&mut self, cx: &mut Context<Self>) {
-        logging::clear();
-        self.logs_entries.clear();
-        self.logs_visible.clear();
-        LogEntry::new(LogLevel::Info, LogSource::App, "Cleared logs").write();
+        match logging::clear() {
+            Ok(()) => {
+                self.logs_entries.clear();
+                self.logs_visible.clear();
+                self.error = None;
+                LogEntry::new(LogLevel::Info, LogSource::App, "Cleared logs").write();
+            }
+            Err(error) => {
+                self.error = Some(format!("Could not clear the log: {error}"));
+            }
+        }
         cx.notify();
     }
 
