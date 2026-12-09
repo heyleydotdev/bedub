@@ -19,11 +19,12 @@ use gpui_kit::component::{
     menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
     popover::Popover,
     progress::{Progress, ProgressCircle},
+    scroll::Scrollbar,
     separator::Separator,
     sidebar::{Sidebar, SidebarMenu, SidebarMenuItem},
     tag::Tag,
     v_virtual_list, ActiveTheme as _, Disableable as _, GlobalState, Icon, Selectable as _,
-    Sizable as _, TitleBar, WindowExt as _, TITLE_BAR_HEIGHT,
+    Sizable as _, TitleBar, VirtualListScrollHandle, WindowExt as _, TITLE_BAR_HEIGHT,
 };
 use gpui_kit::{prelude::*, *};
 
@@ -544,6 +545,8 @@ pub struct BedubApp {
     logs_loading: bool,
     /// Indices into `logs_entries` that pass the filters, newest first.
     logs_visible: Vec<usize>,
+    /// Kept across renders; a fresh handle per frame resets the list to the top.
+    logs_scroll: VirtualListScrollHandle,
     logs_sub: Option<Receiver<LogEntry>>,
     /// Bumped when the page closes, so its tail task stops.
     logs_generation: u64,
@@ -643,6 +646,7 @@ impl BedubApp {
             logs_entries: Vec::new(),
             logs_loading: false,
             logs_visible: Vec::new(),
+            logs_scroll: VirtualListScrollHandle::new(),
             logs_sub: None,
             logs_generation: 0,
             history: History::new(),
@@ -916,6 +920,7 @@ impl BedubApp {
         self.logs_sub = Some(logging::subscribe());
         self.logs_entries.clear();
         self.logs_visible.clear();
+        self.logs_scroll.set_offset(point(px(0.), px(0.)));
         self.logs_loading = true;
         self.logs_generation += 1;
         let generation = self.logs_generation;
@@ -1689,8 +1694,19 @@ impl BedubApp {
                 "logs-list",
                 sizes,
                 move |this, range, _, cx| range.filter_map(|ix| this.log_row(ix, cx)).collect(),
-            );
-            div().flex_1().min_h(px(0.)).child(list).into_any_element()
+            )
+            .track_scroll(&self.logs_scroll);
+            div()
+                .relative()
+                .flex_1()
+                .min_h(px(0.))
+                .child(list)
+                .child(
+                    Scrollbar::vertical(&self.logs_scroll)
+                        .id("logs-scrollbar")
+                        .viewport_from_layout(),
+                )
+                .into_any_element()
         };
 
         div()
@@ -1929,10 +1945,13 @@ impl BedubApp {
                 .w_full()
                 .h(px(LOG_ROW_HEIGHT))
                 .px_4()
+                .border_b_1()
+                .border_color(cx.theme().border)
                 .text_sm()
                 .child(
                     Label::new(time)
                         .w(px(120.))
+                        .font_family(STATUS_FONT)
                         .text_color(cx.theme().muted_foreground)
                         .whitespace_nowrap(),
                 )
@@ -4768,6 +4787,43 @@ mod tests {
         assert!(
             cx.update(|cx| app.read(cx).logs_entries.is_empty()),
             "the page's entry list is empty after Clear"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    async fn logs_list_keeps_its_scroll_on_redraw(cx: &mut TestAppContext) {
+        let (window, app, dir) = open_logs_page(cx, "scroll").await;
+        cx.simulate_window_resize(window, size(px(1024.), px(700.)));
+        app.update(cx, |app, _| {
+            app.logs_entries = (0..200)
+                .map(|n| LogEntry::new(LogLevel::Info, LogSource::App, format!("line {n}")))
+                .collect();
+            app.refilter_logs();
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        let handle = cx.read(|cx| app.read(cx).logs_scroll.clone());
+        assert!(
+            handle.max_offset().y > px(0.),
+            "the list drives the page's scroll handle"
+        );
+
+        app.update(cx, |app, _| {
+            app.logs_scroll.set_offset(point(px(0.), px(-112.)));
+        });
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        assert_eq!(
+            cx.read(|cx| app.read(cx).logs_scroll.offset().y),
+            px(-112.),
+            "a redraw keeps the scrolled position"
         );
 
         let _ = fs::remove_dir_all(&dir);
