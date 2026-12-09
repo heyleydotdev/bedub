@@ -6,7 +6,7 @@ use gpui_kit::base::input::{InputBaseState, InputContextMenuCapabilities, InputM
 use gpui_kit::component::{
     button::{
         Button, ButtonCustomVariant, ButtonGroup, ButtonRounded, ButtonVariants as _,
-        DropdownButton, Toggle,
+        DropdownButton,
     },
     dialog::DialogFooter,
     form::{Field, Form},
@@ -49,10 +49,14 @@ const GRID_GAP: f32 = 16.;
 const GRID_PADDING: f32 = 48.;
 /// The Page header band shared by every screen.
 const HEADER_HEIGHT: f32 = 48.;
+/// Each side of the Page header. Equal and fixed, so the search between them is centred.
+const HEADER_SIDE_WIDTH: f32 = 360.;
 /// The Page header's search field; the middle zone centres it and never exceeds this.
 const SEARCH_WIDTH: f32 = 480.;
 /// The Page header's filters popover.
-const FILTERS_WIDTH: f32 = 280.;
+const FILTERS_WIDTH: f32 = 300.;
+/// The popover surface's inner padding; the footer band bleeds by this much.
+const POPOVER_PADDING: f32 = 12.;
 /// One Logs page row; uniform so the list can virtualize without measuring.
 const LOG_ROW_HEIGHT: f32 = 28.;
 /// The Settings page's section sidebar; the content column takes the rest.
@@ -446,15 +450,39 @@ fn page_identity(cx: &App, title: impl Into<SharedString>, detail: Option<String
         .flex()
         .items_center()
         .gap_3()
-        .child(Label::new(title).text_base().font_weight(HEADING_WEIGHT))
+        .flex_none()
+        .w(px(HEADER_SIDE_WIDTH))
+        .min_w(px(0.))
+        .overflow_hidden()
+        .child(
+            Label::new(title)
+                .text_base()
+                .font_weight(HEADING_WEIGHT)
+                .min_w(px(0.))
+                .text_ellipsis(),
+        )
         .when_some(detail, |this, detail| {
             this.child(
                 Label::new(detail)
+                    .flex_none()
                     .text_sm()
                     .text_color(cx.theme().muted_foreground),
             )
         })
         .into_any_element()
+}
+
+/// The Page header's controls, flush to the end edge in the same fixed width as the
+/// identity zone so the search stays centred.
+fn page_actions(children: impl IntoIterator<Item = AnyElement>) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_3()
+        .flex_none()
+        .w(px(HEADER_SIDE_WIDTH))
+        .justify_end()
+        .children(children)
 }
 
 /// The Page header's middle: the search field, centred and capped so the bar keeps shape.
@@ -1473,8 +1501,10 @@ impl BedubApp {
                 // The dialog overlays the Browser, so only blur our own field.
                 .on_mouse_down_out(cx.listener(|this, _, window, cx| this.blur_search(window, cx))),
             )
-            .child(self.sort_group(cx))
-            .child(create);
+            .child(page_actions([
+                self.sort_group(cx).into_any_element(),
+                create.into_any_element(),
+            ]));
 
         let mut grid = div().grid().grid_cols(cols).gap_4();
         if visible.is_empty() {
@@ -1633,8 +1663,10 @@ impl BedubApp {
                     .bg(cx.theme().muted)
                     .prefix(Icon::new(IconName::Search).text_color(cx.theme().muted_foreground)),
             ))
-            .child(self.logs_filters(cx))
-            .child(self.logs_more_actions(cx));
+            .child(page_actions([
+                self.logs_filters(cx),
+                self.logs_more_actions(cx),
+            ]));
 
         let body = if self.logs_loading {
             Self::logs_empty_state(cx, "Loading log\u{2026}")
@@ -1709,11 +1741,32 @@ impl BedubApp {
             .selected(active > 0)
             .tooltip("Filters");
 
-        let mut panel = div()
+        let footer = div()
+            .flex()
+            .items_center()
+            .justify_end()
+            .mx(px(-POPOVER_PADDING))
+            .mb(px(-POPOVER_PADDING))
+            .rounded_b(cx.theme().radius)
+            .bg(cx.theme().secondary)
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .px_4()
+            .py_3()
+            .child(
+                Button::new("logs-filters-reset")
+                    .outline()
+                    .label("Reset")
+                    .disabled(active == 0)
+                    .on_click(cx.listener(|this, _, _, cx| this.reset_log_filters(cx))),
+            );
+
+        let panel = div()
             .flex()
             .flex_col()
             .gap_3()
             .w_full()
+            .border_1()
             .child(
                 div()
                     .flex()
@@ -1737,18 +1790,8 @@ impl BedubApp {
                             .text_color(cx.theme().muted_foreground),
                     )
                     .child(self.source_toggles(cx)),
-            );
-
-        if active > 0 {
-            panel = panel.child(
-                Button::new("logs-filters-reset")
-                    .ghost()
-                    .small()
-                    .self_start()
-                    .label("Reset")
-                    .on_click(cx.listener(|this, _, _, cx| this.reset_log_filters(cx))),
-            );
-        }
+            )
+            .child(footer);
 
         Popover::new("logs-filters-popover")
             .anchor(Anchor::TopRight)
@@ -1766,7 +1809,8 @@ impl BedubApp {
             .icon(IconName::Ellipsis)
             .tooltip("More actions")
             .accessibility_label("More actions")
-            .dropdown_menu(move |menu, _, _| {
+            // The trigger is the last control on the bar, so the menu grows leftwards.
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
                 let open = app.clone();
                 let clear = app.clone();
                 menu.min_w(px(180.))
@@ -1787,32 +1831,40 @@ impl BedubApp {
             .into_any_element()
     }
 
-    fn level_toggles(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn level_toggles(&self, cx: &mut Context<Self>) -> ButtonGroup {
         let app = cx.entity();
-        let mut group = div().flex().flex_wrap().items_center().gap_1();
+        let mut group = ButtonGroup::new("log-levels")
+            .multiple(true)
+            .w_full()
+            .bg(cx.theme().muted)
+            .rounded(cx.theme().radius);
         for level in [LogLevel::Error, LogLevel::Warn, LogLevel::Info] {
             let index = level.index();
             let app = app.clone();
             group = group.child(
-                Toggle::new(format!("log-level-{index}"))
+                Button::new(format!("log-level-{index}"))
                     .label(level.label())
-                    .small()
-                    .checked(self.logs_levels[index])
-                    .on_click(move |checked, _, cx| {
+                    .ghost()
+                    .flex_1()
+                    .selected(self.logs_levels[index])
+                    .on_click(move |_, _, cx| {
                         app.update(cx, |this, cx| {
-                            this.logs_levels[index] = *checked;
+                            this.logs_levels[index] = !this.logs_levels[index];
                             this.refilter_logs();
                             cx.notify();
                         });
                     }),
             );
         }
-        group.into_any_element()
+        group
     }
 
-    fn source_toggles(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn source_toggles(&self, cx: &mut Context<Self>) -> ButtonGroup {
         let app = cx.entity();
-        let mut group = div().flex().flex_wrap().items_center().gap_1();
+        let mut group = ButtonGroup::new("log-sources")
+            .w_full()
+            .bg(cx.theme().muted)
+            .rounded(cx.theme().radius);
         for (index, (source, label)) in [
             (None, "All"),
             (Some(LogSource::App), "App"),
@@ -1824,10 +1876,11 @@ impl BedubApp {
         {
             let app = app.clone();
             group = group.child(
-                Toggle::new(format!("log-source-{index}"))
+                Button::new(format!("log-source-{index}"))
                     .label(label)
-                    .small()
-                    .checked(self.logs_source == source)
+                    .ghost()
+                    .flex_1()
+                    .selected(self.logs_source == source)
                     .on_click(move |_, _, cx| {
                         app.update(cx, |this, cx| {
                             this.logs_source = source;
@@ -1837,7 +1890,7 @@ impl BedubApp {
                     }),
             );
         }
-        group.into_any_element()
+        group
     }
 
     fn log_row(&self, index: usize, cx: &App) -> Option<AnyElement> {
@@ -2898,8 +2951,8 @@ mod tests {
     use super::{
         app_menus, bind_keys, grid_cols, has_unfinished_downloads, queue_actions, queue_tone,
         BedubApp, History, Location, MenuItem, MenuState, QueueAction, QueueTone, SettingsSection,
-        TextFieldSnapshot, CARD_MIN_WIDTH, GRID_MAX_COLS, HEADER_HEIGHT, MODEL_CARD_MIN_WIDTH,
-        MODEL_GRID_MAX_COLS, SEARCH_WIDTH,
+        TextFieldSnapshot, CARD_MIN_WIDTH, GRID_MAX_COLS, HEADER_HEIGHT, HEADER_SIDE_WIDTH,
+        MODEL_CARD_MIN_WIDTH, MODEL_GRID_MAX_COLS, SEARCH_WIDTH,
     };
     use crate::{
         downloads::{Download, DownloadState, Downloads},
@@ -2910,6 +2963,7 @@ mod tests {
     use gpui_kit::base::test_support;
     use gpui_kit::point;
     use gpui_kit::px;
+    use gpui_kit::size;
     use gpui_kit::{
         test::{ClickOptions, TestAppContextExt as _, TestWindowExt as _},
         AnyWindowHandle, AppContext as _, Entity, MouseButton, NavigationDirection, TestAppContext,
@@ -4068,6 +4122,43 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn page_header_centres_search_between_equal_fixed_sides(cx: &mut TestAppContext) {
+        let (window, _app, dir) = open_browser_with_two_projects(cx);
+
+        for width in [1024., 1280., 1600.] {
+            cx.simulate_window_resize(window, size(px(width), px(700.)));
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                let centre = |bounds: gpui_kit::Bounds<gpui_kit::Pixels>| {
+                    bounds.origin.x.as_f32() + bounds.size.width.as_f32() / 2.
+                };
+                let search = window.within("browser-header").find("search").bounds();
+                assert!(
+                    (centre(search) - window.viewport_size().width.as_f32() / 2.).abs() < 1.,
+                    "search sits at the centre of the Page header at {width}px"
+                );
+                let sort = window
+                    .within("browser-header")
+                    .find_by_label("Last modified")
+                    .bounds();
+                let create = window.within("browser-header").find("create").bounds();
+                assert!(
+                    sort.left() >= search.right()
+                        && create.right() <= window.viewport_size().width - px(15.),
+                    "sort and the primary action fit the controls zone without overlapping search"
+                );
+                assert!(
+                    row_height(window, "browser-header") <= HEADER_HEIGHT,
+                    "the Page header keeps its controls on one row"
+                );
+            })
+            .unwrap();
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
     fn browser_sort_reorders_the_grid(cx: &mut TestAppContext) {
         let (window, _app, dir) = open_browser_with_two_projects(cx);
 
@@ -4169,6 +4260,45 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn editor_page_header_truncates_a_long_project_name_on_one_row(cx: &mut TestAppContext) {
+        let (window, app) = open_bedub(cx);
+        let dir = std::env::temp_dir().join(format!("bedub-editor-long-name-{}", now_millis()));
+        fs::create_dir_all(&dir).unwrap();
+        let store = Store::at(dir.clone());
+        let name = "A Project name far too long to fit inside the Page header identity zone";
+        let project = store.create(name, &dir).unwrap();
+        app.update(cx, |app, _| {
+            app.store = store;
+            app.projects = vec![project.clone()];
+        });
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+        })
+        .unwrap();
+        cx.simulate_window_resize(window, size(px(1024.), px(700.)));
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let title = text_bounds(window, name);
+            assert!(
+                (title.left().as_f32() - 16.).abs() <= 2.,
+                "the title starts at the identity zone's edge, not after other controls"
+            );
+            assert!(
+                title.size.width.as_f32() <= HEADER_SIDE_WIDTH,
+                "a long title truncates inside the identity zone"
+            );
+            assert!(
+                row_height(window, "editor-header") <= HEADER_HEIGHT,
+                "the Page header never wraps onto a second row"
+            );
+        })
+        .unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
     fn editor_error_sits_below_the_page_header(cx: &mut TestAppContext) {
         let (window, app, dir, project) = open_bedub_with_project(cx, "editor-error");
         cx.update_window(window, |_, window, cx| {
@@ -4201,6 +4331,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         let (window, _app, dir) = open_logs_page(cx, "header").await;
+        cx.simulate_window_resize(window, size(px(1024.), px(700.)));
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
@@ -4213,9 +4344,17 @@ mod tests {
                 "the Page header counts every entry"
             );
             for control in ["logs-search", "logs-filters", "logs-more-actions"] {
+                let bounds = window
+                    .within("logs-header")
+                    .try_find(control)
+                    .unwrap_or_else(|| {
+                        panic!("{control} sits in the Page header, not a second toolbar")
+                    })
+                    .bounds();
                 assert!(
-                    window.within("logs-header").try_find(control).is_some(),
-                    "{control} sits in the Page header, not a second toolbar"
+                    bounds.left() >= px(15.)
+                        && bounds.right() <= window.viewport_size().width - px(15.),
+                    "{control} stays fully visible at the 1024px minimum"
                 );
             }
             assert!(
@@ -4240,9 +4379,10 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.click("logs-filters", cx);
             window.render_frame(cx);
-            assert!(
-                window.try_find("logs-filters-reset").is_none(),
-                "Reset appears only while filters are active"
+            assert_eq!(
+                window.find("logs-filters-reset").disabled(),
+                Some(true),
+                "Reset sits in the footer, disabled while no filter is active"
             );
             window.click("log-level-0", cx); // Error off
         })
@@ -4257,6 +4397,11 @@ mod tests {
                 window.find("logs-filters").label(),
                 Some("Filters (1)"),
                 "the trigger counts the active filter"
+            );
+            assert_ne!(
+                window.find("logs-filters-reset").disabled(),
+                Some(true),
+                "Reset enables once a filter is active"
             );
             window.click("log-source-1", cx); // App
         })
@@ -4283,9 +4428,10 @@ mod tests {
                 Some("Filters"),
                 "Reset clears the active count"
             );
-            assert!(
-                window.try_find("logs-filters-reset").is_none(),
-                "Reset leaves with the filters"
+            assert_eq!(
+                window.find("logs-filters-reset").disabled(),
+                Some(true),
+                "Reset returns to disabled when nothing is active"
             );
             for level in ["log-level-0", "log-level-1", "log-level-2"] {
                 assert_eq!(

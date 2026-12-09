@@ -1,4 +1,5 @@
 mod app;
+mod assets;
 mod downloads;
 mod logging;
 mod models;

@@ -21,10 +21,13 @@ wraps and never stacks a second toolbar underneath.
 Order, left to right:
 
 1. **Page title** — `text_base` / `HEADING_WEIGHT`, flush left. A muted `text_sm` count or
-   status may follow it (`Projects 12`, `Logs 340 of 900 entries`).
+   status may follow it (`Projects 12`, `Logs 340 of 900 entries`). The identity zone is a
+   fixed 360px (`HEADER_SIDE_WIDTH`); a long title truncates with an ellipsis rather than
+   push the bar out of shape.
 2. **Search** — only where the page lists something searchable. It takes the middle: a
    `flex_1` zone, `px_6` on both sides, with the field stretched to at most 480px and
-   centred. This zone gives up space first.
+   centred. The identity and controls zones are equal and fixed, so the field sits at the
+   centre of the bar on every screen.
 3. **Filters** — see the rule below.
 4. **Sort** — when ordering is offered, one compact control beside the filters.
 5. **Main action** — the single `.primary()` button on the bar, or none.
@@ -32,19 +35,24 @@ Order, left to right:
    actions", or none. Every non-primary action lives in it: items first, a separator, then
    destructive items styled `.danger()`.
 
-A slot the page has no use for is omitted, not disabled or emptied. Controls use the default
-(medium) size so the bar reads as one row.
+Filters, sort, the main action and more actions share the right-hand controls zone: a fixed
+360px, flush to the end edge, with the same equal width as the identity. A slot the page has
+no use for is omitted, not disabled or emptied. Controls use the default (medium) size so the
+bar reads as one row.
 
 ### Filters
 
-Show filters inline when they fit as one compact control family: a single segmented group,
-one row of toggles, or one dropdown — at most four items, no labels of their own, and the bar
-still fits at the window's 1024px minimum. Sort is not a filter: it always has a value.
+Show filters inline only when the whole family fits the 360px controls zone at the window's
+1024px minimum: one segmented button group in the sort group's style, with a single or
+multiple selection. No loose toggles, no labels of their own.
 
-Anything else goes into a popover: one `funnel` icon button labelled `Filters`, which reads
-`Filters (N)` and is `.selected()` when N filters are off their defaults. The panel is one
-column of sections, each with a muted `text_sm` heading; changes apply live, Esc or an
-outside click closes, and a `Reset` text button appears only while something is active.
+When the family does not fit — or there are more than one family, as on Logs — it goes into a
+popover: one `funnel` icon button labelled `Filters`, which reads `Filters (N)` and is
+`.selected()` when N filters are off their defaults. Each family is its own section with a
+muted `text_sm` heading, in one column. Changes apply live, Esc or an outside click closes.
+The popover carries a footer band like a dialog: `secondary` background, a top border, bled to
+the surface's edges, with a `Reset` outline button on the end edge. Reset is disabled while
+nothing is active.
 
 ### Errors
 
@@ -145,6 +153,6 @@ A `.primary()` button paints from the `button_primary` tokens, not from `primary
 
 - GPUI Kit's 17 semantic tokens: https://gpui-kit.com/shell/styling.md#colours
 - `surface` is `popover`; `destructive` is `danger`; the rest match the Rust fields.
-- Icons and assets: https://gpui-kit.com/docs/assets.md — `src/main.rs` registers the default
-  `Assets` (101 icons). Add catalog icons with `icon_assets!` or app files with `rust-embed`;
-  never copy SVGs into the tree.
+- Icons and assets: https://gpui-kit.com/docs/assets.md — `src/assets.rs` layers the catalog
+  icons Bedub needs (currently `Funnel`) over the default `Assets` with `icon_assets!`; never
+  copy SVGs into the tree.

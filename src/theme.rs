@@ -21,7 +21,7 @@ fn apply(theme: &mut Theme) {
     theme.foreground = color("neutral-200");
     theme.muted_foreground = color("neutral-400");
     theme.border = color("#ffffff0d");
-    theme.muted = color("neutral-800");
+    theme.muted = color("#292929");
     theme.accent = color("neutral-700");
     theme.secondary = color("#1f1f1f"); // 850
     theme.secondary_active = color("#404040");
@@ -81,7 +81,7 @@ mod tests {
         assert_color(theme.muted_foreground, "#a3a3a3");
         assert_color(theme.border, "#ffffff0d");
         assert_eq!(theme.border.a, 13. / 255.);
-        assert_color(theme.muted, "#262626");
+        assert_color(theme.muted, "#292929");
         assert_color(theme.accent, "#404040");
         assert_color(theme.secondary, "#1f1f1f");
         assert_color(theme.secondary_active, "#404040");
