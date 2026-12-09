@@ -27,3 +27,21 @@ impl AssetSource for Assets {
         Ok(paths)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Assets;
+    use gpui_kit::AssetSource;
+
+    #[test]
+    fn layers_the_funnel_over_the_default_icons() {
+        let assets = Assets;
+        assert!(assets.load("icons/funnel.svg").unwrap().is_some());
+        assert!(assets.load("icons/search.svg").unwrap().is_some());
+
+        let paths = assets.list("icons/").unwrap();
+        assert!(paths.iter().any(|path| path == "icons/funnel.svg"));
+        assert!(paths.iter().any(|path| path == "icons/search.svg"));
+        assert!(!paths.iter().any(|path| path == "icons/funnel-plus.svg"));
+    }
+}
