@@ -155,6 +155,6 @@ A `.primary()` button paints from the `button_primary` tokens, not from `primary
 - GPUI Kit's 17 semantic tokens: https://gpui-kit.com/shell/styling.md#colours
 - `surface` is `popover`; `destructive` is `danger`; the rest match the Rust fields.
 - Icons and assets: https://gpui-kit.com/docs/assets.md — `src/assets.rs` layers the catalog
-  icons Bedub needs (currently `Funnel`) over the default `Assets` with `icon_assets!`; only
-  the named icons are bundled, the full catalogue is never registered; never copy SVGs into
-  the tree.
+  icons Bedub needs (currently `Funnel`) over the default `Assets` with `icon_assets!`; both
+  loading and listing fall back to the kit's default bundle, so only the named icons are
+  bundled and the full catalogue is never registered; never copy SVGs into the tree.
