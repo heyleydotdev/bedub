@@ -180,7 +180,7 @@ fn clear_failure() {
     *failure = None;
 }
 
-fn stopped(error: &io::Error) -> String {
+fn stopped_message(error: &io::Error) -> String {
     format!("Logging stopped: {error}")
 }
 
@@ -188,7 +188,7 @@ fn stopped(error: &io::Error) -> String {
 pub fn init() {
     let _ = FAILURE.set(Mutex::new(None));
     let sink = Sink::open(&dir())
-        .map_err(|error| record_stop(stopped(&error)))
+        .map_err(|error| record_stop(stopped_message(&error)))
         .ok();
     let _ = SINK.set(Mutex::new(sink));
     let _ = SUBSCRIBERS.set(Mutex::new(Vec::new()));
@@ -241,28 +241,44 @@ pub fn clear(dir: &Path) -> io::Result<()> {
         return remove_files(dir);
     };
     let mut sink = global.lock().unwrap_or_else(|error| error.into_inner());
-    // A sink pointed elsewhere (a test's temp folder) must keep writing.
-    if sink.as_ref().is_some_and(|open| open.dir != dir) {
-        return remove_files(dir);
+    if clear_sink(&mut sink, dir)? {
+        clear_failure();
     }
-    if let Some(open) = sink.as_mut() {
-        open.clear()?;
-    } else {
-        // Logging is off; clearing the app's own folder is the retry that reopens it.
-        remove_files(dir)?;
-        if dir != self::dir() {
-            return Ok(());
+    Ok(())
+}
+
+/// Clears `dir`, touching the live sink only when it belongs to that folder.
+/// Returns whether the live Log was cleared or reopened, so the caller knows a
+/// failure reason no longer applies.
+fn clear_sink(sink: &mut Option<Sink>, dir: &Path) -> io::Result<bool> {
+    match sink {
+        // A sink pointed elsewhere (a test's temp folder) must keep writing.
+        Some(open) if open.dir != dir => {
+            remove_files(dir)?;
+            Ok(false)
         }
-        match Sink::open(dir) {
-            Ok(open) => *sink = Some(open),
-            Err(error) => {
-                record_stop(stopped(&error));
-                return Err(error);
+        Some(open) => {
+            open.clear()?;
+            Ok(true)
+        }
+        None => {
+            // Logging is off; clearing the app's own folder is the retry that reopens it.
+            remove_files(dir)?;
+            if dir != self::dir() {
+                return Ok(false);
+            }
+            match Sink::open(dir) {
+                Ok(open) => {
+                    *sink = Some(open);
+                    Ok(true)
+                }
+                Err(error) => {
+                    record_stop(stopped_message(&error));
+                    Err(error)
+                }
             }
         }
     }
-    clear_failure();
-    Ok(())
 }
 
 fn remove_files(dir: &Path) -> io::Result<()> {
@@ -308,7 +324,7 @@ fn write(mut entry: Entry) {
         // retrying and spamming every call site; Clear retries the open.
         if let Some(error) = failure {
             *sink = None;
-            record_stop(stopped(&error));
+            record_stop(stopped_message(&error));
         }
     }
     broadcast(&entry);
@@ -600,6 +616,31 @@ mod tests {
         let entries = read_recent(&dir, 100);
         assert_eq!(entries.last().unwrap().message, "entry-19");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_leaves_a_sink_in_another_folder_writing() {
+        let live = temp_dir("clear-live");
+        let page = temp_dir("clear-page");
+        let mut sink = Some(Sink::open(&live).unwrap());
+        sink.as_mut()
+            .unwrap()
+            .write(&entry("before clear"))
+            .unwrap();
+        fs::write(page.join(FILE_NAME), "page\n").unwrap();
+
+        assert!(!clear_sink(&mut sink, &page).unwrap());
+
+        let mut live_sink = sink.unwrap();
+        live_sink.write(&entry("after clear")).unwrap();
+        let messages = read_recent(&live, 10)
+            .into_iter()
+            .map(|entry| entry.message)
+            .collect::<Vec<_>>();
+        assert_eq!(messages, ["before clear", "after clear"]);
+        assert!(!page.join(FILE_NAME).exists());
+        let _ = fs::remove_dir_all(&live);
+        let _ = fs::remove_dir_all(&page);
     }
 
     #[test]

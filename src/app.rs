@@ -1833,13 +1833,16 @@ impl BedubApp {
     fn clear_logs(&mut self, cx: &mut Context<Self>) {
         match logging::clear(&self.logs_dir) {
             Ok(()) => {
-                // A snapshot still loading must not repaint entries Clear just deleted.
-                self.logs_generation += 1;
+                // A snapshot still loading must not repaint entries Clear just deleted;
+                // the restarted tail bumps the generation before that load can resume.
                 self.logs_loading = false;
                 self.logs_entries.clear();
                 self.logs_visible.clear();
                 self.error = None;
                 LogEntry::new(LogLevel::Info, LogSource::App, "Cleared logs").write();
+                // Drop entries the feed buffered before Clear, so the restarted tail
+                // cannot repaint them.
+                self.logs_sub = Some(logging::subscribe());
                 self.start_logs_tail(cx);
             }
             Err(error) => {
@@ -3832,7 +3835,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    async fn logs_page_lists_entries_and_filters_them(cx: &mut TestAppContext) {
+    async fn logs_page_lists_filters_and_clears_entries(cx: &mut TestAppContext) {
         let dir = std::env::temp_dir().join(format!("bedub-logs-page-{}", now_millis()));
         fs::create_dir_all(&dir).unwrap();
         let entries = [
