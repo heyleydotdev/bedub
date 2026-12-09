@@ -137,7 +137,14 @@ impl Entry {
 static SINK: OnceLock<Mutex<Option<Sink>>> = OnceLock::new();
 static SUBSCRIBERS: OnceLock<Mutex<Vec<SyncSender<Entry>>>> = OnceLock::new();
 /// The first reason logging stopped or degraded, shown on the Logs page.
-static FAILURE: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+static FAILURE: OnceLock<Mutex<Option<Failure>>> = OnceLock::new();
+
+/// Why logging is degraded or stopped, and which of the two it is.
+struct Failure {
+    reason: String,
+    /// Once entries are no longer saved, a stop outranks an earlier rotation warning.
+    stopped: bool,
+}
 
 /// The folder holding the Log files.
 pub fn dir() -> PathBuf {
@@ -146,7 +153,15 @@ pub fn dir() -> PathBuf {
 
 /// Why logging stopped or degraded, until a Clear recovers it.
 pub fn failure() -> Option<String> {
-    FAILURE.get()?.lock().ok()?.clone()
+    failure_slot()
+        .lock()
+        .ok()?
+        .as_ref()
+        .map(|failure| failure.reason.clone())
+}
+
+fn failure_slot() -> &'static Mutex<Option<Failure>> {
+    FAILURE.get_or_init(|| Mutex::new(None))
 }
 
 fn record_failure(reason: String) {
@@ -158,23 +173,21 @@ fn record_stop(reason: String) {
     record(reason, true);
 }
 
-fn record(reason: String, stop: bool) {
-    let Some(failure) = FAILURE.get() else {
+fn record(reason: String, stopped: bool) {
+    let Ok(mut failure) = failure_slot().lock() else {
         return;
     };
-    let Ok(mut failure) = failure.lock() else {
-        return;
-    };
-    if stop || failure.is_none() {
-        *failure = Some(reason);
+    match failure.as_mut() {
+        // The first stop is the one worth showing; a later stop cannot say more.
+        Some(existing) if existing.stopped => {}
+        Some(existing) if stopped => *existing = Failure { reason, stopped },
+        Some(_) => {}
+        None => *failure = Some(Failure { reason, stopped }),
     }
 }
 
 fn clear_failure() {
-    let Some(failure) = FAILURE.get() else {
-        return;
-    };
-    let Ok(mut failure) = failure.lock() else {
+    let Ok(mut failure) = failure_slot().lock() else {
         return;
     };
     *failure = None;
@@ -186,7 +199,7 @@ fn stopped_message(error: &io::Error) -> String {
 
 /// Opens the Log for appending; safe to call once at startup.
 pub fn init() {
-    let _ = FAILURE.set(Mutex::new(None));
+    clear_failure();
     let sink = Sink::open(&dir())
         .map_err(|error| record_stop(stopped_message(&error)))
         .ok();
@@ -234,7 +247,8 @@ pub fn read_recent(dir: &Path, limit: usize) -> Vec<Entry> {
     entries.into()
 }
 
-/// Deletes every kept file under `dir` and starts a fresh one.
+/// Deletes every kept file under `dir`, and starts a fresh one when the live Log
+/// belongs to that folder or is stopped with `dir` as its folder.
 pub fn clear(dir: &Path) -> io::Result<()> {
     let Some(global) = SINK.get() else {
         // Tests never call `init`, so clear only the folder the page asked for.
@@ -263,13 +277,17 @@ fn clear_sink(sink: &mut Option<Sink>, dir: &Path) -> io::Result<bool> {
         }
         None => {
             // Logging is off; clearing the app's own folder is the retry that reopens it.
-            remove_files(dir)?;
+            let removed = remove_files(dir);
             if dir != self::dir() {
+                removed?;
                 return Ok(false);
             }
             match Sink::open(dir) {
                 Ok(open) => {
                     *sink = Some(open);
+                    // The warning is about logging, so it goes even if a delete failed.
+                    clear_failure();
+                    removed?;
                     Ok(true)
                 }
                 Err(error) => {
@@ -336,7 +354,8 @@ fn write_on_panic(mut entry: Entry) {
     if let Some(sink) = SINK.get() {
         if let Ok(mut sink) = sink.try_lock() {
             if let Some(sink) = sink.as_mut() {
-                let _ = sink.write(&entry);
+                // A failed panic write must not replace the panic being reported.
+                let _ = sink.write_line(&entry);
             }
         }
     }
@@ -416,10 +435,7 @@ impl Sink {
 
     fn open_with_limit(dir: &Path, limit: u64) -> io::Result<Self> {
         fs::create_dir_all(dir)?;
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(dir.join(FILE_NAME))?;
+        let file = append_file(dir)?;
         let bytes = file.metadata()?.len();
         Ok(Self {
             dir: dir.to_owned(),
@@ -429,7 +445,9 @@ impl Sink {
         })
     }
 
-    fn write(&mut self, entry: &Entry) -> io::Result<()> {
+    /// Appends one line. The panic path calls this directly so it skips rotation,
+    /// which can take the blocking failure lock a panic may have interrupted.
+    fn write_line(&mut self, entry: &Entry) -> io::Result<()> {
         let mut line = serde_json::to_vec(entry).map_err(io::Error::other)?;
         line.push(b'\n');
         let file = self
@@ -439,10 +457,19 @@ impl Sink {
         file.write_all(&line)?;
         file.flush()?;
         self.bytes += line.len() as u64;
+        Ok(())
+    }
+
+    fn write(&mut self, entry: &Entry) -> io::Result<()> {
+        self.write_line(entry)?;
         if self.bytes >= self.limit {
             // Rotation is maintenance: the current file still takes writes, so logging
-            // continues and the next write retries.
+            // continues and the next write retries. A rotation that leaves no file open
+            // has stopped logging, so report it as a write failure instead.
             if let Err(error) = self.rotate() {
+                if self.file.is_none() {
+                    return Err(error);
+                }
                 record_failure(format!("Log rotation failed: {error}"));
             }
         }
@@ -469,7 +496,7 @@ impl Sink {
             }
             Err(error) => {
                 // The current file must keep taking writes after a failed rename.
-                self.file = Some(OpenOptions::new().create(true).append(true).open(&base)?);
+                self.file = Some(append_file(&self.dir)?);
                 Err(error)
             }
         }
@@ -483,6 +510,13 @@ impl Sink {
         self.bytes = 0;
         removed
     }
+}
+
+fn append_file(dir: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join(FILE_NAME))
 }
 
 fn rename_if_present(from: &Path, to: &Path) -> io::Result<()> {
@@ -615,6 +649,11 @@ mod tests {
 
         let entries = read_recent(&dir, 100);
         assert_eq!(entries.last().unwrap().message, "entry-19");
+        assert!(
+            failure().is_some_and(|failure| failure.starts_with("Log rotation failed:")),
+            "the failed rotation is remembered"
+        );
+        clear_failure();
         let _ = fs::remove_dir_all(&dir);
     }
 

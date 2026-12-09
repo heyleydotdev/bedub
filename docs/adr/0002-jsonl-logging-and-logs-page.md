@@ -50,8 +50,9 @@ thread; the page shows a loading state until they arrive and starts its live tai
 that snapshot lands. A failed rotation no longer disables logging: the current file keeps
 taking writes, rotation retries on the next write, and the first rotation failure is recorded.
 A failure that stops logging (opening or writing the file) is recorded too, replacing a
-rotation warning since it means entries are no longer saved; it is shown as a line on the
-Logs page, and Clear retries opening the file. The panic hook uses `try_lock`,
-so a panic raised while a write holds the sink cannot deadlock it. The live feed still
+rotation warning since it means entries are no longer saved, and only the first stop is
+kept; it is shown as a line on the Logs page, and Clear retries opening the file. The panic
+hook takes only non-blocking locks and appends without rotating, so a panic raised while a
+write holds the sink cannot wait on it or on the failure record. The live feed still
 drops entries when its 256-entry buffer is full; they remain on disk and the page shows
 only the newest 5,000.
