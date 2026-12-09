@@ -2394,7 +2394,11 @@ impl BedubApp {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .font_weight(BODY_WEIGHT)
-            .child(page_header(cx).child(page_identity(cx, project.name.as_str(), None)))
+            .child(page_header(cx).id("editor-header").child(page_identity(
+                cx,
+                project.name.as_str(),
+                None,
+            )))
             .when_some(self.error.clone(), |this, error| {
                 this.child(page_error(cx, error))
             })
@@ -4077,6 +4081,44 @@ mod tests {
             );
             assert!(
                 !drawn_under(window, "browser-header", "Could not delete the project."),
+                "the error stays out of the Page header"
+            );
+        })
+        .unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn editor_page_header_shows_the_project_name_above_its_error_band(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "editor-header");
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+        })
+        .unwrap();
+        app.update(cx, |app, _| {
+            app.error = Some("Could not save the project.".to_owned());
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                drawn_under(window, "editor-header", "Test Project"),
+                "the Editor Page header names the Project"
+            );
+            let header_bottom = window
+                .within("editor-header")
+                .elements()
+                .iter()
+                .map(|element| element.bounds().bottom().as_f32())
+                .fold(f32::NEG_INFINITY, f32::max);
+            let band = text_bounds(window, "Could not save the project.");
+            assert!(
+                band.top().as_f32() >= header_bottom,
+                "the error band sits below the Page header"
+            );
+            assert!(
+                !drawn_under(window, "editor-header", "Could not save the project."),
                 "the error stays out of the Page header"
             );
         })
