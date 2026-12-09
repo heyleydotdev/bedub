@@ -467,6 +467,8 @@ pub struct BedubApp {
     logs_source: Option<LogSource>,
     /// The newest entries loaded from disk, capped at `RECENT_LIMIT`.
     logs_entries: Vec<LogEntry>,
+    /// The page is waiting for the initial read of the Log files.
+    logs_loading: bool,
     /// Indices into `logs_entries` that pass the filters, newest first.
     logs_visible: Vec<usize>,
     logs_sub: Option<Receiver<LogEntry>>,
@@ -566,6 +568,7 @@ impl BedubApp {
             logs_levels: [true; 3],
             logs_source: None,
             logs_entries: Vec::new(),
+            logs_loading: false,
             logs_visible: Vec::new(),
             logs_sub: None,
             logs_generation: 0,
@@ -837,9 +840,32 @@ impl BedubApp {
         self.error = None;
         // Subscribe before reading, so an entry written during the read still reaches the page.
         self.logs_sub = Some(logging::subscribe());
-        self.logs_entries = logging::read_recent(&self.logs_dir, logging::RECENT_LIMIT);
-        self.refilter_logs();
-        self.start_logs_tail(cx);
+        self.logs_entries.clear();
+        self.logs_visible.clear();
+        self.logs_loading = true;
+        self.logs_generation += 1;
+        let generation = self.logs_generation;
+        let dir = self.logs_dir.clone();
+        cx.spawn(async move |this, cx| {
+            // Reading every kept file can be megabytes, so it never blocks the UI thread.
+            let entries = cx
+                .background_executor()
+                .spawn(async move { logging::read_recent(&dir, logging::RECENT_LIMIT) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.logs_generation != generation {
+                    return;
+                }
+                // shortcut: an entry written while the read scanned its file can show in
+                // both this snapshot and the feed; the two only overlap during a load.
+                this.logs_entries = entries;
+                this.logs_loading = false;
+                this.refilter_logs();
+                // Start the feed after the snapshot lands, so it appends behind it.
+                this.start_logs_tail(cx);
+            });
+        })
+        .detach();
         window.focus(&self.logs_focus, cx);
         cx.notify();
     }
@@ -847,9 +873,10 @@ impl BedubApp {
     fn close_logs(&mut self) {
         if self.logs_open {
             self.logs_open = false;
-            // The running tail task sees the new generation and stops.
+            // The running load or tail task sees the new generation and stops.
             self.logs_generation += 1;
             self.logs_sub = None;
+            self.logs_loading = false;
             self.logs_entries.clear();
             self.logs_visible.clear();
         }
@@ -1574,23 +1601,15 @@ impl BedubApp {
                 cx.listener(|this, _, window, cx| this.open_clear_logs_dialog(window, cx)),
             ));
 
-        let body = if self.logs_visible.is_empty() {
+        let body = if self.logs_loading {
+            Self::logs_empty(cx, "Loading log\u{2026}")
+        } else if self.logs_visible.is_empty() {
             let empty = if self.logs_entries.is_empty() {
                 "No log entries yet."
             } else {
                 "No entries match these filters."
             };
-            div()
-                .flex_1()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    Label::new(empty)
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground),
-                )
-                .into_any_element()
+            Self::logs_empty(cx, empty)
         } else {
             let sizes: Rc<Vec<Size<Pixels>>> = Rc::new(
                 (0..self.logs_visible.len())
@@ -1616,6 +1635,20 @@ impl BedubApp {
             .child(header)
             .child(self.logs_toolbar(cx))
             .child(body)
+            .into_any_element()
+    }
+
+    fn logs_empty(cx: &App, text: &str) -> AnyElement {
+        div()
+            .flex_1()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                Label::new(text)
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground),
+            )
             .into_any_element()
     }
 
@@ -3807,6 +3840,8 @@ mod tests {
         })
         .unwrap();
         cx.wait_for(window, UI_TIMEOUT, |_, cx| app.read(cx).logs_open)
+            .await;
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| !app.read(cx).logs_loading)
             .await;
 
         cx.update_window(window, |_, window, cx| {
