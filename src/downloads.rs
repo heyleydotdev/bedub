@@ -517,10 +517,12 @@ fn fetch(
     if have > 0 {
         request = request.set("Range", &format!("bytes={have}-"));
     }
-    let response = request.call().map_err(http_error)?;
+    let response = request
+        .call()
+        .map_err(|error| http_error(file.name, &url, error))?;
     let status = response.status();
     if status != 200 && status != 206 {
-        return Err(Stop::Failed(format!("The server returned HTTP {status}.")));
+        return Err(http_status(status, &url));
     }
 
     let append = status == 206 && have > 0;
@@ -543,7 +545,10 @@ fn fetch(
             Err(error) => {
                 // A pause cannot interrupt a blocking read, so it must win over the timeout.
                 control.check()?;
-                return Err(Stop::Failed(format!("The download stopped: {error}")));
+                return Err(Stop::Failed(format!(
+                    "The connection failed while downloading {}: {error}",
+                    file.name
+                )));
             }
         };
         if read == 0 {
@@ -551,18 +556,24 @@ fn fetch(
         }
         // A pause stops the worker; the next attempt re-requests the rest with Range.
         control.check()?;
-        out.write_all(&chunk[..read])
-            .map_err(|error| Stop::Failed(format!("Could not write to disk: {error}")))?;
+        out.write_all(&chunk[..read]).map_err(|error| {
+            Stop::Failed(format!("Could not write {} to disk: {error}", file.name))
+        })?;
         have += read as u64;
         if have > file.bytes {
-            return Err(Stop::Failed(
-                "The server sent more data than the Model file should hold.".to_owned(),
-            ));
+            return Err(Stop::Failed(format!(
+                "The server sent more data than {} should hold.",
+                file.name
+            )));
         }
         progress.fetch_max(done + have, Ordering::Relaxed);
     }
-    out.sync_all()
-        .map_err(|error| Stop::Failed(format!("Could not finish writing to disk: {error}")))
+    out.sync_all().map_err(|error| {
+        Stop::Failed(format!(
+            "Could not finish writing {} to disk: {error}",
+            file.name
+        ))
+    })
 }
 
 /// Checks the completed part and moves it into place.
@@ -574,7 +585,8 @@ fn finish_file(file: &ModelFile, part: &Path, path: &Path) -> Result<(), Stop> {
         )));
     }
     if let Some(expected) = file.sha256 {
-        let actual = sha256(part).map_err(Stop::Failed)?;
+        let actual = sha256(part)
+            .map_err(|error| Stop::Failed(format!("Could not verify {}: {error}", file.name)))?;
         if actual != expected {
             return Err(match fs::remove_file(part) {
                 Ok(()) => Stop::Failed(format!(
@@ -606,11 +618,17 @@ fn sha256(path: &Path) -> Result<String, String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-fn http_error(error: ureq::Error) -> Stop {
-    Stop::Failed(match error {
-        ureq::Error::Status(code, _) => format!("The server returned HTTP {code}."),
-        ureq::Error::Transport(error) => format!("The connection failed: {error}"),
-    })
+fn http_status(code: u16, url: &str) -> Stop {
+    Stop::Failed(format!("The server returned HTTP {code} for {url}."))
+}
+
+fn http_error(file: &str, url: &str, error: ureq::Error) -> Stop {
+    match error {
+        ureq::Error::Status(code, _) => http_status(code, url),
+        ureq::Error::Transport(error) => Stop::Failed(format!(
+            "The connection failed while downloading {file}: {error}"
+        )),
+    }
 }
 
 fn forget(root: &Path, model: &Model) -> Result<(), String> {
@@ -668,6 +686,27 @@ mod tests {
         requests: usize,
     ) -> (String, JoinHandle<Vec<String>>) {
         serve_with(files, requests, false)
+    }
+
+    /// Answers the first request with a bare HTTP error status.
+    fn serve_status(code: u16) -> (String, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let handle = thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let _ = read_request(&stream);
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 {code} Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+        });
+        (base, handle)
     }
 
     /// Reads one HTTP request and returns the requested file name and its Range.
@@ -1083,6 +1122,173 @@ mod tests {
         assert!(!root.join("test/repo/voice.pth").exists());
         assert!(!root.join("test/repo/voice.pth.part").exists());
         let _ = server.join();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_short_config_or_romanizer_fails_instead_of_finishing() {
+        for name in ["voice_config.json", "romanizer.py"] {
+            let model = test_model(vec![ModelFile {
+                name,
+                bytes: 10,
+                sha256: None,
+            }]);
+            let (base_url, server) = serve(vec![(name, b"four".to_vec())], 1);
+            let root = temp_root(name);
+
+            let outcome = finish(&model, &base_url, &root);
+
+            let Finish::Failed(error) = outcome else {
+                panic!("a short {name} fails the download");
+            };
+            assert!(error.contains(name), "{error}");
+            assert!(
+                !root.join("test/repo").join(name).exists(),
+                "a short {name} is never renamed into place"
+            );
+            server.join().unwrap();
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn a_stale_final_file_of_the_wrong_size_is_downloaded_again() {
+        let weights = b"the weight bytes".to_vec();
+        let model = test_model(vec![ModelFile {
+            name: "voice.pth",
+            bytes: weights.len() as u64,
+            sha256: Some(checksum(&weights)),
+        }]);
+        let (base_url, server) = serve(vec![("voice.pth", weights.clone())], 1);
+        let root = temp_root("stale-final");
+        let dir = root.join("test/repo");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("voice.pth"), b"stale").unwrap();
+
+        let outcome = finish(&model, &base_url, &root);
+
+        assert!(matches!(outcome, Finish::Done));
+        assert_eq!(fs::read(dir.join("voice.pth")).unwrap(), weights);
+        assert_eq!(server.join().unwrap(), [""]);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_non_2xx_response_fails_and_names_the_status_and_url() {
+        let model = test_model(vec![ModelFile {
+            name: "voice.pth",
+            bytes: 4,
+            sha256: None,
+        }]);
+        let (base_url, server) = serve_status(404);
+        let root = temp_root("http-status");
+
+        let outcome = finish(&model, &base_url, &root);
+
+        let Finish::Failed(error) = outcome else {
+            panic!("a non-2xx response fails the download");
+        };
+        assert!(error.contains("404"), "{error}");
+        assert!(error.contains("voice.pth"), "{error}");
+        assert!(!root.join("test/repo/voice.pth").exists());
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_response_larger_than_the_expected_file_fails() {
+        let expected = b"four".to_vec();
+        let model = test_model(vec![ModelFile {
+            name: "voice.pth",
+            bytes: expected.len() as u64,
+            sha256: Some(checksum(&expected)),
+        }]);
+        let (base_url, server) = serve(vec![("voice.pth", b"far too many bytes".to_vec())], 1);
+        let root = temp_root("oversized-response");
+
+        let outcome = finish(&model, &base_url, &root);
+
+        let Finish::Failed(error) = outcome else {
+            panic!("an oversized response fails the download");
+        };
+        assert!(error.contains("more data"), "{error}");
+        assert!(error.contains("voice.pth"), "{error}");
+        assert!(!root.join("test/repo/voice.pth").exists());
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_disk_write_failure_fails_and_names_the_file() {
+        let weights = b"the weight bytes".to_vec();
+        let model = test_model(vec![ModelFile {
+            name: "voice.pth",
+            bytes: weights.len() as u64,
+            sha256: Some(checksum(&weights)),
+        }]);
+        let (base_url, server) = serve(vec![("voice.pth", weights)], 1);
+        let root = temp_root("disk-write");
+        let dir = root.join("test/repo");
+        // A folder where the part file belongs makes the write fail.
+        fs::create_dir_all(dir.join("voice.pth.part")).unwrap();
+
+        let outcome = finish(&model, &base_url, &root);
+
+        let Finish::Failed(error) = outcome else {
+            panic!("a disk write failure fails the download");
+        };
+        assert!(error.contains("Could not write"), "{error}");
+        assert!(error.contains("voice.pth.part"), "{error}");
+        assert!(!dir.join("voice.pth").exists());
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_failure_that_arrives_while_paused_surfaces_as_failed() {
+        let root = temp_root("paused-failure");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let (requested, request_seen) = mpsc::channel::<()>();
+        let (release, released) = mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            // Hold the response so the failure lands after Pause has taken effect.
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = read_request(&stream);
+            requested.send(()).unwrap();
+            released.recv().unwrap();
+            stream
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+        });
+
+        let mut downloads = Downloads::at(root.clone(), &base_url);
+        downloads.start(0);
+        request_seen.recv().unwrap();
+        downloads.pause(0);
+        assert_eq!(downloads[0].state, DownloadState::Paused);
+        release.send(()).unwrap();
+
+        for _ in 0..5_000 {
+            if !downloads.poll() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        assert_eq!(downloads[0].state, DownloadState::Failed);
+        assert!(downloads[0]
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("404"));
+        // The card cannot silently return to Paused once the transfer is dead.
+        downloads.resume(0);
+        assert_eq!(downloads[0].state, DownloadState::Failed);
+
+        server.join().unwrap();
         let _ = fs::remove_dir_all(root);
     }
 
