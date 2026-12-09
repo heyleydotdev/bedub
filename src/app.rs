@@ -4197,7 +4197,122 @@ mod tests {
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
-            assert!(drawn(window, "3 entries"), "the page counts every entry");
+            assert!(
+                drawn_under(window, "logs-header", "Logs"),
+                "the Page header names the screen"
+            );
+            assert!(
+                drawn_under(window, "logs-header", "3 entries"),
+                "the Page header counts every entry"
+            );
+            for control in ["logs-search", "logs-filters", "logs-more-actions"] {
+                assert!(
+                    window.within("logs-header").try_find(control).is_some(),
+                    "{control} sits in the Page header, not a second toolbar"
+                );
+            }
+            let elements = window.within("logs-header").elements();
+            let top = elements
+                .iter()
+                .map(|element| element.bounds().top().as_f32())
+                .fold(f32::INFINITY, f32::min);
+            let bottom = elements
+                .iter()
+                .map(|element| element.bounds().bottom().as_f32())
+                .fold(f32::NEG_INFINITY, f32::max);
+            assert!(
+                bottom - top <= HEADER_HEIGHT,
+                "the Logs Page header keeps its controls on one row"
+            );
+            assert_eq!(
+                window.find("logs-filters").label(),
+                Some("Filters"),
+                "the trigger counts no filters yet"
+            );
+        })
+        .unwrap();
+
+        cx.update_window(window, |_, window, cx| {
+            window.click("logs-filters", cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find("logs-filters-reset").is_none(),
+                "Reset appears only while filters are active"
+            );
+            window.click("log-level-0", cx); // Error off
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                drawn(window, "2 of 3 entries"),
+                "the level toggle narrows the page live"
+            );
+            assert_eq!(
+                window.find("logs-filters").label(),
+                Some("Filters (1)"),
+                "the trigger counts the active filter"
+            );
+            window.click("log-source-1", cx); // App
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                drawn(window, "1 of 3 entries"),
+                "the source toggle narrows the page live"
+            );
+            assert_eq!(
+                window.find("logs-filters").label(),
+                Some("Filters (2)"),
+                "the trigger counts the level and the source"
+            );
+            window.click("logs-filters-reset", cx);
+            window.render_frame(cx);
+            assert!(
+                drawn(window, "3 entries"),
+                "Reset restores every level and Source to All"
+            );
+            assert_eq!(
+                window.find("logs-filters").label(),
+                Some("Filters"),
+                "Reset clears the active count"
+            );
+            assert!(
+                window.try_find("logs-filters-reset").is_none(),
+                "Reset leaves with the filters"
+            );
+            assert_eq!(
+                window.find("log-level-0").checked(),
+                Some(true),
+                "Reset restores the Error level"
+            );
+            assert_eq!(
+                window.find("log-source-0").checked(),
+                Some(true),
+                "Reset restores Source to All"
+            );
+            window.press("escape", cx);
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("log-level-0").is_none(),
+                "Escape closes the filter popover"
+            );
+            window.click("logs-filters", cx);
+            window.render_frame(cx);
+            window.click("logs-search", cx); // outside the popover
+            window.render_frame(cx);
+            assert!(
+                window.try_find("log-level-0").is_none(),
+                "an outside click closes the filter popover"
+            );
+        })
+        .unwrap();
+
+        cx.update_window(window, |_, window, cx| {
             window.click("logs-search", cx);
             window.input("failed", cx);
         })
@@ -4205,49 +4320,55 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             assert!(drawn(window, "1 of 3 entries"), "search narrows the page");
+            assert_eq!(
+                window.find("logs-filters").label(),
+                Some("Filters"),
+                "search never counts as a filter"
+            );
+        })
+        .unwrap();
+
+        app.update(cx, |app, _| {
+            app.error = Some("Could not read the log.".to_owned());
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let band = text_bounds(window, "Could not read the log.");
+            assert!(
+                band.top().as_f32() >= bottom_of(window, "logs-header"),
+                "the error band sits below the Page header"
+            );
+            assert!(
+                band.bottom().as_f32() <= top_of(window, "logs-list"),
+                "the error band sits above the entries"
+            );
+            assert!(
+                !drawn_under(window, "logs-header", "Could not read the log."),
+                "the error stays out of the Page header"
+            );
         })
         .unwrap();
 
         cx.update_window(window, |_, window, cx| {
-            window.click("logs-filters", cx);
-            window.render_frame(cx);
-            window.click("log-level-0", cx);
-        })
-        .unwrap();
-        cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            assert!(
-                drawn(window, "0 of 3 entries"),
-                "the level toggle narrows the page"
-            );
-            let trigger = window.find("logs-filters");
-            assert_eq!(
-                trigger.label(),
-                Some("Filters (1)"),
-                "the trigger counts the active filter"
-            );
-            window.click("logs-filters-reset", cx);
-            window.render_frame(cx);
-            assert!(
-                drawn(window, "1 of 3 entries"),
-                "Reset restores every level"
-            );
-            assert_eq!(
-                window.find("logs-filters").label(),
-                Some("Filters"),
-                "Reset clears the active count"
-            );
-            window.press("escape", cx);
-            window.render_frame(cx);
-            assert!(
-                window.try_find("log-level-0").is_none(),
-                "Escape closes the filter popover"
-            );
             window.click("logs-more-actions", cx);
             window.render_frame(cx);
             assert!(
                 window.try_find("popup-menu").is_some(),
                 "the page's more actions open"
+            );
+            assert!(
+                window
+                    .within("popup-menu")
+                    .try_find_by_label("Open folder")
+                    .is_some(),
+                "Open folder leads the overflow menu"
+            );
+            assert!(
+                window
+                    .within("popup-menu")
+                    .try_find_by_label("Clear")
+                    .is_some(),
+                "Clear follows the separator"
             );
             window.within("popup-menu").click(2usize, cx); // Open folder, separator, Clear
         })
