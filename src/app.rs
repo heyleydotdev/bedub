@@ -2403,7 +2403,7 @@ impl BedubApp {
                 this.child(page_error(cx, error))
             })
             .child(
-                div().flex_1().min_h(px(0.)).p_6().child(
+                div().id("editor-body").flex_1().min_h(px(0.)).p_6().child(
                     Textarea::new(&self.script)
                         .appearance(false)
                         .bordered(false)
@@ -2950,6 +2950,26 @@ mod tests {
             .find(|snapshot| snapshot.text() == text)
             .unwrap_or_else(|| panic!("the frame paints {text:?}"))
             .bounds()
+    }
+
+    /// The lowest edge of a named element, so a band can be placed below it.
+    fn bottom_of(window: &mut gpui_kit::Window, scope: &'static str) -> f32 {
+        window
+            .within(scope)
+            .elements()
+            .iter()
+            .map(|element| element.bounds().bottom().as_f32())
+            .fold(f32::NEG_INFINITY, f32::max)
+    }
+
+    /// The highest edge of a named element, so a body can be placed below a header.
+    fn top_of(window: &mut gpui_kit::Window, scope: &'static str) -> f32 {
+        window
+            .within(scope)
+            .elements()
+            .iter()
+            .map(|element| element.bounds().top().as_f32())
+            .fold(f32::INFINITY, f32::min)
     }
 
     fn open_bedub(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<BedubApp>) {
@@ -4064,15 +4084,9 @@ mod tests {
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
-            let header_bottom = window
-                .within("browser-header")
-                .elements()
-                .iter()
-                .map(|element| element.bounds().bottom().as_f32())
-                .fold(f32::NEG_INFINITY, f32::max);
             let band = text_bounds(window, "Could not delete the project.");
             assert!(
-                band.top().as_f32() >= header_bottom,
+                band.top().as_f32() >= bottom_of(window, "browser-header"),
                 "the error band sits below the Page header"
             );
             assert!(
@@ -4090,8 +4104,43 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn editor_page_header_shows_the_project_name_above_its_error_band(cx: &mut TestAppContext) {
+    fn editor_page_header_shows_the_project_name_above_the_script_editor(cx: &mut TestAppContext) {
         let (window, app, dir, project) = open_bedub_with_project(cx, "editor-header");
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+        })
+        .unwrap();
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let header_texts: Vec<String> = test_support::texts(window)
+                .into_iter()
+                .filter(|snapshot| {
+                    snapshot
+                        .path()
+                        .iter()
+                        .any(|id| format!("{id:?}").contains("editor-header"))
+                })
+                .map(|snapshot| snapshot.text().to_string())
+                .collect();
+            assert_eq!(
+                header_texts,
+                ["Test Project"],
+                "the Editor Page header holds the Project name and nothing else"
+            );
+            assert!(
+                top_of(window, "editor-body") >= bottom_of(window, "editor-header"),
+                "the Script editor sits below the Page header"
+            );
+        })
+        .unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn editor_error_sits_below_the_page_header(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "editor-error");
         cx.update_window(window, |_, window, cx| {
             app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
         })
@@ -4102,19 +4151,9 @@ mod tests {
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
-            assert!(
-                drawn_under(window, "editor-header", "Test Project"),
-                "the Editor Page header names the Project"
-            );
-            let header_bottom = window
-                .within("editor-header")
-                .elements()
-                .iter()
-                .map(|element| element.bounds().bottom().as_f32())
-                .fold(f32::NEG_INFINITY, f32::max);
             let band = text_bounds(window, "Could not save the project.");
             assert!(
-                band.top().as_f32() >= header_bottom,
+                band.top().as_f32() >= bottom_of(window, "editor-header"),
                 "the error band sits below the Page header"
             );
             assert!(
