@@ -37,5 +37,8 @@ Script text, Project names and secrets are never logged.
 - gpui's internal `tracing` events stay invisible in the Log; install a subscriber if they
   become necessary.
 - The Logs page shows the newest 5,000 entries; older ones remain on disk until rotation.
-- Synchronous writes can pause a caller briefly on a slow disk. The app logs events, not
-  per-frame or per-poll work.
+- Synchronous writes run on the UI thread, so a slow disk briefly pauses the window when an
+  entry is written; rotation, several file operations, is the heaviest write. The app logs
+  events, not per-frame or per-poll work, so this is a click-time cost, not a steady one.
+  `app_data_dir()` is assumed to be a local disk; a redirected or network folder may freeze
+  the window. `flush` does not `fsync`, so a power loss can still drop the newest entries.
