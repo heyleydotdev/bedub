@@ -833,7 +833,8 @@ impl BedubApp {
         self.navigate_to(Location::Logs, window, cx);
     }
 
-    /// Loads the newest entries, starts the live feed and focuses the page.
+    /// Starts loading the newest entries off the UI thread and focuses the page; the
+    /// live feed starts once that snapshot lands.
     fn show_logs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_open = false;
         self.logs_open = true;
@@ -863,6 +864,7 @@ impl BedubApp {
                 this.refilter_logs();
                 // Start the feed after the snapshot lands, so it appends behind it.
                 this.start_logs_tail(cx);
+                cx.notify();
             });
         })
         .detach();
