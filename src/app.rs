@@ -1743,6 +1743,7 @@ impl BedubApp {
             .tooltip("Filters");
 
         let footer = div()
+            .id("logs-filters-footer")
             .flex()
             .items_center()
             .justify_end()
@@ -4385,9 +4386,21 @@ mod tests {
     async fn logs_filters_apply_live_and_reset_every_level_and_source(cx: &mut TestAppContext) {
         let (window, _app, dir) = open_logs_page(cx, "filters").await;
 
+        let mut resting_reset_top = None;
         cx.update_window(window, |_, window, cx| {
             window.click("logs-filters", cx);
             window.render_frame(cx);
+            let reset = window
+                .within("logs-filters-footer")
+                .find("logs-filters-reset");
+            assert!(
+                reset
+                    .path()
+                    .iter()
+                    .any(|id| format!("{id:?}").contains("logs-filters-popover")),
+                "the footer band is drawn inside the filters popover"
+            );
+            resting_reset_top = Some(reset.bounds().top());
             assert_eq!(
                 window.find("logs-filters-reset").disabled(),
                 Some(true),
@@ -4401,6 +4414,15 @@ mod tests {
             assert!(
                 drawn(window, "2 of 3 entries"),
                 "the level toggle narrows the page live"
+            );
+            assert_eq!(
+                window
+                    .within("logs-filters-footer")
+                    .find("logs-filters-reset")
+                    .bounds()
+                    .top(),
+                resting_reset_top.unwrap(),
+                "the popover keeps its height when the first filter is applied"
             );
             assert_eq!(
                 window.find("logs-filters").label(),
@@ -4426,11 +4448,29 @@ mod tests {
                 Some("Filters (2)"),
                 "the trigger counts the level and the source"
             );
+            assert_eq!(
+                window
+                    .within("logs-filters-footer")
+                    .find("logs-filters-reset")
+                    .bounds()
+                    .top(),
+                resting_reset_top.unwrap(),
+                "the popover keeps its height with both families active"
+            );
             window.click("logs-filters-reset", cx);
             window.render_frame(cx);
             assert!(
                 drawn(window, "3 entries"),
                 "Reset restores every level and Source to All"
+            );
+            assert_eq!(
+                window
+                    .within("logs-filters-footer")
+                    .find("logs-filters-reset")
+                    .bounds()
+                    .top(),
+                resting_reset_top.unwrap(),
+                "the popover keeps its height after Reset"
             );
             assert_eq!(
                 window.find("logs-filters").label(),
