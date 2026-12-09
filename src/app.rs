@@ -1846,8 +1846,9 @@ impl BedubApp {
                     .label(level.label())
                     .ghost()
                     .flex_1()
+                    // Equal shares are narrower than a default button; trim the sides, not the text.
                     .min_w_0()
-                    .px(px(2.))
+                    .px_0p5()
                     .selected(self.logs_levels[index])
                     .on_click(move |_, _, cx| {
                         app.update(cx, |this, cx| {
@@ -1882,10 +1883,8 @@ impl BedubApp {
                     .label(label)
                     .ghost()
                     .flex_1()
-                    // An equal share is narrower than a default button, so trim
-                    // the sides rather than shrink the text or clip a label.
                     .min_w_0()
-                    .px(px(2.))
+                    .px_0p5()
                     .selected(self.logs_source == source)
                     .on_click(move |_, _, cx| {
                         app.update(cx, |this, cx| {
@@ -2957,9 +2956,8 @@ mod tests {
     use super::{
         app_menus, bind_keys, grid_cols, has_unfinished_downloads, queue_actions, queue_tone,
         BedubApp, History, Location, MenuItem, MenuState, QueueAction, QueueTone, SettingsSection,
-        TextFieldSnapshot, CARD_MIN_WIDTH, FILTERS_WIDTH, GRID_MAX_COLS, HEADER_HEIGHT,
-        HEADER_SIDE_WIDTH, MODEL_CARD_MIN_WIDTH, MODEL_GRID_MAX_COLS, POPOVER_PADDING,
-        SEARCH_WIDTH,
+        TextFieldSnapshot, CARD_MIN_WIDTH, GRID_MAX_COLS, HEADER_HEIGHT, HEADER_SIDE_WIDTH,
+        MODEL_CARD_MIN_WIDTH, MODEL_GRID_MAX_COLS, SEARCH_WIDTH,
     };
     use crate::{
         downloads::{Download, DownloadState, Downloads},
@@ -4463,14 +4461,15 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    async fn logs_filter_families_are_segmented_groups_with_equal_targets(cx: &mut TestAppContext) {
+    async fn logs_filter_groups_fill_the_popover_with_equal_targets(cx: &mut TestAppContext) {
         let (window, _app, dir) = open_logs_page(cx, "segmented").await;
 
         cx.update_window(window, |_, window, cx| {
             window.click("logs-filters", cx);
             window.render_frame(cx);
 
-            let panel_width = FILTERS_WIDTH - 2. * POPOVER_PADDING;
+            // The 300px popover less its 12px sides.
+            let panel_width = 276.;
             for (group, buttons) in [
                 (
                     "log-levels",
@@ -4505,7 +4504,19 @@ mod tests {
                     "{group} gives every option an equal target: {widths:?}"
                 );
             }
+        })
+        .unwrap();
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    async fn logs_levels_toggle_independently_and_sources_stay_exclusive(cx: &mut TestAppContext) {
+        let (window, _app, dir) = open_logs_page(cx, "selections").await;
+
+        cx.update_window(window, |_, window, cx| {
+            window.click("logs-filters", cx);
+            window.render_frame(cx);
             for level in ["log-level-0", "log-level-1", "log-level-2"] {
                 assert_eq!(
                     window.find(level).checked(),
@@ -4513,6 +4524,11 @@ mod tests {
                     "{level} starts on"
                 );
             }
+            assert_eq!(
+                window.find("log-source-0").checked(),
+                Some(true),
+                "Source starts on All"
+            );
         })
         .unwrap();
 
