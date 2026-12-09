@@ -1,7 +1,9 @@
 # Models section (v1)
 
-The Model catalogue: download the Sinhala speech Models Bedub can run. UI only; the
-downloader is a mock.
+The Model catalogue: download the Sinhala speech Models Bedub can run.
+
+Downloads go to `<app-data>/Bedub/models/<repository>/` (APPDATA on Windows,
+`~/.local/share` elsewhere) and survive restarts.
 
 ## Layout
 
@@ -36,7 +38,9 @@ downloader is a mock.
     the queue also offers Retry.
 - Downloads run independently, several at once. Cancel forgets the local copy.
 - Delete asks for confirmation in an alert dialog, naming the Model and its size.
-- Nothing is stored: restarting the app returns every row to Not downloaded.
+- What is on disk is the state: all files present at their expected sizes means Downloaded;
+  a leftover partial file means Paused; nothing means Not downloaded. A partial download
+  reappears in the Download queue as Paused after a restart.
 
 ## Download queue
 
@@ -53,15 +57,23 @@ downloader is a mock.
 - The trigger's icon is blue while anything downloads, red if any failed, and amber if any
   paused.
 
-## The mock downloader
+## The downloader
 
-- In memory only, no network and no disk writes.
-- 80 MB/s, ticks every 100 ms.
-- Each Model's first attempt fails at around 60%, so the Failed and Retry UI is reachable;
-  Retry resumes and finishes.
+- Each Model downloads three files from its pinned Hugging Face commit: the weights
+  checkpoint, its config and `romanizer.py`. The README, the launcher script and
+  requirements are not downloaded.
+- Files stream into `<file>.part` and resume with an HTTP Range request from the bytes
+  already on disk; this works after Pause, Retry, a restart and a failed attempt.
+- When a file finishes, its size is checked; the weights' SHA-256 is also checked against
+  the Hugging Face LFS hash. Only then is the part renamed into place. A mismatch discards
+  the part and fails the download with the reason.
+- Pause stops the worker at the next chunk and keeps the parts. Resume continues them.
+  Retry continues after a failure. Cancel stops the worker and deletes the Model's folder.
+- One worker thread per Model; all started Models transfer in parallel. The app polls
+  progress every 100 ms while anything is downloading.
 
 ## Out of scope (v1)
 
-Real downloading, persistence across restarts, search and filters, choosing the models
-folder, stored-size accounting, hardware compatibility checks, queued scheduling, and
-accurate speed or ETA measurement.
+Choosing the models folder, a concurrency limit, stored-size accounting, search and
+filters, hardware compatibility checks, queued scheduling, and accurate speed or ETA
+measurement.

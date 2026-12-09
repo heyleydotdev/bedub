@@ -84,6 +84,15 @@ pub fn untitled_name(projects: &[Project]) -> String {
     format!("Untitled {}", highest + 1)
 }
 
+/// The per-user folder Bedub keeps its data under.
+pub fn app_data_dir() -> PathBuf {
+    std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("Bedub")
+}
+
 /// One folder per project, each holding `project.json`. Projects live in the default
 /// app-data root unless the user picked another location at creation; those locations are
 /// remembered in a small index so the Browser lists everything together.
@@ -94,13 +103,10 @@ pub struct Store {
 
 impl Store {
     pub fn new() -> Self {
-        let base = std::env::var_os("APPDATA")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
-            .unwrap_or_else(|| PathBuf::from("."));
+        let base = app_data_dir();
         Self {
-            root: base.join("Bedub").join("projects"),
-            locations_file: base.join("Bedub").join("locations.json"),
+            root: base.join("projects"),
+            locations_file: base.join("locations.json"),
         }
     }
 

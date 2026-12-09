@@ -26,7 +26,8 @@ use gpui_kit::component::{
 use gpui_kit::{prelude::*, *};
 
 use crate::{
-    models::{self, Download, DownloadState},
+    downloads::{self, Download, DownloadState, Downloads},
+    models,
     project::{now_millis, untitled_name, visible_projects, Project, Sort, Store},
     script,
 };
@@ -441,7 +442,7 @@ pub struct BedubApp {
     /// The Settings page root; Escape needs focus inside the page to reach it.
     settings_focus: FocusHandle,
     history: History,
-    downloads: Vec<Download>,
+    downloads: Downloads,
     downloads_ticking: bool,
     script: Entity<TextareaState>,
     /// The focus active when a title-bar menu trigger was pressed; its dropdown
@@ -511,7 +512,7 @@ impl BedubApp {
             settings_section: SettingsSection::default(),
             settings_focus: cx.focus_handle(),
             history: History::new(),
-            downloads: vec![Download::default(); models::CATALOGUE.len()],
+            downloads: Downloads::load(),
             downloads_ticking: false,
             script,
             menu_focus: None,
@@ -779,40 +780,36 @@ impl BedubApp {
     }
 
     fn start_download(&mut self, index: usize, cx: &mut Context<Self>) {
-        if let Some(download) = self.downloads.get_mut(index) {
-            download.start();
-        }
+        self.downloads.start(index);
         self.pump_downloads(cx);
         cx.notify();
     }
 
     fn pause_download(&mut self, index: usize, cx: &mut Context<Self>) {
-        if let Some(download) = self.downloads.get_mut(index) {
-            download.pause();
-        }
+        self.downloads.pause(index);
         cx.notify();
     }
 
     fn resume_download(&mut self, index: usize, cx: &mut Context<Self>) {
-        if let Some(download) = self.downloads.get_mut(index) {
-            download.resume();
-        }
+        self.downloads.resume(index);
         self.pump_downloads(cx);
         cx.notify();
     }
 
     fn retry_download(&mut self, index: usize, cx: &mut Context<Self>) {
-        if let Some(download) = self.downloads.get_mut(index) {
-            download.retry();
-        }
+        self.downloads.retry(index);
         self.pump_downloads(cx);
         cx.notify();
     }
 
     fn cancel_download(&mut self, index: usize, cx: &mut Context<Self>) {
-        if let Some(download) = self.downloads.get_mut(index) {
-            download.cancel();
-        }
+        self.downloads.cancel(index);
+        self.pump_downloads(cx);
+        cx.notify();
+    }
+
+    fn delete_download(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.downloads.delete(index);
         cx.notify();
     }
 
@@ -823,10 +820,12 @@ impl BedubApp {
         }
         self.downloads_ticking = true;
         cx.spawn(async move |this, cx| loop {
-            cx.background_executor().timer(models::TICK).await;
+            cx.background_executor()
+                .timer(downloads::POLL_INTERVAL)
+                .await;
             let running = this
                 .update(cx, |this, cx| {
-                    let running = this.advance_downloads();
+                    let running = this.downloads.poll();
                     if !running {
                         this.downloads_ticking = false;
                     }
@@ -841,17 +840,6 @@ impl BedubApp {
         .detach();
     }
 
-    fn advance_downloads(&mut self) -> bool {
-        let mut running = false;
-        for (download, model) in self.downloads.iter_mut().zip(models::CATALOGUE.iter()) {
-            if download.state == DownloadState::Downloading {
-                download.tick(model.bytes);
-            }
-            running |= download.state == DownloadState::Downloading;
-        }
-        running
-    }
-
     fn open_delete_model_dialog(
         &mut self,
         index: usize,
@@ -864,7 +852,7 @@ impl BedubApp {
         let title = format!("Delete \"{}\"?", model.voice.name);
         let description = format!(
             "This removes {} of model files from disk. This cannot be undone.",
-            models::format_mb(model.bytes)
+            models::format_mb(model.bytes())
         );
         let app = cx.entity().downgrade();
         window.open_alert_dialog(cx, move |alert, _, cx| {
@@ -890,7 +878,7 @@ impl BedubApp {
                                 .on_click(move |_, window, cx| {
                                     window.close_dialog(cx);
                                     let _ =
-                                        app.update(cx, |this, cx| this.cancel_download(index, cx));
+                                        app.update(cx, |this, cx| this.delete_download(index, cx));
                                 }),
                         ),
                 )
@@ -1378,7 +1366,7 @@ impl BedubApp {
         let title = model.voice.name.to_owned();
         let rows = [
             ("Repository", model.repo.to_owned()),
-            ("Size", models::format_mb(model.bytes)),
+            ("Size", models::format_mb(model.bytes())),
             (
                 "Gender",
                 if model.voice.female { "Female" } else { "Male" }.to_owned(),
@@ -1424,7 +1412,8 @@ impl BedubApp {
         let title = format!("Downloading {} failed", model.voice.name);
         let message = self.downloads[index]
             .error
-            .unwrap_or("The download failed for an unknown reason.");
+            .clone()
+            .unwrap_or_else(|| "The download failed for an unknown reason.".to_owned());
         window.open_dialog(cx, move |dialog, _, cx| {
             dialog
                 .title(title.clone())
@@ -1441,7 +1430,7 @@ impl BedubApp {
                         .p_3()
                         .font_weight(BODY_WEIGHT)
                         .child(
-                            Label::new(message)
+                            Label::new(message.clone())
                                 .text_sm()
                                 .font_family(STATUS_FONT)
                                 .text_color(cx.theme().foreground),
@@ -1526,7 +1515,7 @@ impl BedubApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let app = cx.entity();
-        let download = self.downloads[index];
+        let download = self.downloads[index].clone();
         let state = download.state;
         let id = |suffix: &str| ElementId::Name(format!("{suffix}-{index}").into());
 
@@ -1547,7 +1536,7 @@ impl BedubApp {
                     .primary()
                     .icon(
                         ProgressCircle::new(id("download-progress"))
-                            .value(download.percent(model.bytes))
+                            .value(download.percent(model.bytes()))
                             .color(cx.theme().primary_foreground),
                     )
                     .label("Pause")
@@ -1561,7 +1550,7 @@ impl BedubApp {
                     .primary()
                     .icon(
                         ProgressCircle::new(id("download-progress"))
-                            .value(download.percent(model.bytes))
+                            .value(download.percent(model.bytes()))
                             .color(cx.theme().primary_foreground),
                     )
                     .label("Resume")
@@ -1650,10 +1639,10 @@ impl BedubApp {
     /// colour reports the queue state, plus the queue popover. Hidden while nothing
     /// is downloading, paused or failed.
     fn downloads_button(&self, cx: &mut Context<Self>) -> AnyElement {
-        if !has_unfinished_downloads(&self.downloads) {
+        if !has_unfinished_downloads(self.downloads.snapshots()) {
             return div().into_any_element();
         }
-        let color = match queue_tone(&self.downloads) {
+        let color = match queue_tone(self.downloads.snapshots()) {
             QueueTone::Failed => cx.theme().danger,
             QueueTone::Downloading => cx.theme().info,
             QueueTone::Paused => cx.theme().warning,
@@ -1686,7 +1675,7 @@ impl BedubApp {
         let mut first = true;
         for (index, (model, download)) in models::CATALOGUE
             .iter()
-            .zip(self.downloads.iter())
+            .zip(self.downloads.snapshots().iter())
             .enumerate()
         {
             if matches!(
@@ -1701,7 +1690,7 @@ impl BedubApp {
             first = false;
 
             let mut bar = Progress::new(ElementId::Name(format!("queue-progress-{index}").into()))
-                .value(download.percent(model.bytes));
+                .value(download.percent(model.bytes()));
             match download.state {
                 DownloadState::Failed => bar = bar.color(cx.theme().danger),
                 DownloadState::Paused => bar = bar.color(cx.theme().warning),
@@ -1740,14 +1729,14 @@ impl BedubApp {
                         Label::new(format!(
                             "{} of {}",
                             models::format_mb(download.bytes),
-                            models::format_mb(model.bytes)
+                            models::format_mb(model.bytes())
                         ))
                         .text_xs()
                         .text_color(cx.theme().muted_foreground),
                     ),
                 )
                 .child(
-                    Label::new(format!("{:.0}%", download.percent(model.bytes)))
+                    Label::new(format!("{:.0}%", download.percent(model.bytes())))
                         .text_xs()
                         .font_family(STATUS_FONT)
                         .text_color(cx.theme().muted_foreground),
@@ -2301,7 +2290,7 @@ mod tests {
         MODEL_GRID_MAX_COLS,
     };
     use crate::{
-        models::{Download, DownloadState},
+        downloads::{Download, DownloadState, Downloads},
         project::{now_millis, Project, Store},
     };
     use gpui_kit::base::input::InputContextMenuCapabilities;
@@ -2345,6 +2334,14 @@ mod tests {
             gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
                 cx.new(|cx| BedubApp::new(window, cx))
             })
+        })
+        .map(|(window, app)| {
+            // Tests must never touch the real Models folder or the network.
+            let root = std::env::temp_dir().join(format!("bedub-test-downloads-{}", now_millis()));
+            app.update(cx, |app, _| {
+                app.downloads = Downloads::at(root, "http://127.0.0.1:1");
+            });
+            (window, app)
         })
         .expect("open the Bedub window")
     }
@@ -2769,7 +2766,7 @@ mod tests {
 
     #[test]
     fn queue_tone_prefers_failure_then_running_then_paused() {
-        let mut downloads = [Download::default(); 2];
+        let mut downloads = [Download::default(), Download::default()];
         downloads[0].state = DownloadState::Paused;
         assert_eq!(queue_tone(&downloads), QueueTone::Paused);
 
@@ -3478,10 +3475,9 @@ mod tests {
 
     #[test]
     fn the_queue_trigger_hides_unless_work_is_unfinished() {
-        let state = |state| {
-            let mut download = Download::default();
-            download.state = state;
-            download
+        let state = |state| Download {
+            state,
+            ..Download::default()
         };
 
         assert!(!has_unfinished_downloads(&[state(

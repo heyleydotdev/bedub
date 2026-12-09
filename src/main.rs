@@ -1,4 +1,5 @@
 mod app;
+mod downloads;
 mod models;
 mod project;
 mod script;
