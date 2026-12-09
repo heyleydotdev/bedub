@@ -11,6 +11,46 @@ Dark only. Every color comes from `cx.theme()`; the palette lives in `src/theme.
 - Use kit classes (`p_3`, `gap_4`, `rounded`, `text_sm`) over raw pixels.
 - Spacing moves in 4px steps.
 
+## Page header
+
+The band under the title bar is the Page header: it names the screen and holds the controls
+that act on it. Every screen draws one with `page_header(cx)`, never a look-alike row. It is
+48px tall, `title_bar` background, 1px bottom border, `px_4`, and stays one line — it never
+wraps and never stacks a second toolbar underneath.
+
+Order, left to right:
+
+1. **Page title** — `text_base` / `HEADING_WEIGHT`, flush left. A muted `text_sm` count or
+   status may follow it (`Projects 12`, `Logs 340 of 900 entries`).
+2. **Search** — only where the page lists something searchable. It takes the middle: a
+   `flex_1` zone, `px_6` on both sides, with the field stretched to at most 480px and
+   centred. This zone gives up space first.
+3. **Filters** — see the rule below.
+4. **Sort** — when ordering is offered, one compact control beside the filters.
+5. **Main action** — the single `.primary()` button on the bar, or none.
+6. **More actions** — an `ellipsis` icon button, tooltip and accessibility label "More
+   actions", or none. Every non-primary action lives in it: items first, a separator, then
+   destructive items styled `.danger()`.
+
+A slot the page has no use for is omitted, not disabled or emptied. Controls use the default
+(medium) size so the bar reads as one row.
+
+### Filters
+
+Show filters inline when they fit as one compact control family: a single segmented group,
+one row of toggles, or one dropdown — at most four items, no labels of their own, and the bar
+still fits at the window's 1024px minimum. Sort is not a filter: it always has a value.
+
+Anything else goes into a popover: one `funnel` icon button labelled `Filters`, which reads
+`Filters (N)` and is `.selected()` when N filters are off their defaults. The panel is one
+column of sections, each with a muted `text_sm` heading; changes apply live, Esc or an
+outside click closes, and a `Reset` text button appears only while something is active.
+
+### Errors
+
+Errors never sit in the Page header. Show them in a danger band directly beneath it, above
+the page body.
+
 ## Typography
 
 Font family: `Geist`, set once in `src/main.rs`. Base size: `theme.font_size = 15`, so

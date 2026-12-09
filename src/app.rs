@@ -1,6 +1,7 @@
 use std::{path::PathBuf, rc::Rc, sync::mpsc::Receiver, time::Duration};
 
 use chrono::TimeZone as _;
+use gpui_kit::assets::IconName;
 use gpui_kit::base::input::{InputBaseState, InputContextMenuCapabilities, InputModeKind};
 use gpui_kit::component::{
     button::{
@@ -21,8 +22,8 @@ use gpui_kit::component::{
     separator::Separator,
     sidebar::{Sidebar, SidebarMenu, SidebarMenuItem},
     tag::Tag,
-    v_virtual_list, ActiveTheme as _, Disableable as _, GlobalState, Icon, IconName,
-    Selectable as _, Sizable as _, TitleBar, WindowExt as _, TITLE_BAR_HEIGHT,
+    v_virtual_list, ActiveTheme as _, Disableable as _, GlobalState, Icon, Selectable as _,
+    Sizable as _, TitleBar, WindowExt as _, TITLE_BAR_HEIGHT,
 };
 use gpui_kit::{prelude::*, *};
 
@@ -46,8 +47,12 @@ const MODEL_GRID_MAX_COLS: u16 = 4;
 const GRID_GAP: f32 = 16.;
 /// The Browser's `p_6` on both sides, in px (24 each); move with the root padding.
 const GRID_PADDING: f32 = 48.;
-/// The header band shared by the Editor and Settings page.
+/// The Page header band shared by every screen.
 const HEADER_HEIGHT: f32 = 48.;
+/// The Page header's search field; the middle zone centres it and never exceeds this.
+const SEARCH_WIDTH: f32 = 480.;
+/// The Page header's filters popover.
+const FILTERS_WIDTH: f32 = 280.;
 /// One Logs page row; uniform so the list can virtualize without measuring.
 const LOG_ROW_HEIGHT: f32 = 28.;
 /// The Settings page's section sidebar; the content column takes the rest.
@@ -422,7 +427,7 @@ fn fill_menu(mut menu: PopupMenu, items: &[OwnedMenuItem]) -> PopupMenu {
     menu
 }
 
-/// The top band shared by the Editor and Settings page: title row over the content.
+/// The Page header band shared by every screen: title row over the content.
 fn page_header(cx: &App) -> Div {
     div()
         .flex()
@@ -433,6 +438,45 @@ fn page_header(cx: &App) -> Div {
         .bg(cx.theme().title_bar)
         .border_b_1()
         .border_color(cx.theme().border)
+}
+
+/// The Page header's identity: the page title and an optional muted count.
+fn page_identity(cx: &App, title: String, detail: Option<String>) -> AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .gap_3()
+        .child(Label::new(title).text_base().font_weight(HEADING_WEIGHT))
+        .when_some(detail, |this, detail| {
+            this.child(
+                Label::new(detail)
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground),
+            )
+        })
+        .into_any_element()
+}
+
+/// The Page header's middle: the search field, centred and capped so the bar keeps shape.
+fn page_search(field: impl IntoElement) -> Div {
+    div()
+        .flex_1()
+        .min_w(px(0.))
+        .px_6()
+        .flex()
+        .justify_center()
+        .child(div().w_full().max_w(px(SEARCH_WIDTH)).child(field))
+}
+
+/// A Page header's error, shown below the controls instead of inside them.
+fn page_error(cx: &App, error: String) -> AnyElement {
+    div()
+        .px_4()
+        .py_2()
+        .text_sm()
+        .text_color(cx.theme().danger)
+        .child(Label::new(error))
+        .into_any_element()
 }
 
 /// Navigation chevrons reuse the title bar's window-control chrome: square, flush
@@ -942,6 +986,13 @@ impl BedubApp {
             .collect();
     }
 
+    fn reset_log_filters(&mut self, cx: &mut Context<Self>) {
+        self.logs_levels = [true; 3];
+        self.logs_source = None;
+        self.refilter_logs();
+        cx.notify();
+    }
+
     fn history_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Check the trail before saving, so a Back with nowhere to go leaves the Project untouched.
         let Some(index) = (0..self.history.index)
@@ -1403,36 +1454,24 @@ impl BedubApp {
                 app.update(cx, |this, cx| this.open_new_project(window, cx));
             });
 
-        let header = div()
-            .flex()
-            .items_center()
-            .gap_3()
+        let header = page_header(cx)
+            .id("browser-header")
+            .child(page_identity(
+                cx,
+                "Projects".to_owned(),
+                Some(self.projects.len().to_string()),
+            ))
             .child(
-                Label::new("Projects")
-                    .text_base()
-                    .font_weight(HEADING_WEIGHT),
-            )
-            .child(
-                Label::new(format!("{}", self.projects.len()))
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground),
-            )
-            .child(div().flex_1())
-            .child(
-                div()
-                    .w(px(240.))
-                    // The dialog overlays the Browser, so only blur our own field.
-                    .on_mouse_down_out(
-                        cx.listener(|this, _, window, cx| this.blur_search(window, cx)),
-                    )
-                    .child(
-                        Input::new(&self.search)
-                            .id("search")
-                            .bg(cx.theme().muted)
-                            .prefix(
-                                Icon::new(IconName::Search).text_color(cx.theme().muted_foreground),
-                            ),
-                    ),
+                page_search(
+                    Input::new(&self.search)
+                        .id("search")
+                        .bg(cx.theme().muted)
+                        .prefix(
+                            Icon::new(IconName::Search).text_color(cx.theme().muted_foreground),
+                        ),
+                )
+                // The dialog overlays the Browser, so only blur our own field.
+                .on_mouse_down_out(cx.listener(|this, _, window, cx| this.blur_search(window, cx))),
             )
             .child(self.sort_group(cx))
             .child(create);
@@ -1453,18 +1492,23 @@ impl BedubApp {
         div()
             .flex()
             .flex_col()
-            .flex_1()
-            .h_full()
-            .gap_4()
-            .p_6()
+            .size_full()
             .font_weight(BODY_WEIGHT)
             .overflow_hidden()
             .on_key_down(cx.listener(Self::on_key))
             .child(header)
             .when_some(self.error.clone(), |this, error| {
-                this.child(Label::new(error).text_sm().text_color(cx.theme().danger))
+                this.child(page_error(cx, error))
             })
-            .child(div().id("grid").flex_1().overflow_y_scroll().child(grid))
+            .child(
+                div()
+                    .id("grid")
+                    .flex_1()
+                    .min_h(px(0.))
+                    .p_6()
+                    .overflow_y_scroll()
+                    .child(grid),
+            )
             .into_any_element()
     }
 
@@ -1504,11 +1548,11 @@ impl BedubApp {
                 .into_any_element()
         };
 
-        let header = page_header(cx).id("settings-header").child(
-            Label::new(section.label())
-                .text_base()
-                .font_weight(HEADING_WEIGHT),
-        );
+        let header = page_header(cx).id("settings-header").child(page_identity(
+            cx,
+            section.label().to_owned(),
+            None,
+        ));
 
         div()
             .flex()
@@ -1583,25 +1627,15 @@ impl BedubApp {
 
         let header = page_header(cx)
             .id("logs-header")
-            .child(Label::new("Logs").text_base().font_weight(HEADING_WEIGHT))
-            .child(
-                Label::new(count)
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground),
-            )
-            .child(div().flex_1())
-            .when_some(self.error.clone(), |this, error| {
-                this.child(Label::new(error).text_sm().text_color(cx.theme().danger))
-            })
-            .child(
-                Button::new("logs-open-folder")
-                    .label("Open folder")
-                    .small()
-                    .on_click(cx.listener(|this, _, _, _| this.open_log_folder())),
-            )
-            .child(Button::new("logs-clear").label("Clear").small().on_click(
-                cx.listener(|this, _, window, cx| this.open_clear_logs_dialog(window, cx)),
-            ));
+            .child(page_identity(cx, "Logs".to_owned(), Some(count)))
+            .child(page_search(
+                Input::new(&self.logs_search)
+                    .id("logs-search")
+                    .bg(cx.theme().muted)
+                    .prefix(Icon::new(IconName::Search).text_color(cx.theme().muted_foreground)),
+            ))
+            .child(self.logs_filters(cx))
+            .child(self.logs_more_actions(cx));
 
         let body = if self.logs_loading {
             Self::logs_empty_state(cx, "Loading log\u{2026}")
@@ -1635,16 +1669,11 @@ impl BedubApp {
             .overflow_hidden()
             .track_focus(&self.logs_focus)
             .child(header)
-            .child(self.logs_toolbar(cx))
+            .when_some(self.error.clone(), |this, error| {
+                this.child(page_error(cx, error))
+            })
             .when_some(logging::failure(), |this, failure| {
-                this.child(
-                    div()
-                        .px_4()
-                        .py_2()
-                        .text_sm()
-                        .text_color(cx.theme().danger)
-                        .child(Label::new(failure)),
-                )
+                this.child(page_error(cx, failure))
             })
             .child(body)
             .into_any_element()
@@ -1664,33 +1693,103 @@ impl BedubApp {
             .into_any_element()
     }
 
-    fn logs_toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
-        div()
+    /// The Logs page's filters, in a popover because level and source are two families.
+    fn logs_filters(&self, cx: &mut Context<Self>) -> AnyElement {
+        let active = self.logs_levels.iter().filter(|enabled| !**enabled).count()
+            + usize::from(self.logs_source.is_some());
+        let label = if active == 0 {
+            "Filters".to_owned()
+        } else {
+            format!("Filters ({active})")
+        };
+
+        let trigger = Button::new("logs-filters")
+            .ghost()
+            .icon(IconName::Funnel)
+            .label(label)
+            .selected(active > 0)
+            .tooltip("Filters");
+
+        let mut panel = div()
             .flex()
-            .items_center()
+            .flex_col()
             .gap_3()
-            .px_4()
-            .py_3()
-            .border_b_1()
-            .border_color(cx.theme().border)
+            .w_full()
             .child(
-                div().flex_1().min_w(px(0.)).child(
-                    Input::new(&self.logs_search)
-                        .id("logs-search")
-                        .bg(cx.theme().muted)
-                        .prefix(
-                            Icon::new(IconName::Search).text_color(cx.theme().muted_foreground),
-                        ),
-                ),
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        Label::new("Level".to_owned())
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground),
+                    )
+                    .child(self.level_toggles(cx)),
             )
-            .child(self.level_toggles(cx))
-            .child(self.source_toggles(cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        Label::new("Source".to_owned())
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground),
+                    )
+                    .child(self.source_toggles(cx)),
+            );
+
+        if active > 0 {
+            panel = panel.child(
+                Button::new("logs-filters-reset")
+                    .ghost()
+                    .small()
+                    .label("Reset")
+                    .on_click(cx.listener(|this, _, _, cx| this.reset_log_filters(cx))),
+            );
+        }
+
+        Popover::new("logs-filters-popover")
+            .anchor(Anchor::TopRight)
+            .w(px(FILTERS_WIDTH))
+            .trigger(trigger)
+            .child(panel)
+            .into_any_element()
+    }
+
+    /// The Logs page's secondary actions, in the Page header's overflow menu.
+    fn logs_more_actions(&self, cx: &mut Context<Self>) -> AnyElement {
+        let app = cx.entity();
+        Button::new("logs-more-actions")
+            .ghost()
+            .icon(IconName::Ellipsis)
+            .tooltip("More actions")
+            .accessibility_label("More actions")
+            .dropdown_menu(move |menu, _, _| {
+                let open = app.clone();
+                let clear = app.clone();
+                menu.min_w(px(180.))
+                    .item(PopupMenuItem::new("Open folder").on_click(move |_, _, cx| {
+                        open.update(cx, |this, _| this.open_log_folder());
+                    }))
+                    .separator()
+                    .item(
+                        PopupMenuItem::new("Clear")
+                            .danger()
+                            .on_click(move |_, window, cx| {
+                                clear.update(cx, |this, cx| {
+                                    this.open_clear_logs_dialog(window, cx);
+                                });
+                            }),
+                    )
+            })
             .into_any_element()
     }
 
     fn level_toggles(&self, cx: &mut Context<Self>) -> AnyElement {
         let app = cx.entity();
-        let mut group = div().flex().items_center().gap_1();
+        let mut group = div().flex().flex_wrap().items_center().gap_1();
         for level in [LogLevel::Error, LogLevel::Warn, LogLevel::Info] {
             let index = level.index();
             let app = app.clone();
@@ -1713,7 +1812,7 @@ impl BedubApp {
 
     fn source_toggles(&self, cx: &mut Context<Self>) -> AnyElement {
         let app = cx.entity();
-        let mut group = div().flex().items_center().gap_1();
+        let mut group = div().flex().flex_wrap().items_center().gap_1();
         for (index, (source, label)) in [
             (None, "All"),
             (Some(LogSource::App), "App"),
@@ -2295,18 +2394,10 @@ impl BedubApp {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .font_weight(BODY_WEIGHT)
-            .child(
-                page_header(cx)
-                    .child(
-                        Label::new(project.name.clone())
-                            .text_base()
-                            .font_weight(HEADING_WEIGHT),
-                    )
-                    .child(div().flex_1())
-                    .when_some(self.error.clone(), |this, error| {
-                        this.child(Label::new(error).text_sm().text_color(cx.theme().danger))
-                    }),
-            )
+            .child(page_header(cx).child(page_identity(cx, project.name.clone(), None)))
+            .when_some(self.error.clone(), |this, error| {
+                this.child(page_error(cx, error))
+            })
             .child(
                 div().flex_1().min_h(px(0.)).p_6().child(
                     Textarea::new(&self.script)
@@ -2840,6 +2931,21 @@ mod tests {
                     .iter()
                     .any(|id| format!("{id:?}").contains(scope))
         })
+    }
+
+    /// The painted origin of a text, so callers can compare reading order.
+    fn text_origin(window: &gpui_kit::Window, text: &str) -> (f32, f32) {
+        let bounds = text_bounds(window, text);
+        (bounds.top().as_f32(), bounds.left().as_f32())
+    }
+
+    /// The painted box of a text.
+    fn text_bounds(window: &gpui_kit::Window, text: &str) -> gpui_kit::Bounds<gpui_kit::Pixels> {
+        test_support::texts(window)
+            .into_iter()
+            .find(|snapshot| snapshot.text() == text)
+            .unwrap_or_else(|| panic!("the frame paints {text:?}"))
+            .bounds()
     }
 
     fn open_bedub(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<BedubApp>) {
@@ -3835,6 +3941,115 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    async fn browser_page_header_holds_every_control_and_the_error_band(cx: &mut TestAppContext) {
+        let (window, app) = open_bedub(cx);
+        let dir = std::env::temp_dir().join(format!("bedub-browser-header-{}", now_millis()));
+        fs::create_dir_all(&dir).unwrap();
+        let store = Store::at(dir.clone());
+        let mut alpha = store.create("Alpha", &dir).unwrap();
+        alpha.updated_at = 1;
+        let mut beta = store.create("Beta", &dir).unwrap();
+        beta.updated_at = 2;
+        app.update(cx, |app, _| {
+            app.store = store;
+            app.projects = vec![alpha, beta];
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                drawn_under(window, "browser-header", "Projects"),
+                "the Page header names the screen"
+            );
+            assert!(
+                drawn_under(window, "browser-header", "2"),
+                "the Page header counts the projects"
+            );
+            assert!(
+                window.within("browser-header").try_find("search").is_some(),
+                "search sits in the Page header"
+            );
+            assert!(
+                window
+                    .within("browser-header")
+                    .try_find_by_label("Last modified")
+                    .is_some(),
+                "sort sits in the Page header"
+            );
+            assert!(
+                window.within("browser-header").try_find("create").is_some(),
+                "the primary action sits in the Page header"
+            );
+            let elements = window.within("browser-header").elements();
+            let top = elements
+                .iter()
+                .map(|element| element.bounds().top().as_f32())
+                .fold(f32::INFINITY, f32::min);
+            let bottom = elements
+                .iter()
+                .map(|element| element.bounds().bottom().as_f32())
+                .fold(f32::NEG_INFINITY, f32::max);
+            assert!(
+                bottom - top <= 48.,
+                "the Page header keeps its controls on one row"
+            );
+            assert!(
+                window.find("search").bounds().size.width <= px(480.),
+                "the search field stays capped"
+            );
+            assert!(
+                text_origin(window, "Beta") < text_origin(window, "Alpha"),
+                "Last modified puts the newest card first"
+            );
+        })
+        .unwrap();
+
+        cx.update_window(window, |_, window, cx| {
+            window.click("Name A\u{2013}Z", cx);
+            window.render_frame(cx);
+            assert!(
+                text_origin(window, "Alpha") < text_origin(window, "Beta"),
+                "sort reorders the grid"
+            );
+            window.click("search", cx);
+            window.input("alp", cx);
+            window.render_frame(cx);
+            assert!(drawn(window, "Alpha"), "search keeps the match");
+            assert!(!drawn(window, "Beta"), "search hides the rest of the grid");
+        })
+        .unwrap();
+
+        app.update(cx, |app, _| {
+            app.error = Some("Could not delete the project.".to_owned());
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let header_bottom = window
+                .within("browser-header")
+                .elements()
+                .iter()
+                .map(|element| element.bounds().bottom().as_f32())
+                .fold(f32::NEG_INFINITY, f32::max);
+            let band = text_bounds(window, "Could not delete the project.");
+            assert!(
+                band.top().as_f32() >= header_bottom,
+                "the error band sits below the Page header"
+            );
+            assert!(
+                band.bottom().as_f32() <= text_bounds(window, "Alpha").top().as_f32(),
+                "the error band sits above the card grid"
+            );
+            assert!(
+                !drawn_under(window, "browser-header", "Could not delete the project."),
+                "the error stays out of the Page header"
+            );
+        })
+        .unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
     async fn logs_page_lists_filters_and_clears_entries(cx: &mut TestAppContext) {
         let dir = std::env::temp_dir().join(format!("bedub-logs-page-{}", now_millis()));
         fs::create_dir_all(&dir).unwrap();
@@ -3876,19 +4091,29 @@ mod tests {
         })
         .unwrap();
 
-        cx.update_window(window, |_, window, cx| window.click("log-level-0", cx))
-            .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.click("logs-filters", cx);
+            window.render_frame(cx);
+            window.click("log-level-0", cx);
+        })
+        .unwrap();
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             assert!(
                 drawn(window, "0 of 3 entries"),
                 "the level toggle narrows the page"
             );
+            window.click("logs-filters", cx);
+            window.render_frame(cx);
+            window.click("logs-more-actions", cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find("popup-menu").is_some(),
+                "the page's more actions open"
+            );
+            window.within("popup-menu").click(2usize, cx); // Open folder, separator, Clear
         })
         .unwrap();
-
-        cx.update_window(window, |_, window, cx| window.click("logs-clear", cx))
-            .unwrap();
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             assert!(

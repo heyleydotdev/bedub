@@ -12,6 +12,12 @@ _Avoid_: File, document, session, workspace
 The app's entry screen: create a project, search and sort existing projects, open one.
 _Avoid_: Home screen, start screen, dashboard, launcher
 
+**Page header**:
+The band under the title bar that names the screen and holds its controls: search, filters,
+sort, the main action and the more-actions menu. Each screen has one; the Project Browser's
+title is "Projects", the Editor's is the Project name.
+_Avoid_: Page title bar, toolbar, top bar
+
 **Project name**:
 The human-readable label shown in the Project Browser. Freely editable and not an identifier; two projects may share one.
 _Avoid_: Title, filename

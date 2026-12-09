@@ -4,7 +4,8 @@ Entry screen of Bedub. Premiere-Pro-like structure, minimal behavior.
 
 ## Layout
 
-- Top bar: Projects heading with count, then a search field (muted magnifier, `Search…` placeholder), sort selector (Last modified / Name A–Z) and New Project button.
+- Page header: Projects title with count, then the search field (muted magnifier,
+  `Search…` placeholder), the sort selector (Last modified / Name A–Z) and New Project.
 - Main area: grid of project cards — name, last modified date.
 - New Project dialog: name and location fields, Browse… (native folder picker), Cancel / Create.
 
