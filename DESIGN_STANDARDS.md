@@ -97,8 +97,9 @@ byte readout beside the percentage and prose in the Models section, stays Geist.
 
 ### Surfaces
 
-- `muted` `neutral-800` — background of project cards, text inputs, the search field, and the
-  sort button group
+- `muted` `#292929` — background of project cards, text inputs, the search field, and the
+  segmented filter and sort button groups; a step above the popover, whose surface is the
+  same neutral
 - `accent` `neutral-700` — background of a card under the pointer
 - `popover` `neutral-800` — background of dialogs and popovers
 - `secondary` `#1f1f1f` — background of the dialog footer band, sidebar, title bar, status bar

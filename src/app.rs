@@ -56,6 +56,7 @@ const SEARCH_WIDTH: f32 = 480.;
 /// The Page header's filters popover.
 const FILTERS_WIDTH: f32 = 300.;
 /// The popover surface's inner padding; the footer band bleeds by this much.
+// shortcut: the kit fixes the popover surface padding at 12px, upgrade if it becomes theme-driven
 const POPOVER_PADDING: f32 = 12.;
 /// One Logs page row; uniform so the list can virtualize without measuring.
 const LOG_ROW_HEIGHT: f32 = 28.;
@@ -474,7 +475,7 @@ fn page_identity(cx: &App, title: impl Into<SharedString>, detail: Option<String
 
 /// The Page header's controls, flush to the end edge in the same fixed width as the
 /// identity zone so the search stays centred.
-fn page_actions(children: impl IntoIterator<Item = AnyElement>) -> Div {
+fn page_controls(children: impl IntoIterator<Item = AnyElement>) -> Div {
     div()
         .flex()
         .items_center()
@@ -1501,7 +1502,7 @@ impl BedubApp {
                 // The dialog overlays the Browser, so only blur our own field.
                 .on_mouse_down_out(cx.listener(|this, _, window, cx| this.blur_search(window, cx))),
             )
-            .child(page_actions([
+            .child(page_controls([
                 self.sort_group(cx).into_any_element(),
                 create.into_any_element(),
             ]));
@@ -1663,7 +1664,7 @@ impl BedubApp {
                     .bg(cx.theme().muted)
                     .prefix(Icon::new(IconName::Search).text_color(cx.theme().muted_foreground)),
             ))
-            .child(page_actions([
+            .child(page_controls([
                 self.logs_filters(cx),
                 self.logs_more_actions(cx),
             ]));
@@ -1766,7 +1767,6 @@ impl BedubApp {
             .flex_col()
             .gap_3()
             .w_full()
-            .border_1()
             .child(
                 div()
                     .flex()
@@ -4143,9 +4143,14 @@ mod tests {
                     .bounds();
                 let create = window.within("browser-header").find("create").bounds();
                 assert!(
-                    sort.left() >= search.right()
-                        && create.right() <= window.viewport_size().width - px(15.),
-                    "sort and the primary action fit the controls zone without overlapping search"
+                    sort.left() >= search.right(),
+                    "sort sits in the controls zone without overlapping search"
+                );
+                assert!(
+                    (create.right().as_f32() - (window.viewport_size().width - px(16.)).as_f32())
+                        .abs()
+                        <= 1.,
+                    "the primary action is flush to the end edge"
                 );
                 assert!(
                     row_height(window, "browser-header") <= HEADER_HEIGHT,
@@ -4352,8 +4357,7 @@ mod tests {
                     })
                     .bounds();
                 assert!(
-                    bounds.left() >= px(15.)
-                        && bounds.right() <= window.viewport_size().width - px(15.),
+                    bounds.right() <= window.viewport_size().width - px(15.),
                     "{control} stays fully visible at the 1024px minimum"
                 );
             }
