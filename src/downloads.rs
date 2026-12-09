@@ -42,11 +42,20 @@ pub enum DownloadState {
     Paused,
     Downloaded,
     Failed,
+    Removing,
 }
 
 impl DownloadState {
     /// Whether the download still needs attention in the card menu or Download queue.
     pub fn is_unfinished(self) -> bool {
+        matches!(
+            self,
+            Self::Downloading | Self::Paused | Self::Failed | Self::Removing
+        )
+    }
+
+    /// Whether Cancel can stop the transfer and remove what it stored.
+    pub fn can_cancel(self) -> bool {
         matches!(self, Self::Downloading | Self::Paused | Self::Failed)
     }
 }
@@ -159,21 +168,23 @@ impl Downloads {
         }
     }
 
-    /// Stops the transfer and forgets the Model's local copy.
+    /// Stops the transfer and removes the Model's local copy.
     pub fn cancel(&mut self, index: usize) {
         let Some(model) = models::CATALOGUE.get(index) else {
             return;
         };
+        let state = self.snapshots[index].state;
+        if !state.can_cancel() {
+            return;
+        }
         self.restarts[index] = false;
         if let Some(worker) = self.workers[index].as_ref() {
+            // The engine removes the files once the stopping worker reports back.
             worker.control.cancel();
-            self.snapshots[index] = Download::default();
+            self.mark_removing(index);
             return;
         }
-        if !self.snapshots[index].state.is_unfinished() {
-            return;
-        }
-        self.forget(index, model);
+        self.remove(index, model);
     }
 
     /// Removes a finished Model's files.
@@ -182,8 +193,22 @@ impl Downloads {
             return;
         };
         if self.snapshots[index].state == DownloadState::Downloaded {
-            self.forget(index, model);
+            self.remove(index, model);
         }
+    }
+
+    /// Deletes the Model's folder on a worker thread so the UI never blocks on it.
+    fn remove(&mut self, index: usize, model: &'static Model) {
+        self.mark_removing(index);
+        self.workers[index] = Some(Worker::spawn_removal(model, self.root.clone()));
+    }
+
+    fn mark_removing(&mut self, index: usize) {
+        self.snapshots[index] = Download {
+            state: DownloadState::Removing,
+            bytes: 0,
+            error: None,
+        };
     }
 
     /// Applies worker progress and results; returns whether the app must keep polling.
@@ -217,12 +242,14 @@ impl Downloads {
                 let _ = worker.handle.join();
                 if worker.control.is_cancelled() {
                     // A cancel can arrive after the worker reported done, so remove the copy here.
-                    self.forget(index, &models::CATALOGUE[index]);
+                    self.remove(index, &models::CATALOGUE[index]);
                 } else {
                     apply_finish(&mut self.snapshots[index], index, finish);
                 }
                 // Only a requested stop restarts; a failure reports itself instead of retrying.
-                if std::mem::take(&mut self.restarts[index])
+                // Keep a deferred start through a removal, not past a finished or failed worker.
+                if self.snapshots[index].state != DownloadState::Removing
+                    && std::mem::take(&mut self.restarts[index])
                     && matches!(
                         self.snapshots[index].state,
                         DownloadState::Paused | DownloadState::NotDownloaded
@@ -250,16 +277,6 @@ impl Downloads {
             bytes,
         ));
     }
-
-    fn forget(&mut self, index: usize, model: &Model) {
-        match forget(&self.root, model) {
-            Ok(()) => self.snapshots[index] = Download::default(),
-            Err(error) => {
-                self.snapshots[index].state = DownloadState::Failed;
-                self.snapshots[index].error = Some(error);
-            }
-        }
-    }
 }
 
 impl std::ops::Index<usize> for Downloads {
@@ -276,6 +293,7 @@ enum Finish {
     Cancelled,
     Paused,
     Failed(String),
+    Removed(Result<(), String>),
 }
 
 /// How a worker stops early.
@@ -304,10 +322,8 @@ impl Worker {
             thread::spawn(move || {
                 let outcome = match run(model, &base_url, &root, &control, &progress) {
                     Ok(()) => Finish::Done,
-                    Err(Stop::Cancelled) => match forget(&root, model) {
-                        Ok(()) => Finish::Cancelled,
-                        Err(error) => Finish::Failed(error),
-                    },
+                    // The engine removes a cancelled Model's folder after this thread stops.
+                    Err(Stop::Cancelled) => Finish::Cancelled,
                     Err(Stop::Paused) => Finish::Paused,
                     Err(Stop::Failed(error)) => Finish::Failed(error),
                 };
@@ -317,6 +333,24 @@ impl Worker {
         Self {
             control,
             progress,
+            finish,
+            handle,
+        }
+    }
+
+    /// Deletes a Model's folder without touching the network.
+    fn spawn_removal(model: &'static Model, root: PathBuf) -> Self {
+        let finish = Arc::new(Mutex::new(None));
+        let handle = {
+            let finish = Arc::clone(&finish);
+            thread::spawn(move || {
+                *finish.lock().unwrap_or_else(poisoned) =
+                    Some(Finish::Removed(forget(&root, model)));
+            })
+        };
+        Self {
+            control: Arc::new(Control::default()),
+            progress: Arc::new(AtomicU64::new(0)),
             finish,
             handle,
         }
@@ -387,6 +421,11 @@ fn apply_finish(snapshot: &mut Download, index: usize, finish: Finish) {
             snapshot.error = None;
         }
         Finish::Failed(error) => {
+            snapshot.state = DownloadState::Failed;
+            snapshot.error = Some(error);
+        }
+        Finish::Removed(Ok(())) => *snapshot = Download::default(),
+        Finish::Removed(Err(error)) => {
             snapshot.state = DownloadState::Failed;
             snapshot.error = Some(error);
         }
@@ -1409,6 +1448,13 @@ mod tests {
         assert_eq!(downloads[0].bytes, model.bytes());
 
         downloads.delete(0);
+        assert_eq!(
+            downloads[0].state,
+            DownloadState::Removing,
+            "Delete shows the removal while it runs"
+        );
+        drain(&mut downloads);
+
         assert_eq!(downloads[0].state, DownloadState::NotDownloaded);
         assert!(!dir.exists(), "Delete reclaims the Model's folder");
         let _ = fs::remove_dir_all(root);
@@ -1425,7 +1471,9 @@ mod tests {
         downloads.snapshots[0].state = DownloadState::Downloading;
         downloads.workers[0] = Some(finished_worker(control, Some(Finish::Done)));
 
-        assert!(!downloads.poll());
+        assert!(downloads.poll(), "the removal starts once the worker stops");
+        assert_eq!(downloads[0].state, DownloadState::Removing);
+        drain(&mut downloads);
 
         assert_eq!(downloads[0].state, DownloadState::NotDownloaded);
         assert!(!dir.exists(), "Cancel removes the copy it raced with");
@@ -1442,8 +1490,8 @@ mod tests {
         assert!(control.is_cancelled(), "Cancel tells the transfer to stop");
         assert_eq!(
             downloads[0].state,
-            DownloadState::NotDownloaded,
-            "the card returns to Not downloaded at once"
+            DownloadState::Removing,
+            "the card shows the cleanup while the worker stops"
         );
 
         report.send(Finish::Cancelled).unwrap();
@@ -1466,8 +1514,123 @@ mod tests {
 
         downloads.cancel(0);
 
+        assert_eq!(
+            downloads[0].state,
+            DownloadState::Removing,
+            "the removal runs off the UI thread"
+        );
+        drain(&mut downloads);
+
         assert_eq!(downloads[0].state, DownloadState::NotDownloaded);
         assert!(!dir.exists(), "Cancel removes every file the Model stored");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn cancelling_a_failed_model_removes_every_file_and_returns_to_not_downloaded() {
+        let root = temp_root("cancel-failed");
+        let model = &models::CATALOGUE[0];
+        let dir = root.join(model.repo);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(part_path(&dir.join(model.files[0].name)), b"ab").unwrap();
+        let (base_url, server) = serve_status(404);
+        let mut downloads = Downloads::at(root.clone(), &base_url);
+
+        downloads.start(0);
+        drain(&mut downloads);
+        assert_eq!(downloads[0].state, DownloadState::Failed);
+
+        downloads.cancel(0);
+
+        assert_eq!(
+            downloads[0].state,
+            DownloadState::Removing,
+            "the removal runs off the UI thread"
+        );
+        drain(&mut downloads);
+
+        assert_eq!(downloads[0].state, DownloadState::NotDownloaded);
+        assert!(!dir.exists(), "Cancel removes every file the Model stored");
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn removing_one_model_leaves_another_model_untouched() {
+        let root = temp_root("removal-isolated");
+        let first = &models::CATALOGUE[0];
+        let second = &models::CATALOGUE[1];
+        let first_dir = store_complete_model(&root, first);
+        let second_dir = store_complete_model(&root, second);
+        let mut downloads = Downloads::at(root.clone(), "http://127.0.0.1:9");
+        assert_eq!(downloads[0].state, DownloadState::Downloaded);
+        assert_eq!(downloads[1].state, DownloadState::Downloaded);
+
+        downloads.delete(0);
+        drain(&mut downloads);
+
+        assert_eq!(downloads[0].state, DownloadState::NotDownloaded);
+        assert!(!first_dir.exists());
+        assert_eq!(
+            downloads[1].state,
+            DownloadState::Downloaded,
+            "the other Model keeps its state"
+        );
+        assert_eq!(downloads[1].bytes, second.bytes());
+        assert!(second_dir.exists(), "the other Model keeps its files");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_start_requested_during_removal_waits_then_starts_from_zero() {
+        let root = temp_root("start-during-removal");
+        let model = &models::CATALOGUE[0];
+        let dir = root.join(model.repo);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(part_path(&dir.join(model.files[0].name)), b"ab").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let (ranges, restarted) = mpsc::channel::<String>();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let (_, range) = read_request(&stream);
+            ranges.send(range.unwrap_or_default()).unwrap();
+        });
+
+        let mut downloads = Downloads::at(root.clone(), &base_url);
+        assert_eq!(downloads[0].state, DownloadState::Paused);
+
+        downloads.cancel(0);
+        downloads.start(0);
+        assert_eq!(
+            downloads[0].state,
+            DownloadState::Removing,
+            "the start waits while the files are removed"
+        );
+
+        let mut range = None;
+        for _ in 0..5_000 {
+            downloads.poll();
+            if downloads[0].state == DownloadState::Downloading {
+                assert_eq!(downloads[0].bytes, 0, "the fresh transfer starts from zero");
+            }
+            if let Ok(served) = restarted.try_recv() {
+                range = Some(served);
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        assert_eq!(
+            range.as_deref(),
+            Some(""),
+            "the deferred start requests the whole file once removal completes"
+        );
+        downloads.cancel(0);
+        drain(&mut downloads);
+        assert_eq!(downloads[0].state, DownloadState::NotDownloaded);
+        server.join().unwrap();
         let _ = fs::remove_dir_all(root);
     }
 
@@ -1480,13 +1643,13 @@ mod tests {
 
         assert_eq!(
             downloads[0].state,
-            DownloadState::NotDownloaded,
+            DownloadState::Removing,
             "the new download waits while the cancelled worker stops"
         );
         assert!(downloads.poll(), "the stopping worker is still running");
         assert_eq!(
             downloads[0].state,
-            DownloadState::NotDownloaded,
+            DownloadState::Removing,
             "no second transfer starts before the first has stopped"
         );
 
@@ -1690,6 +1853,8 @@ mod tests {
         fs::write(&dir, b"not a folder").unwrap();
 
         downloads.delete(0);
+        assert_eq!(downloads[0].state, DownloadState::Removing);
+        drain(&mut downloads);
 
         assert_eq!(
             downloads[0].state,

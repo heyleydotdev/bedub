@@ -53,6 +53,7 @@ const DIALOG_WIDTH: f32 = 500.;
 const DIALOG_PADDING: f32 = 16.;
 /// The download queue popover's width.
 const QUEUE_WIDTH: f32 = 340.;
+const REMOVING_LABEL: &str = "Removing…";
 /// The title bar's dropdown panels; the kit's default fits the short labels too tightly.
 const MENU_WIDTH: f32 = 200.;
 /// The download status readout mixes numbers with labels, so its digits must be tabular;
@@ -224,7 +225,9 @@ fn queue_tone(downloads: &[Download]) -> QueueTone {
     let states = || downloads.iter().map(|download| download.state);
     if states().any(|state| state == DownloadState::Failed) {
         QueueTone::Failed
-    } else if states().any(|state| state == DownloadState::Downloading) {
+    } else if states()
+        .any(|state| matches!(state, DownloadState::Downloading | DownloadState::Removing))
+    {
         QueueTone::Downloading
     } else {
         QueueTone::Paused
@@ -274,7 +277,7 @@ fn queue_actions(state: DownloadState) -> &'static [QueueAction] {
     const RESUME_CANCEL: &[QueueAction] = &[QueueAction::Resume, QueueAction::Cancel];
     const RETRY_CANCEL: &[QueueAction] = &[QueueAction::Retry, QueueAction::Cancel];
     match state {
-        DownloadState::NotDownloaded | DownloadState::Downloaded => NONE,
+        DownloadState::NotDownloaded | DownloadState::Downloaded | DownloadState::Removing => NONE,
         DownloadState::Downloading => PAUSE_CANCEL,
         DownloadState::Paused => RESUME_CANCEL,
         DownloadState::Failed => RETRY_CANCEL,
@@ -810,6 +813,7 @@ impl BedubApp {
 
     fn delete_download(&mut self, index: usize, cx: &mut Context<Self>) {
         self.downloads.delete(index);
+        self.pump_downloads(cx);
         cx.notify();
     }
 
@@ -1573,6 +1577,11 @@ impl BedubApp {
                         app.update(cx, |this, cx| this.retry_download(index, cx));
                     })
             }
+            DownloadState::Removing => Button::new(id("removing"))
+                .primary()
+                .icon(IconName::LoaderCircle)
+                .label(REMOVING_LABEL)
+                .disabled(true),
         };
 
         let mut row = div().flex().items_center().gap_2();
@@ -1609,7 +1618,7 @@ impl BedubApp {
                                 },
                             ));
 
-                    if state.is_unfinished() {
+                    if state.can_cancel() {
                         let cancel_app = app.clone();
                         menu = menu.separator().item(PopupMenuItem::new("Cancel").on_click(
                             move |_, _, cx| {
@@ -1742,31 +1751,32 @@ impl BedubApp {
                         .text_color(cx.theme().muted_foreground),
                 );
 
-            queue = queue.child(
+            let mut row = div().flex().flex_col().gap_1().w_full().child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap_1()
+                    .items_center()
+                    .gap_2()
                     .w_full()
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .w_full()
-                            .child(
-                                div().flex_1().min_w(px(0.)).child(
-                                    Label::new(model.voice.name)
-                                        .text_sm()
-                                        .font_weight(HEADING_WEIGHT)
-                                        .text_color(cx.theme().foreground),
-                                ),
-                            )
-                            .child(actions),
+                        div().flex_1().min_w(px(0.)).child(
+                            Label::new(model.voice.name)
+                                .text_sm()
+                                .font_weight(HEADING_WEIGHT)
+                                .text_color(cx.theme().foreground),
+                        ),
                     )
-                    .child(bar)
-                    .child(status_line),
+                    .child(actions),
             );
+            row = if download.state == DownloadState::Removing {
+                row.child(
+                    Label::new(REMOVING_LABEL)
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground),
+                )
+            } else {
+                row.child(bar).child(status_line)
+            };
+            queue = queue.child(row);
         }
 
         queue.into_any_element()
@@ -2773,6 +2783,9 @@ mod tests {
         downloads[0].state = DownloadState::Downloading;
         assert_eq!(queue_tone(&downloads), QueueTone::Downloading);
 
+        downloads[0].state = DownloadState::Removing;
+        assert_eq!(queue_tone(&downloads), QueueTone::Downloading);
+
         downloads[1].state = DownloadState::Failed;
         assert_eq!(queue_tone(&downloads), QueueTone::Failed);
     }
@@ -2794,6 +2807,7 @@ mod tests {
                 DownloadState::Failed,
                 &[QueueAction::Retry, QueueAction::Cancel][..],
             ),
+            (DownloadState::Removing, &[][..]),
         ];
         for (state, actions) in cases {
             assert_eq!(queue_actions(state), actions, "{state:?}");
@@ -3491,5 +3505,6 @@ mod tests {
         )]));
         assert!(has_unfinished_downloads(&[state(DownloadState::Paused)]));
         assert!(has_unfinished_downloads(&[state(DownloadState::Failed)]));
+        assert!(has_unfinished_downloads(&[state(DownloadState::Removing)]));
     }
 }

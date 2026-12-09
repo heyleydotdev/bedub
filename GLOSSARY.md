@@ -74,13 +74,26 @@ card's options menu.
 _Avoid_: Model detail page, settings
 
 **Download queue**:
-The Model downloads still in progress, paused or failed, with their state and progress,
-shown in the title bar's popover. Finished downloads leave the queue.
+The Model downloads still in progress, paused, failed or being removed, with their state and
+progress, shown in the title bar's popover. Finished downloads leave the queue.
 _Avoid_: Downloads page, transfers, jobs
 
 **Download error**:
 The cause a failed Model download reports in a dialog opened from its card.
 _Avoid_: Log, failure page
+
+**Cancel**:
+Stopping an unfinished Model download and removing the files it stored.
+_Avoid_: Stop, abort, remove
+
+**Delete**:
+Removing a downloaded Model's files from the machine.
+_Avoid_: Uninstall, remove
+
+**Removing**:
+The interval between asking to remove a Model's downloaded files and their being gone; the
+Model shows this state until it ends.
+_Avoid_: Deleting, cleaning up
 
 **Title-bar menu**:
 One of the File, Edit and Help menus in the app's title bar: a trigger and the panel of
