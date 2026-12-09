@@ -1,10 +1,11 @@
-use std::{path::PathBuf, time::Duration};
+use std::{path::PathBuf, rc::Rc, sync::mpsc::Receiver, time::Duration};
 
+use chrono::TimeZone as _;
 use gpui_kit::base::input::{InputBaseState, InputContextMenuCapabilities, InputModeKind};
 use gpui_kit::component::{
     button::{
         Button, ButtonCustomVariant, ButtonGroup, ButtonRounded, ButtonVariants as _,
-        DropdownButton,
+        DropdownButton, Toggle,
     },
     dialog::DialogFooter,
     form::{Field, Form},
@@ -20,13 +21,14 @@ use gpui_kit::component::{
     separator::Separator,
     sidebar::{Sidebar, SidebarMenu, SidebarMenuItem},
     tag::Tag,
-    ActiveTheme as _, Disableable as _, GlobalState, Icon, IconName, Selectable as _, Sizable as _,
-    TitleBar, WindowExt as _, TITLE_BAR_HEIGHT,
+    v_virtual_list, ActiveTheme as _, Disableable as _, GlobalState, Icon, IconName,
+    Selectable as _, Sizable as _, TitleBar, WindowExt as _, TITLE_BAR_HEIGHT,
 };
 use gpui_kit::{prelude::*, *};
 
 use crate::{
     downloads::{self, Download, DownloadState, Downloads},
+    logging::{self, Entry as LogEntry, Level as LogLevel, Source as LogSource},
     models,
     project::{now_millis, untitled_name, visible_projects, Project, Sort, Store},
     script,
@@ -46,6 +48,8 @@ const GRID_GAP: f32 = 16.;
 const GRID_PADDING: f32 = 48.;
 /// The header band shared by the Editor and Settings page.
 const HEADER_HEIGHT: f32 = 48.;
+/// One Logs page row; uniform so the list can virtualize without measuring.
+const LOG_ROW_HEIGHT: f32 = 28.;
 /// The Settings page's section sidebar; the content column takes the rest.
 const SETTINGS_SIDEBAR_WIDTH: f32 = 240.;
 const DIALOG_WIDTH: f32 = 500.;
@@ -74,6 +78,7 @@ actions!(
         Exit,
         About,
         Settings,
+        Logs,
         Back,
         Forward
     ]
@@ -119,6 +124,7 @@ enum Location {
     Browser,
     Editor(String),
     Settings { under: Option<String> },
+    Logs,
 }
 
 /// One entry in the Settings page's sidebar. Models lists the Model catalogue; the
@@ -158,7 +164,7 @@ impl SettingsSection {
             Self::Editor => "How the Script editor behaves: line breaks, auto-save, zoom.",
             Self::Models => "The Model catalogue: download and manage Models.",
             Self::Downloads => "Where Models download to, and how many at once.",
-            Self::Advanced => "Data folder, logs and reset.",
+            Self::Advanced => "Data folder and reset.",
         }
     }
 
@@ -390,7 +396,11 @@ fn app_menus(state: MenuState) -> Vec<Menu> {
             MenuItem::separator(),
             MenuItem::action("Select All", SelectAllAction).disabled(!state.can_select_all()),
         ]),
-        Menu::new("Help").items([MenuItem::action(format!("About {APP_NAME}"), About)]),
+        Menu::new("Help").items([
+            MenuItem::action("Logs", Logs),
+            MenuItem::separator(),
+            MenuItem::action(format!("About {APP_NAME}"), About),
+        ]),
     ]
 }
 
@@ -444,6 +454,24 @@ pub struct BedubApp {
     settings_section: SettingsSection,
     /// The Settings page root; Escape needs focus inside the page to reach it.
     settings_focus: FocusHandle,
+    logs_open: bool,
+    /// The Logs page root; Escape needs focus inside the page to reach it.
+    logs_focus: FocusHandle,
+    logs_search: Entity<InputState>,
+    logs_query: String,
+    /// The folder the page reads; `logging::dir()` in the app, a temp folder in tests.
+    logs_dir: PathBuf,
+    /// Error, Warn, Info — the levels the page shows.
+    logs_levels: [bool; 3],
+    /// The source the page shows; `None` is every source.
+    logs_source: Option<LogSource>,
+    /// The newest entries loaded from disk, capped at `RECENT_LIMIT`.
+    logs_entries: Vec<LogEntry>,
+    /// Indices into `logs_entries` that pass the filters, newest first.
+    logs_visible: Vec<usize>,
+    logs_sub: Option<Receiver<LogEntry>>,
+    /// Bumped when the page closes, so its tail task stops.
+    logs_generation: u64,
     history: History,
     downloads: Downloads,
     downloads_ticking: bool,
@@ -458,6 +486,7 @@ pub struct BedubApp {
     error: Option<String>,
     _search_sub: Subscription,
     _script_sub: Subscription,
+    _logs_search_sub: Subscription,
 }
 
 impl BedubApp {
@@ -480,12 +509,26 @@ impl BedubApp {
             }
         });
 
+        let logs_search =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search logs\u{2026}"));
+        let logs_search_sub = cx.subscribe(&logs_search, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.logs_query = this.logs_search.read(cx).value().to_string();
+                this.refilter_logs();
+                cx.notify();
+            }
+        });
+
         let this = cx.entity().downgrade();
         let window_close = this.clone();
         window.on_window_should_close(cx, move |_, cx| {
-            window_close
+            let saved = window_close
                 .update(cx, |this, cx| this.save_script(cx))
-                .unwrap_or(true)
+                .unwrap_or(true);
+            if saved {
+                LogEntry::new(LogLevel::Info, LogSource::App, "Bedub closing").write();
+            }
+            saved
         });
 
         // Global so Ctrl+W works with nothing focused, not only inside the Editor;
@@ -504,6 +547,7 @@ impl BedubApp {
         // dispatch also lets the menu dismiss before About takes focus.
         on_window_action::<About>(cx, this.clone(), BedubApp::open_about);
         on_window_action::<Settings>(cx, this.clone(), BedubApp::open_settings);
+        on_window_action::<Logs>(cx, this.clone(), BedubApp::open_logs);
 
         Self {
             projects: store.list(),
@@ -514,6 +558,17 @@ impl BedubApp {
             settings_open: false,
             settings_section: SettingsSection::default(),
             settings_focus: cx.focus_handle(),
+            logs_open: false,
+            logs_focus: cx.focus_handle(),
+            logs_search,
+            logs_query: String::new(),
+            logs_dir: logging::dir(),
+            logs_levels: [true; 3],
+            logs_source: None,
+            logs_entries: Vec::new(),
+            logs_visible: Vec::new(),
+            logs_sub: None,
+            logs_generation: 0,
             history: History::new(),
             downloads: Downloads::load(),
             downloads_ticking: false,
@@ -524,6 +579,7 @@ impl BedubApp {
             error: None,
             _search_sub: search_sub,
             _script_sub: script_sub,
+            _logs_search_sub: logs_search_sub,
         }
     }
 
@@ -615,7 +671,10 @@ impl BedubApp {
 
     /// Creates the Project and lists it; an error stays with the dialog.
     fn create_project(&mut self, name: &str, location: &str) -> Result<(), String> {
-        self.store.create(name, &PathBuf::from(location.trim()))?;
+        let project = self.store.create(name, &PathBuf::from(location.trim()))?;
+        LogEntry::new(LogLevel::Info, LogSource::Project, "Created project")
+            .project(project.id)
+            .write();
         self.error = None;
         self.reload();
         Ok(())
@@ -624,11 +683,17 @@ impl BedubApp {
     fn open_project(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         match self.store.touch(id) {
             Ok(project) => {
+                LogEntry::new(LogLevel::Info, LogSource::Project, "Opened project")
+                    .project(project.id.clone())
+                    .write();
                 self.show_editor(&project, window, cx);
                 self.history.record(Location::Editor(id.to_owned()));
                 cx.notify();
             }
-            Err(e) => self.error = Some(e),
+            Err(e) => {
+                LogEntry::new(LogLevel::Error, LogSource::Project, e.clone()).write();
+                self.error = Some(e);
+            }
         }
     }
 
@@ -640,12 +705,15 @@ impl BedubApp {
         window.focus(&self.script.read(cx).focus_handle(cx), cx);
         self.open = Some(project.clone());
         self.settings_open = false;
+        self.close_logs();
         self.error = None;
     }
 
     /// The screen the app is showing, in the shape history records.
     fn current_location(&self) -> Location {
-        if self.settings_open {
+        if self.logs_open {
+            Location::Logs
+        } else if self.settings_open {
             Location::Settings {
                 under: self.open.as_ref().map(|project| project.id.clone()),
             }
@@ -660,7 +728,7 @@ impl BedubApp {
     fn location_available(&self, location: &Location) -> bool {
         match location {
             Location::Editor(id) => self.projects.iter().any(|project| &project.id == id),
-            Location::Browser | Location::Settings { .. } => true,
+            Location::Browser | Location::Settings { .. } | Location::Logs => true,
         }
     }
 
@@ -671,6 +739,9 @@ impl BedubApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if !matches!(location, Location::Logs) {
+            self.close_logs();
+        }
         match location {
             Location::Browser => {
                 self.open = None;
@@ -704,6 +775,10 @@ impl BedubApp {
                 window.focus(&self.settings_focus, cx);
                 true
             }
+            Location::Logs => {
+                self.show_logs(window, cx);
+                true
+            }
         }
     }
 
@@ -733,8 +808,14 @@ impl BedubApp {
             cx.notify();
             return;
         }
+        let id = self.open.as_ref().map(|project| project.id.clone());
         self.apply_location(&Location::Browser, window, cx);
         self.history.record(Location::Browser);
+        if let Some(id) = id {
+            LogEntry::new(LogLevel::Info, LogSource::Project, "Closed project")
+                .project(id)
+                .write();
+        }
         cx.notify();
     }
 
@@ -743,6 +824,93 @@ impl BedubApp {
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let under = self.open.as_ref().map(|project| project.id.clone());
         self.navigate_to(Location::Settings { under }, window, cx);
+    }
+
+    fn open_logs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.navigate_to(Location::Logs, window, cx);
+    }
+
+    /// Loads the newest entries, starts the live feed and focuses the page.
+    fn show_logs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_open = false;
+        self.logs_open = true;
+        self.error = None;
+        // Subscribe before reading, so an entry written during the read still reaches the page.
+        self.logs_sub = Some(logging::subscribe());
+        self.logs_entries = logging::read_recent(&self.logs_dir, logging::RECENT_LIMIT);
+        self.refilter_logs();
+        self.start_logs_tail(cx);
+        window.focus(&self.logs_focus, cx);
+        cx.notify();
+    }
+
+    fn close_logs(&mut self) {
+        if self.logs_open {
+            self.logs_open = false;
+            // The running tail task sees the new generation and stops.
+            self.logs_generation += 1;
+            self.logs_sub = None;
+            self.logs_entries.clear();
+            self.logs_visible.clear();
+        }
+    }
+
+    /// Appends entries written while the page is open, keeping the in-memory window bounded.
+    fn start_logs_tail(&mut self, cx: &mut Context<Self>) {
+        self.logs_generation += 1;
+        let generation = self.logs_generation;
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(250))
+                .await;
+            let keep = this
+                .update(cx, |this, cx| {
+                    if this.logs_generation != generation {
+                        return false;
+                    }
+                    let Some(sub) = &this.logs_sub else {
+                        return false;
+                    };
+                    let mut changed = false;
+                    while let Ok(entry) = sub.try_recv() {
+                        this.logs_entries.push(entry);
+                        changed = true;
+                    }
+                    if changed {
+                        let excess = this
+                            .logs_entries
+                            .len()
+                            .saturating_sub(logging::RECENT_LIMIT);
+                        if excess > 0 {
+                            this.logs_entries.drain(..excess);
+                        }
+                        this.refilter_logs();
+                        cx.notify();
+                    }
+                    true
+                })
+                .unwrap_or(false);
+            if !keep {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    fn refilter_logs(&mut self) {
+        let query = self.logs_query.to_lowercase();
+        let levels = self.logs_levels;
+        let source = self.logs_source;
+        self.logs_visible = self
+            .logs_entries
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, entry)| levels[entry.level.index()])
+            .filter(|(_, entry)| source.is_none_or(|source| entry.source == source))
+            .filter(|(_, entry)| query.is_empty() || entry.matches(&query))
+            .map(|(index, _)| index)
+            .collect();
     }
 
     fn history_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -891,6 +1059,7 @@ impl BedubApp {
 
     fn exit_app(&mut self, cx: &mut Context<Self>) {
         if self.save_script(cx) {
+            LogEntry::new(LogLevel::Info, LogSource::App, "Bedub exiting").write();
             cx.quit();
         } else {
             cx.notify();
@@ -965,6 +1134,9 @@ impl BedubApp {
                 true
             }
             Err(e) => {
+                LogEntry::new(LogLevel::Error, LogSource::Project, e.clone())
+                    .project(project.id.clone())
+                    .write();
                 self.error = Some(e);
                 false
             }
@@ -1048,8 +1220,18 @@ impl BedubApp {
 
     fn delete_project(&mut self, id: &str, cx: &mut Context<Self>) {
         match self.store.delete(id) {
-            Ok(()) => self.error = None,
-            Err(e) => self.error = Some(e),
+            Ok(()) => {
+                LogEntry::new(LogLevel::Info, LogSource::Project, "Deleted project")
+                    .project(id.to_owned())
+                    .write();
+                self.error = None;
+            }
+            Err(e) => {
+                LogEntry::new(LogLevel::Error, LogSource::Project, e.clone())
+                    .project(id.to_owned())
+                    .write();
+                self.error = Some(e);
+            }
         }
         self.reload();
         cx.notify();
@@ -1061,10 +1243,10 @@ impl BedubApp {
         }
     }
 
-    /// Escape leaves the Settings page; dialogs render outside this tree and
-    /// handle their own.
+    /// Escape leaves the Settings or Logs page; dialogs render outside this tree
+    /// and handle their own.
     fn on_root_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings_open && event.keystroke.key == "escape" {
+        if (self.settings_open || self.logs_open) && event.keystroke.key == "escape" {
             self.history_back(window, cx);
         }
     }
@@ -1356,6 +1538,266 @@ impl BedubApp {
             .w(px(SETTINGS_SIDEBAR_WIDTH))
             .child(menu)
             .into_any_element()
+    }
+
+    /// The Logs page: filters over a virtualized list of the newest entries.
+    fn logs_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        let count = if self.logs_visible.len() == self.logs_entries.len() {
+            format!("{} entries", self.logs_entries.len())
+        } else {
+            format!(
+                "{} of {} entries",
+                self.logs_visible.len(),
+                self.logs_entries.len()
+            )
+        };
+
+        let header = page_header(cx)
+            .id("logs-header")
+            .child(Label::new("Logs").text_base().font_weight(HEADING_WEIGHT))
+            .child(
+                Label::new(count)
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground),
+            )
+            .child(div().flex_1())
+            .child(
+                Button::new("logs-open-folder")
+                    .label("Open folder")
+                    .small()
+                    .on_click(cx.listener(|this, _, _, _| this.open_log_folder())),
+            )
+            .child(Button::new("logs-clear").label("Clear").small().on_click(
+                cx.listener(|this, _, window, cx| this.open_clear_logs_dialog(window, cx)),
+            ));
+
+        let body = if self.logs_visible.is_empty() {
+            let empty = if self.logs_entries.is_empty() {
+                "No log entries yet."
+            } else {
+                "No entries match these filters."
+            };
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    Label::new(empty)
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground),
+                )
+                .into_any_element()
+        } else {
+            let sizes: Rc<Vec<Size<Pixels>>> = Rc::new(
+                (0..self.logs_visible.len())
+                    .map(|_| size(px(0.), px(LOG_ROW_HEIGHT)))
+                    .collect(),
+            );
+            let list = v_virtual_list(
+                cx.entity(),
+                "logs-list",
+                sizes,
+                move |this, range, _, cx| range.filter_map(|ix| this.log_row(ix, cx)).collect(),
+            );
+            div().flex_1().min_h(px(0.)).child(list).into_any_element()
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .font_weight(BODY_WEIGHT)
+            .overflow_hidden()
+            .track_focus(&self.logs_focus)
+            .child(header)
+            .child(self.logs_toolbar(cx))
+            .child(body)
+            .into_any_element()
+    }
+
+    fn logs_toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .px_4()
+            .py_3()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                div().flex_1().min_w(px(0.)).child(
+                    Input::new(&self.logs_search)
+                        .id("logs-search")
+                        .bg(cx.theme().muted)
+                        .prefix(
+                            Icon::new(IconName::Search).text_color(cx.theme().muted_foreground),
+                        ),
+                ),
+            )
+            .child(self.level_toggles(cx))
+            .child(self.source_toggles(cx))
+            .into_any_element()
+    }
+
+    fn level_toggles(&self, cx: &mut Context<Self>) -> AnyElement {
+        let app = cx.entity();
+        let mut group = div().flex().items_center().gap_1();
+        for (index, label) in ["Error", "Warn", "Info"].into_iter().enumerate() {
+            let app = app.clone();
+            group = group.child(
+                Toggle::new(format!("log-level-{index}"))
+                    .label(label)
+                    .small()
+                    .checked(self.logs_levels[index])
+                    .on_click(move |checked, _, cx| {
+                        app.update(cx, |this, cx| {
+                            this.logs_levels[index] = *checked;
+                            this.refilter_logs();
+                            cx.notify();
+                        });
+                    }),
+            );
+        }
+        group.into_any_element()
+    }
+
+    fn source_toggles(&self, cx: &mut Context<Self>) -> AnyElement {
+        let app = cx.entity();
+        let mut group = div().flex().items_center().gap_1();
+        for (index, (source, label)) in [
+            (None, "All"),
+            (Some(LogSource::App), "App"),
+            (Some(LogSource::Project), "Project"),
+            (Some(LogSource::Download), "Download"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let app = app.clone();
+            group = group.child(
+                Toggle::new(format!("log-source-{index}"))
+                    .label(label)
+                    .small()
+                    .checked(self.logs_source == source)
+                    .on_click(move |_, _, cx| {
+                        app.update(cx, |this, cx| {
+                            this.logs_source = source;
+                            this.refilter_logs();
+                            cx.notify();
+                        });
+                    }),
+            );
+        }
+        group.into_any_element()
+    }
+
+    fn log_row(&self, index: usize, cx: &App) -> Option<AnyElement> {
+        let entry = self.logs_entries.get(*self.logs_visible.get(index)?)?;
+        let level_color = match entry.level {
+            LogLevel::Error => cx.theme().danger,
+            LogLevel::Warn => cx.theme().warning,
+            LogLevel::Info => cx.theme().muted_foreground,
+        };
+        let time = chrono::Local
+            .timestamp_millis_opt(entry.time)
+            .single()
+            .map(|time| time.format("%m-%d %H:%M:%S").to_string())
+            .unwrap_or_else(|| entry.time.to_string());
+
+        let mut message = entry.message.clone();
+        if let Some(project) = &entry.project {
+            message.push_str(&format!("  \u{00b7}  project {project}"));
+        }
+        if let Some(model) = &entry.model {
+            message.push_str(&format!("  \u{00b7}  {model}"));
+        }
+
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .w_full()
+                .h(px(LOG_ROW_HEIGHT))
+                .px_4()
+                .text_sm()
+                .child(
+                    Label::new(time)
+                        .w(px(120.))
+                        .text_color(cx.theme().muted_foreground)
+                        .whitespace_nowrap(),
+                )
+                .child(
+                    Label::new(entry.level.label())
+                        .w(px(44.))
+                        .text_color(level_color),
+                )
+                .child(
+                    Label::new(entry.source.label())
+                        .w(px(72.))
+                        .text_color(cx.theme().muted_foreground)
+                        .whitespace_nowrap(),
+                )
+                .child(
+                    Label::new(message)
+                        .flex_1()
+                        .min_w(px(0.))
+                        .whitespace_nowrap()
+                        .overflow_hidden(),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn open_clear_logs_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let app = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |alert, _, cx| {
+            let app = app.clone();
+            alert
+                .bg(cx.theme().popover)
+                .pb(px(0.))
+                .title("Clear logs?")
+                .description("This deletes every saved log entry. This cannot be undone.")
+                .footer(
+                    dialog_footer(cx)
+                        .child(
+                            Button::new("clear-logs-cancel")
+                                .label("Cancel")
+                                .flex_1()
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("clear-logs-confirm")
+                                .label("Clear")
+                                .danger()
+                                .flex_1()
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    let _ = app.update(cx, |this, cx| this.clear_logs(cx));
+                                }),
+                        ),
+                )
+        });
+    }
+
+    fn clear_logs(&mut self, cx: &mut Context<Self>) {
+        logging::clear();
+        self.logs_entries.clear();
+        self.logs_visible.clear();
+        LogEntry::new(LogLevel::Info, LogSource::App, "Cleared logs").write();
+        cx.notify();
+    }
+
+    fn open_log_folder(&mut self) {
+        if let Err(error) = logging::open_folder(&self.logs_dir) {
+            LogEntry::new(
+                LogLevel::Error,
+                LogSource::App,
+                format!("Could not open the log folder: {error}"),
+            )
+            .write();
+        }
     }
 
     fn open_model_info_dialog(
@@ -1816,7 +2258,9 @@ impl BedubApp {
 
 impl Render for BedubApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let content = if self.settings_open {
+        let content = if self.logs_open {
+            self.logs_page(cx)
+        } else if self.settings_open {
             self.settings_page(window, cx)
         } else if let Some(project) = self.open.clone() {
             self.editor_view(&project, cx)
@@ -2301,6 +2745,7 @@ mod tests {
     };
     use crate::{
         downloads::{Download, DownloadState, Downloads},
+        logging::{Entry as LogEntry, Level as LogLevel, Source as LogSource, FILE_NAME},
         project::{now_millis, Project, Store},
     };
     use gpui_kit::base::input::InputContextMenuCapabilities;
@@ -2637,8 +3082,11 @@ mod tests {
     }
 
     #[test]
-    fn help_offers_about_bedub() {
-        assert_eq!(menu_labels("Help", MenuState::default()), ["About Bedub"]);
+    fn help_offers_logs_then_about_bedub() {
+        assert_eq!(
+            menu_labels("Help", MenuState::default()),
+            ["Logs", "-", "About Bedub"]
+        );
     }
 
     #[test]
@@ -3307,7 +3755,7 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             type_search(window, cx, "bedub");
             open_menu(window, cx, "Help");
-            window.within("popup-menu").click(0usize, cx);
+            window.within("popup-menu").click(2usize, cx); // Logs, separator, About
         })
         .unwrap();
         cx.wait_for(window, UI_TIMEOUT, |window, _| {
@@ -3321,6 +3769,77 @@ mod tests {
             );
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn logs_page_lists_entries_and_filters_them(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("bedub-logs-page-{}", now_millis()));
+        fs::create_dir_all(&dir).unwrap();
+        let entries = [
+            LogEntry::new(LogLevel::Info, LogSource::App, "Bedub started"),
+            LogEntry::new(LogLevel::Info, LogSource::Project, "Opened project").project("42"),
+            LogEntry::new(LogLevel::Error, LogSource::Download, "Download failed").model("repo"),
+        ];
+        let mut lines = String::new();
+        for entry in &entries {
+            lines.push_str(&serde_json::to_string(entry).unwrap());
+            lines.push('\n');
+        }
+        fs::write(dir.join(FILE_NAME), lines).unwrap();
+
+        let (window, app) = open_bedub(cx);
+        app.update(cx, |app, _| app.logs_dir = dir.clone());
+
+        cx.update_window(window, |_, window, cx| {
+            open_menu(window, cx, "Help");
+            window.within("popup-menu").click(0usize, cx); // Logs
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| app.read(cx).logs_open)
+            .await;
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(drawn(window, "3 entries"), "the page counts every entry");
+            window.click("logs-search", cx);
+            window.input("failed", cx);
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(drawn(window, "1 of 3 entries"), "search narrows the page");
+        })
+        .unwrap();
+
+        cx.update_window(window, |_, window, cx| window.click("log-level-0", cx))
+            .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                drawn(window, "0 of 3 entries"),
+                "the level toggle narrows the page"
+            );
+        })
+        .unwrap();
+
+        cx.update_window(window, |_, window, cx| window.click("logs-clear", cx))
+            .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("clear-logs-confirm").is_some(),
+                "Clear asks before deleting the Log"
+            );
+            window.click("clear-logs-cancel", cx);
+        })
+        .unwrap();
+
+        cx.update_window(window, |_, window, cx| window.click("nav-back", cx))
+            .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| !app.read(cx).logs_open)
+            .await;
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[gpui_kit::test]
@@ -3431,7 +3950,7 @@ mod tests {
         dismiss_menu(cx, window).await;
         cx.update_window(window, |_, window, cx| {
             open_menu(window, cx, "Help");
-            window.within("popup-menu").click(0usize, cx);
+            window.within("popup-menu").click(2usize, cx); // Logs, separator, About
         })
         .unwrap();
         cx.wait_for(window, UI_TIMEOUT, |window, _| {

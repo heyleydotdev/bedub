@@ -1,0 +1,41 @@
+# 0002 — Structured JSON Lines logging with an in-app Logs page
+
+## Status
+
+Accepted.
+
+## Context
+
+Bedub had no logging: a failure surfaced once in a dialog or banner and then vanished, so a
+user could not show what led to it. The app already keeps per-user data under
+`app_data_dir()`, has no async runtime, and must stay responsive while a viewer holds
+thousands of rows.
+
+## Decision
+
+Bedub writes its own Log entries as JSON Lines under `<app_data>/logs/`, one object per line
+with time, level, source, message and optional Project or Model ids. Files rotate by size at
+2 MB, keeping three. A hand-rolled `logging` module owns the file behind a mutex and writes
+synchronously, because the app records events rather than progress; a panic hook writes
+through the same path. The Help > Logs page loads only the newest 5,000 entries, renders
+them in a virtualized list, appends live entries while open, and frees them on close.
+Filters cover level, source and free text. The home directory is redacted from messages;
+Script text, Project names and secrets are never logged.
+
+## Considered Options
+
+- **`tracing` plus `tracing-subscriber`**: captures gpui's internal events, but adds a
+  filter stack and still needs a custom layer for the in-app feed. Rejected for a feature
+  that records only Bedub's own events.
+- **One JSON array rewritten on append**: easier to read as a whole, but slower and
+  corruptible on a crash. JSON Lines keeps every complete line.
+- **Daily rotation**: needs local-date bookkeeping for little benefit; size rotation keeps
+  the folder bounded without date handling.
+
+## Consequences
+
+- gpui's internal `tracing` events stay invisible in the Log; install a subscriber if they
+  become necessary.
+- The Logs page shows the newest 5,000 entries; older ones remain on disk until rotation.
+- Synchronous writes can pause a caller briefly on a slow disk. The app logs events, not
+  per-frame or per-poll work.

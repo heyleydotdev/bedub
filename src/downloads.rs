@@ -20,6 +20,7 @@ use sha2::{Digest, Sha256};
 use ureq::Agent;
 
 use crate::{
+    logging::{Entry, Level, Source},
     models::{self, Model, ModelFile},
     project,
 };
@@ -131,6 +132,7 @@ impl Downloads {
         } else {
             self.spawn(index);
         }
+        log(Level::Info, index, "Started download");
     }
 
     /// Stops transferring at the next chunk, keeping the part files.
@@ -144,6 +146,7 @@ impl Downloads {
         if self.snapshots[index].state == DownloadState::Downloading {
             self.snapshots[index].state = DownloadState::Paused;
         }
+        log(Level::Info, index, "Paused download");
     }
 
     /// Continues a paused Model from the bytes already on disk.
@@ -159,6 +162,7 @@ impl Downloads {
             }
             None => self.spawn(index),
         }
+        log(Level::Info, index, "Resumed download");
     }
 
     /// Continues a failed Model from the bytes already on disk.
@@ -182,8 +186,10 @@ impl Downloads {
             // The engine removes the files once the stopping worker reports back.
             worker.control.cancel();
             self.mark_removing(index);
+            log(Level::Info, index, "Cancelled download");
             return;
         }
+        log(Level::Info, index, "Cancelled download");
         self.remove(index, model);
     }
 
@@ -193,6 +199,7 @@ impl Downloads {
             return;
         };
         if self.snapshots[index].state == DownloadState::Downloaded {
+            log(Level::Info, index, "Deleting model files");
             self.remove(index, model);
         }
     }
@@ -414,6 +421,7 @@ fn apply_finish(snapshot: &mut Download, index: usize, finish: Finish) {
                 bytes: models::CATALOGUE[index].bytes(),
                 error: None,
             };
+            log(Level::Info, index, "Download finished");
         }
         Finish::Cancelled => *snapshot = Download::default(),
         Finish::Paused => {
@@ -421,15 +429,33 @@ fn apply_finish(snapshot: &mut Download, index: usize, finish: Finish) {
             snapshot.error = None;
         }
         Finish::Failed(error) => {
+            log(Level::Error, index, &format!("Download failed: {error}"));
             snapshot.state = DownloadState::Failed;
             snapshot.error = Some(error);
         }
-        Finish::Removed(Ok(())) => *snapshot = Download::default(),
+        Finish::Removed(Ok(())) => {
+            *snapshot = Download::default();
+            log(Level::Info, index, "Model files removed");
+        }
         Finish::Removed(Err(error)) => {
+            log(
+                Level::Error,
+                index,
+                &format!("Could not remove model files: {error}"),
+            );
             snapshot.state = DownloadState::Failed;
             snapshot.error = Some(error);
         }
     }
+}
+
+fn log(level: Level, index: usize, message: &str) {
+    let Some(model) = models::CATALOGUE.get(index) else {
+        return;
+    };
+    Entry::new(level, Source::Download, message)
+        .model(model.repo)
+        .write();
 }
 
 /// What the files on disk say about a Model.

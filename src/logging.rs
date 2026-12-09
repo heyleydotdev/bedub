@@ -1,0 +1,487 @@
+//! The app's persistent Log: one JSON object per line, rotated by size, read back
+//! by the Logs page. Writes are synchronous because the app logs events, not
+//! progress; there is no queue to bound or flush on exit.
+
+use std::{
+    collections::VecDeque,
+    fs::{self, File, OpenOptions},
+    io::{self, BufRead, BufReader, Write},
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{
+        mpsc::{self, Receiver, SyncSender, TrySendError},
+        Mutex, OnceLock,
+    },
+};
+
+use serde::{Deserialize, Serialize};
+
+/// A log file rotates once it passes this size.
+const MAX_BYTES: u64 = 2 * 1024 * 1024;
+/// `bedub.jsonl` plus two rotated files.
+const KEEP_FILES: usize = 3;
+/// How many entries the Logs page keeps in memory.
+pub const RECENT_LIMIT: usize = 5_000;
+pub(crate) const FILE_NAME: &str = "bedub.jsonl";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Level {
+    Error,
+    Warn,
+    Info,
+}
+
+impl Level {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Error => "Error",
+            Self::Warn => "Warn",
+            Self::Info => "Info",
+        }
+    }
+
+    /// Position in the Logs page's level toggles.
+    pub fn index(self) -> usize {
+        match self {
+            Self::Error => 0,
+            Self::Warn => 1,
+            Self::Info => 2,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Source {
+    App,
+    Project,
+    Download,
+}
+
+impl Source {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::App => "App",
+            Self::Project => "Project",
+            Self::Download => "Download",
+        }
+    }
+}
+
+/// One recorded event. `project` and `model` carry ids, never names or Script text.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Entry {
+    pub time: i64,
+    pub level: Level,
+    pub source: Source,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+impl Entry {
+    pub fn new(level: Level, source: Source, message: impl Into<String>) -> Self {
+        Self {
+            time: crate::project::now_millis() as i64,
+            level,
+            source,
+            message: message.into(),
+            project: None,
+            model: None,
+        }
+    }
+
+    pub fn project(mut self, id: impl Into<String>) -> Self {
+        self.project = Some(id.into());
+        self
+    }
+
+    pub fn model(mut self, repo: impl Into<String>) -> Self {
+        self.model = Some(repo.into());
+        self
+    }
+
+    /// Whether this entry contains `query`, already lowercased.
+    pub fn matches(&self, query: &str) -> bool {
+        self.message.to_lowercase().contains(query)
+            || self
+                .project
+                .as_deref()
+                .is_some_and(|project| project.to_lowercase().contains(query))
+            || self
+                .model
+                .as_deref()
+                .is_some_and(|model| model.to_lowercase().contains(query))
+    }
+
+    pub fn write(self) {
+        write(self);
+    }
+}
+
+static SINK: OnceLock<Mutex<Option<Sink>>> = OnceLock::new();
+static SUBSCRIBERS: OnceLock<Mutex<Vec<SyncSender<Entry>>>> = OnceLock::new();
+
+/// The folder holding the Log files.
+pub fn dir() -> PathBuf {
+    crate::project::app_data_dir().join("logs")
+}
+
+/// Opens the Log for appending; safe to call once at startup.
+pub fn init() {
+    let sink = Sink::open(&dir()).ok();
+    let _ = SINK.set(Mutex::new(sink));
+    let _ = SUBSCRIBERS.set(Mutex::new(Vec::new()));
+}
+
+/// Logs a panic through the same file, then runs the previous hook.
+pub fn install_panic_hook() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let location = info
+            .location()
+            .map(|location| format!("{}:{}", location.file(), location.line()))
+            .unwrap_or_else(|| "unknown location".to_owned());
+        let payload = info.payload();
+        let message = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("panic");
+        Entry::new(
+            Level::Error,
+            Source::App,
+            format!("Panic at {location}: {message}"),
+        )
+        .write();
+        previous(info);
+    }));
+}
+
+/// The newest entries across every kept file, oldest first.
+pub fn read_recent(dir: &Path, limit: usize) -> Vec<Entry> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mut entries = VecDeque::with_capacity(limit);
+    for number in (1..KEEP_FILES).rev() {
+        read_into(
+            &dir.join(format!("{FILE_NAME}.{number}")),
+            limit,
+            &mut entries,
+        );
+    }
+    read_into(&dir.join(FILE_NAME), limit, &mut entries);
+    entries.into()
+}
+
+/// Deletes every kept file and starts a fresh one.
+pub fn clear() {
+    if let Some(sink) = SINK.get() {
+        let mut sink = sink.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(sink) = sink.as_mut() {
+            let _ = sink.clear();
+        }
+    }
+}
+
+/// Reveals a Log folder in the platform file manager.
+pub fn open_folder(folder: &Path) -> io::Result<()> {
+    fs::create_dir_all(folder)?;
+    #[cfg(target_os = "windows")]
+    let program = "explorer";
+    #[cfg(target_os = "macos")]
+    let program = "open";
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    let program = "xdg-open";
+    Command::new(program).arg(folder).spawn().map(|_| ())
+}
+
+/// A live feed of entries written from now on; dropping the receiver ends it.
+pub fn subscribe() -> Receiver<Entry> {
+    let (sender, receiver) = mpsc::sync_channel(256);
+    if let Some(subscribers) = SUBSCRIBERS.get() {
+        if let Ok(mut subscribers) = subscribers.lock() {
+            subscribers.push(sender);
+        }
+    }
+    receiver
+}
+
+fn write(mut entry: Entry) {
+    entry.message = redact(&entry.message);
+    if let Some(sink) = SINK.get() {
+        let mut sink = sink.lock().unwrap_or_else(|error| error.into_inner());
+        let failed = match sink.as_mut() {
+            Some(sink) => sink.write(&entry).is_err(),
+            None => false,
+        };
+        // A failed write (full disk, removed folder) disables logging instead of
+        // retrying and spamming every call site.
+        if failed {
+            *sink = None;
+        }
+    }
+    broadcast(&entry);
+}
+
+fn broadcast(entry: &Entry) {
+    let Some(subscribers) = SUBSCRIBERS.get() else {
+        return;
+    };
+    let Ok(mut subscribers) = subscribers.lock() else {
+        return;
+    };
+    subscribers.retain(|subscriber| match subscriber.try_send(entry.clone()) {
+        Ok(()) | Err(TrySendError::Full(_)) => true,
+        Err(TrySendError::Disconnected(_)) => false,
+    });
+}
+
+/// Replaces the user's home folder with `~` in anything that may carry a path.
+fn redact(message: &str) -> String {
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .ok();
+    match home {
+        Some(home) if !home.is_empty() => redact_with(message, &home),
+        _ => message.to_owned(),
+    }
+}
+
+fn redact_with(message: &str, home: &str) -> String {
+    let forward = home.replace('\\', "/");
+    message.replace(home, "~").replace(&forward, "~")
+}
+
+fn read_into(path: &Path, limit: usize, entries: &mut VecDeque<Entry>) {
+    let Ok(file) = File::open(path) else {
+        return;
+    };
+    for line in BufReader::new(file).lines() {
+        let Ok(line) = line else {
+            break;
+        };
+        let Ok(entry) = serde_json::from_str::<Entry>(&line) else {
+            // A crash can leave one partial line; skip it and keep the rest.
+            continue;
+        };
+        if entries.len() == limit {
+            entries.pop_front();
+        }
+        entries.push_back(entry);
+    }
+}
+
+struct Sink {
+    dir: PathBuf,
+    file: Option<File>,
+    bytes: u64,
+    limit: u64,
+}
+
+impl Sink {
+    fn open(dir: &Path) -> io::Result<Self> {
+        Self::open_with_limit(dir, MAX_BYTES)
+    }
+
+    fn open_with_limit(dir: &Path, limit: u64) -> io::Result<Self> {
+        fs::create_dir_all(dir)?;
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join(FILE_NAME))?;
+        let bytes = file.metadata()?.len();
+        Ok(Self {
+            dir: dir.to_owned(),
+            file: Some(file),
+            bytes,
+            limit,
+        })
+    }
+
+    fn write(&mut self, entry: &Entry) -> io::Result<()> {
+        let mut line = serde_json::to_vec(entry).map_err(io::Error::other)?;
+        line.push(b'\n');
+        let file = self
+            .file
+            .as_mut()
+            .ok_or_else(|| io::Error::other("the log file is closed"))?;
+        file.write_all(&line)?;
+        file.flush()?;
+        self.bytes += line.len() as u64;
+        if self.bytes >= self.limit {
+            self.rotate()?;
+        }
+        Ok(())
+    }
+
+    fn rotate(&mut self) -> io::Result<()> {
+        self.file = None;
+        let base = self.dir.join(FILE_NAME);
+        let _ = fs::remove_file(self.dir.join(format!("{FILE_NAME}.{}", KEEP_FILES - 1)));
+        for number in (1..KEEP_FILES - 1).rev() {
+            let from = self.dir.join(format!("{FILE_NAME}.{number}"));
+            let to = self.dir.join(format!("{FILE_NAME}.{}", number + 1));
+            rename_if_present(&from, &to)?;
+        }
+        rename_if_present(&base, &self.dir.join(format!("{FILE_NAME}.1")))?;
+        self.file = Some(File::create(&base)?);
+        self.bytes = 0;
+        Ok(())
+    }
+
+    fn clear(&mut self) -> io::Result<()> {
+        self.file = None;
+        remove_if_present(&self.dir.join(FILE_NAME))?;
+        for number in 1..KEEP_FILES {
+            remove_if_present(&self.dir.join(format!("{FILE_NAME}.{number}")))?;
+        }
+        self.file = Some(File::create(self.dir.join(FILE_NAME))?);
+        self.bytes = 0;
+        Ok(())
+    }
+}
+
+fn rename_if_present(from: &Path, to: &Path) -> io::Result<()> {
+    match fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn remove_if_present(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("bedub-log-{label}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn entry(message: &str) -> Entry {
+        Entry::new(Level::Info, Source::App, message)
+    }
+
+    #[test]
+    fn writes_and_reads_entries_in_order() {
+        let dir = temp_dir("order");
+        let mut sink = Sink::open(&dir).unwrap();
+        for message in ["first", "second", "third"] {
+            sink.write(&entry(message)).unwrap();
+        }
+
+        let entries = read_recent(&dir, 10);
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.message.as_str())
+                .collect::<Vec<_>>(),
+            ["first", "second", "third"]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotation_keeps_the_newest_entries() {
+        let dir = temp_dir("rotate");
+        let mut sink = Sink::open_with_limit(&dir, 120).unwrap();
+        for number in 0..20 {
+            sink.write(&entry(&format!("entry-{number:02}"))).unwrap();
+        }
+
+        assert!(dir.join(format!("{FILE_NAME}.1")).exists());
+        let entries = read_recent(&dir, 100);
+        assert_eq!(entries.last().unwrap().message, "entry-19");
+        assert!(entries.len() < 20);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_recent_keeps_the_newest_limit() {
+        let dir = temp_dir("limit");
+        let mut sink = Sink::open(&dir).unwrap();
+        for number in 0..5 {
+            sink.write(&entry(&format!("entry-{number}"))).unwrap();
+        }
+
+        let entries = read_recent(&dir, 2);
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.message.as_str())
+                .collect::<Vec<_>>(),
+            ["entry-3", "entry-4"]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_recent_skips_a_partial_line() {
+        let dir = temp_dir("partial");
+        fs::write(
+            dir.join(FILE_NAME),
+            "not json\n{\"time\":1,\"level\":\"info\",\"source\":\"app\",\"message\":\"ok\"}\n",
+        )
+        .unwrap();
+
+        let entries = read_recent(&dir, 10);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].message, "ok");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_removes_every_file() {
+        let dir = temp_dir("clear");
+        let mut sink = Sink::open_with_limit(&dir, 120).unwrap();
+        for number in 0..10 {
+            sink.write(&entry(&format!("entry-{number}"))).unwrap();
+        }
+
+        sink.clear().unwrap();
+        assert!(read_recent(&dir, 10).is_empty());
+        assert!(!dir.join(format!("{FILE_NAME}.1")).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn home_directory_is_redacted() {
+        assert_eq!(
+            redact_with(
+                "could not write C:\\Users\\max\\Bedub\\logs",
+                "C:\\Users\\max"
+            ),
+            "could not write ~\\Bedub\\logs"
+        );
+        assert_eq!(
+            redact_with("could not open C:/Users/max/Bedub", "C:\\Users\\max"),
+            "could not open ~/Bedub"
+        );
+    }
+
+    #[test]
+    fn search_matches_message_project_and_model() {
+        let entry = entry("Download failed")
+            .project("1700000000000")
+            .model("dialoglk/SinhalaVITS-TTS-M1");
+        assert!(entry.matches("download"));
+        assert!(entry.matches("1700000"));
+        assert!(entry.matches("sinhalavits"));
+        assert!(!entry.matches("missing"));
+    }
+}

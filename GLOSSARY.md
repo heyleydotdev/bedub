@@ -118,3 +118,21 @@ _Avoid_: Last focused, stale focus, global focus
 **Navigation history**:
 The trail of visited screens the title bar's Back and Forward chevrons move through.
 _Avoid_: Breadcrumbs, stack
+
+**Log**:
+The record of events that happened while Bedub ran, kept across restarts so a problem can
+be understood after the fact.
+_Avoid_: Console, output, diagnostics
+
+**Log entry**:
+One event in the Log: when it happened, its level, its source, and what happened.
+_Avoid_: Line, message, row
+
+**Log source**:
+The part of Bedub a Log entry came from: the app itself, a Project, or a Model download.
+_Avoid_: Category, module, target
+
+**Logs page**:
+The screen, opened from Help > Logs, that shows the Log newest first and filters it by
+level, source and text.
+_Avoid_: Console, debug panel, diagnostics screen
