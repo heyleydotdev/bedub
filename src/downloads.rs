@@ -9,8 +9,8 @@ use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Condvar, Mutex, MutexGuard,
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, MutexGuard,
     },
     thread::{self, JoinHandle},
     time::Duration,
@@ -77,7 +77,7 @@ pub struct Downloads {
     base_url: String,
     snapshots: Vec<Download>,
     workers: Vec<Option<Worker>>,
-    /// Set when a start was requested while the previous worker was still stopping.
+    /// Set when a start or resume was requested while the previous worker was still stopping.
     restarts: Vec<bool>,
 }
 
@@ -130,6 +130,8 @@ impl Downloads {
             return;
         };
         worker.control.pause();
+        // A pause after a Resume that has not taken effect must not restart the worker.
+        self.restarts[index] = false;
         if self.snapshots[index].state == DownloadState::Downloading {
             self.snapshots[index].state = DownloadState::Paused;
         }
@@ -141,8 +143,9 @@ impl Downloads {
             return;
         }
         match self.workers.get(index).and_then(Option::as_ref) {
-            Some(worker) => {
-                worker.control.resume();
+            // The old worker stops for the pause and the next one re-requests the rest.
+            Some(_) => {
+                self.restarts[index] = true;
                 self.snapshots[index].state = DownloadState::Downloading;
             }
             None => self.spawn(index),
@@ -161,6 +164,7 @@ impl Downloads {
         let Some(model) = models::CATALOGUE.get(index) else {
             return;
         };
+        self.restarts[index] = false;
         if let Some(worker) = self.workers[index].as_ref() {
             worker.control.cancel();
             self.snapshots[index] = Download::default();
@@ -224,20 +228,7 @@ impl Downloads {
                 }
             }
         }
-        self.workers.iter().enumerate().any(|(index, worker)| {
-            let Some(worker) = worker else {
-                return false;
-            };
-            match self.snapshots[index].state {
-                DownloadState::Downloading | DownloadState::NotDownloaded => true,
-                // A worker that has not parked yet may still finish or fail; keep looking.
-                DownloadState::Paused => {
-                    !worker.control.parked()
-                        || worker.finish.lock().unwrap_or_else(poisoned).is_some()
-                }
-                DownloadState::Downloaded | DownloadState::Failed => false,
-            }
-        })
+        self.workers.iter().any(Option::is_some)
     }
 
     fn spawn(&mut self, index: usize) {
@@ -279,12 +270,14 @@ impl std::ops::Index<usize> for Downloads {
 enum Finish {
     Done,
     Cancelled,
+    Paused,
     Failed(String),
 }
 
 /// How a worker stops early.
 enum Stop {
     Cancelled,
+    Paused,
     Failed(String),
 }
 
@@ -311,6 +304,7 @@ impl Worker {
                         Ok(()) => Finish::Cancelled,
                         Err(error) => Finish::Failed(error),
                     },
+                    Err(Stop::Paused) => Finish::Paused,
                     Err(Stop::Failed(error)) => Finish::Failed(error),
                 };
                 *finish.lock().unwrap_or_else(poisoned) = Some(outcome);
@@ -329,9 +323,6 @@ impl Worker {
 #[derive(Default)]
 struct Control {
     state: Mutex<ControlState>,
-    wake: Condvar,
-    /// Whether the worker is parked on a pause rather than still finishing a chunk.
-    parked: AtomicBool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -347,36 +338,17 @@ impl Control {
         *self.lock() = ControlState::Paused;
     }
 
-    fn resume(&self) {
-        *self.lock() = ControlState::Running;
-        self.wake.notify_all();
-    }
-
     fn cancel(&self) {
         *self.lock() = ControlState::Cancelled;
-        self.wake.notify_all();
     }
 
-    /// Blocks while paused and returns an error once cancelled.
+    /// Returns once the worker may continue, or how it must stop.
     fn check(&self) -> Result<(), Stop> {
-        let mut state = self.lock();
-        loop {
-            match *state {
-                ControlState::Running => {
-                    self.parked.store(false, Ordering::Relaxed);
-                    return Ok(());
-                }
-                ControlState::Cancelled => return Err(Stop::Cancelled),
-                ControlState::Paused => {
-                    self.parked.store(true, Ordering::Relaxed);
-                    state = self.wake.wait(state).unwrap_or_else(poisoned);
-                }
-            }
+        match *self.lock() {
+            ControlState::Running => Ok(()),
+            ControlState::Paused => Err(Stop::Paused),
+            ControlState::Cancelled => Err(Stop::Cancelled),
         }
-    }
-
-    fn parked(&self) -> bool {
-        self.parked.load(Ordering::Relaxed)
     }
 
     fn is_cancelled(&self) -> bool {
@@ -402,6 +374,10 @@ fn apply_finish(snapshot: &mut Download, index: usize, finish: Finish) {
             };
         }
         Finish::Cancelled => *snapshot = Download::default(),
+        Finish::Paused => {
+            snapshot.state = DownloadState::Paused;
+            snapshot.error = None;
+        }
         Finish::Failed(error) => {
             snapshot.state = DownloadState::Failed;
             snapshot.error = Some(error);
@@ -443,9 +419,10 @@ fn stored_bytes(root: &Path, model: &Model) -> u64 {
         .iter()
         .map(|file| match file_len(&dir.join(file.name)) {
             Some(bytes) if bytes == file.bytes => file.bytes,
+            // An oversized part is discarded on the next attempt, so it stores nothing.
             _ => file_len(&part_path(&dir.join(file.name)))
-                .unwrap_or(0)
-                .min(file.bytes),
+                .filter(|&have| have <= file.bytes)
+                .unwrap_or(0),
         })
         .sum()
 }
@@ -492,7 +469,7 @@ fn run(
         let path = dir.join(file.name);
         if file_len(&path) == Some(file.bytes) {
             done += file.bytes;
-            progress.store(done, Ordering::Relaxed);
+            progress.fetch_max(done, Ordering::Relaxed);
             continue;
         }
         if path.exists() {
@@ -513,12 +490,10 @@ fn run(
             )?;
         }
         finish_file(file, &part, &path)?;
-        control.check()?;
 
         done += file.bytes;
-        progress.store(done, Ordering::Relaxed);
+        progress.fetch_max(done, Ordering::Relaxed);
     }
-    control.check()?;
     Ok(())
 }
 
@@ -563,13 +538,18 @@ fn fetch(
     let mut reader = response.into_reader();
     let mut chunk = vec![0; CHUNK_BYTES];
     loop {
-        let read = reader
-            .read(&mut chunk)
-            .map_err(|error| Stop::Failed(format!("The download stopped: {error}")))?;
+        let read = match reader.read(&mut chunk) {
+            Ok(read) => read,
+            Err(error) => {
+                // A pause cannot interrupt a blocking read, so it must win over the timeout.
+                control.check()?;
+                return Err(Stop::Failed(format!("The download stopped: {error}")));
+            }
+        };
         if read == 0 {
             break;
         }
-        // Check after reading so a pause holds the chunk in memory instead of losing it.
+        // A pause stops the worker; the next attempt re-requests the rest with Range.
         control.check()?;
         out.write_all(&chunk[..read])
             .map_err(|error| Stop::Failed(format!("Could not write to disk: {error}")))?;
@@ -579,7 +559,7 @@ fn fetch(
                 "The server sent more data than the Model file should hold.".to_owned(),
             ));
         }
-        progress.store(done + have, Ordering::Relaxed);
+        progress.fetch_max(done + have, Ordering::Relaxed);
     }
     out.sync_all()
         .map_err(|error| Stop::Failed(format!("Could not finish writing to disk: {error}")))
@@ -647,7 +627,8 @@ mod tests {
     use std::{
         collections::HashMap,
         io::{BufRead, BufReader},
-        net::TcpListener,
+        net::{TcpListener, TcpStream},
+        sync::mpsc,
     };
 
     fn temp_root(label: &str) -> PathBuf {
@@ -678,6 +659,78 @@ mod tests {
         files: Vec<(&'static str, Vec<u8>)>,
         requests: usize,
     ) -> (String, JoinHandle<Vec<String>>) {
+        serve_with(files, requests, true)
+    }
+
+    /// Serves named files over HTTP but answers every request with the whole file.
+    fn serve_ignoring_range(
+        files: Vec<(&'static str, Vec<u8>)>,
+        requests: usize,
+    ) -> (String, JoinHandle<Vec<String>>) {
+        serve_with(files, requests, false)
+    }
+
+    /// Reads one HTTP request and returns the requested file name and its Range.
+    fn read_request(stream: &TcpStream) -> (String, Option<String>) {
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut request = String::new();
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                break;
+            }
+            request.push_str(&line);
+        }
+        let name = request
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|path| path.rsplit('/').next())
+            .unwrap_or("")
+            .to_owned();
+        let range = request.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("range")
+                .then(|| value.trim().to_owned())
+        });
+        (name, range)
+    }
+
+    /// The byte offset a Range request asks to continue from.
+    fn range_start(range: &Option<String>) -> usize {
+        range
+            .as_deref()
+            .and_then(|range| range.strip_prefix("bytes="))
+            .and_then(|range| range.split('-').next())
+            .and_then(|start| start.parse::<usize>().ok())
+            .unwrap_or(0)
+    }
+
+    /// The status line and headers for a body served from `start`.
+    fn response_head(len: usize, start: usize) -> String {
+        if start > 0 {
+            format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{}/{len}\r\nConnection: close\r\n\r\n",
+                len - start,
+                len - 1
+            )
+        } else {
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n")
+        }
+    }
+
+    fn respond(stream: &mut TcpStream, body: &[u8], start: usize) {
+        stream
+            .write_all(response_head(body.len(), start).as_bytes())
+            .unwrap();
+        stream.write_all(&body[start..]).unwrap();
+    }
+
+    fn serve_with(
+        files: Vec<(&'static str, Vec<u8>)>,
+        requests: usize,
+        honour_range: bool,
+    ) -> (String, JoinHandle<Vec<String>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let files: HashMap<&'static str, Vec<u8>> = files.into_iter().collect();
@@ -687,53 +740,16 @@ mod tests {
                 let Ok((mut stream, _)) = listener.accept() else {
                     break;
                 };
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut request = String::new();
-                loop {
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
-                        break;
-                    }
-                    request.push_str(&line);
-                }
-                let name = request
-                    .lines()
-                    .next()
-                    .and_then(|line| line.split_whitespace().nth(1))
-                    .and_then(|path| path.rsplit('/').next())
-                    .unwrap_or("");
-                let range = request.lines().find_map(|line| {
-                    let (name, value) = line.split_once(':')?;
-                    name.eq_ignore_ascii_case("range")
-                        .then(|| value.trim().to_owned())
-                });
+                let (name, range) = read_request(&stream);
                 ranges.push(range.clone().unwrap_or_default());
 
-                let body = files.get(name).cloned().unwrap_or_default();
-                let start = range
-                    .as_deref()
-                    .and_then(|range| range.strip_prefix("bytes="))
-                    .and_then(|range| range.split('-').next())
-                    .and_then(|start| start.parse::<usize>().ok())
-                    .unwrap_or(0)
-                    .min(body.len());
-                let rest = &body[start..];
-                let head = if start > 0 {
-                    format!(
-                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nConnection: close\r\n\r\n",
-                        rest.len(),
-                        start,
-                        body.len() - 1,
-                        body.len()
-                    )
+                let body = files.get(name.as_str()).cloned().unwrap_or_default();
+                let start = if honour_range {
+                    range_start(&range).min(body.len())
                 } else {
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        rest.len()
-                    )
+                    0
                 };
-                stream.write_all(head.as_bytes()).unwrap();
-                stream.write_all(rest).unwrap();
+                respond(&mut stream, &body, start);
             }
             ranges
         });
@@ -746,6 +762,7 @@ mod tests {
         match run(model, base_url, root, &control, &progress) {
             Ok(()) => Finish::Done,
             Err(Stop::Cancelled) => Finish::Cancelled,
+            Err(Stop::Paused) => Finish::Paused,
             Err(Stop::Failed(error)) => Finish::Failed(error),
         }
     }
@@ -814,7 +831,7 @@ mod tests {
     }
 
     #[test]
-    fn a_partial_file_resumes_with_a_range_request() {
+    fn a_partial_model_scans_as_paused_and_resumes_with_a_range_request() {
         let weights = b"the weight bytes".to_vec();
         let model = test_model(vec![ModelFile {
             name: "voice.pth",
@@ -828,12 +845,219 @@ mod tests {
         let have = 4;
         fs::write(dir.join("voice.pth.part"), &weights[..have]).unwrap();
 
+        let paused = scan(&root, &model);
+        assert_eq!(paused.state, DownloadState::Paused);
+        assert_eq!(
+            paused.bytes, have as u64,
+            "the restart sees the bytes already on disk"
+        );
+
         let outcome = finish(&model, &base_url, &root);
 
         assert!(matches!(outcome, Finish::Done));
         assert_eq!(fs::read(dir.join("voice.pth")).unwrap(), weights);
         assert!(!dir.join("voice.pth.part").exists());
         assert_eq!(server.join().unwrap(), [format!("bytes={have}-")]);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn pause_stops_the_worker_and_resume_ranges_from_the_part() {
+        let body = b"0123456789abcdef".to_vec();
+        let model = test_model(vec![ModelFile {
+            name: "voice.pth",
+            bytes: body.len() as u64,
+            sha256: Some(checksum(&body)),
+        }]);
+        let root = temp_root("pause-resume");
+        let dir = root.join("test/repo");
+        fs::create_dir_all(&dir).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let (release, wait) = mpsc::channel::<()>();
+        let served = body.clone();
+        let server = thread::spawn(move || {
+            let mut ranges = Vec::new();
+
+            // Send half the body, then stand still until the test pauses.
+            let (mut stream, _) = listener.accept().unwrap();
+            let (_, range) = read_request(&stream);
+            ranges.push(range.unwrap_or_default());
+            stream
+                .write_all(response_head(served.len(), 0).as_bytes())
+                .unwrap();
+            stream.write_all(&served[..8]).unwrap();
+            wait.recv().unwrap();
+            stream.write_all(&served[8..]).unwrap();
+
+            let (mut stream, _) = listener.accept().unwrap();
+            let (_, range) = read_request(&stream);
+            let start = range_start(&range);
+            ranges.push(range.unwrap_or_default());
+            respond(&mut stream, &served, start);
+            ranges
+        });
+
+        let control = Arc::new(Control::default());
+        let progress = Arc::new(AtomicU64::new(0));
+        let outcome = thread::scope(|scope| {
+            let worker = {
+                let control = Arc::clone(&control);
+                let progress = Arc::clone(&progress);
+                let model = &model;
+                let base_url = &base_url;
+                let root = &root;
+                scope.spawn(move || run(model, base_url, root, &control, &progress))
+            };
+            let part = dir.join("voice.pth.part");
+            let mut have = 0;
+            for _ in 0..5_000 {
+                have = file_len(&part).unwrap_or(0);
+                if have == 8 {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(have, 8, "the worker wrote the first chunk before pausing");
+            control.pause();
+            release.send(()).unwrap();
+            worker.join().unwrap()
+        });
+
+        assert!(matches!(outcome, Err(Stop::Paused)));
+        assert_eq!(
+            file_len(&dir.join("voice.pth.part")),
+            Some(8),
+            "Pause keeps the bytes already written"
+        );
+
+        let progress = AtomicU64::new(0);
+        let outcome = run(&model, &base_url, &root, &Control::default(), &progress);
+
+        assert!(matches!(outcome, Ok(())));
+        assert_eq!(fs::read(dir.join("voice.pth")).unwrap(), body);
+        assert_eq!(server.join().unwrap(), ["", "bytes=8-"]);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_server_that_ignores_range_restarts_the_file_from_zero() {
+        let weights = b"the weight bytes".to_vec();
+        let model = test_model(vec![ModelFile {
+            name: "voice.pth",
+            bytes: weights.len() as u64,
+            sha256: Some(checksum(&weights)),
+        }]);
+        let (base_url, server) = serve_ignoring_range(vec![("voice.pth", weights.clone())], 1);
+        let root = temp_root("ignored-range");
+        let dir = root.join("test/repo");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("voice.pth.part"), &weights[..4]).unwrap();
+
+        let outcome = finish(&model, &base_url, &root);
+
+        assert!(matches!(outcome, Finish::Done));
+        assert_eq!(fs::read(dir.join("voice.pth")).unwrap(), weights);
+        assert_eq!(server.join().unwrap(), ["bytes=4-"]);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_partial_longer_than_expected_is_discarded_and_downloaded_again() {
+        let weights = b"the weight bytes".to_vec();
+        let model = test_model(vec![ModelFile {
+            name: "voice.pth",
+            bytes: weights.len() as u64,
+            sha256: Some(checksum(&weights)),
+        }]);
+        let (base_url, server) = serve(vec![("voice.pth", weights.clone())], 1);
+        let root = temp_root("oversized");
+        let dir = root.join("test/repo");
+        fs::create_dir_all(&dir).unwrap();
+        let mut oversized = weights.clone();
+        oversized.extend_from_slice(b"extra");
+        fs::write(dir.join("voice.pth.part"), oversized).unwrap();
+
+        let outcome = finish(&model, &base_url, &root);
+
+        assert!(matches!(outcome, Finish::Done));
+        assert_eq!(fs::read(dir.join("voice.pth")).unwrap(), weights);
+        assert_eq!(server.join().unwrap(), [""]);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_dropped_connection_fails_and_retry_resumes_from_the_part() {
+        let body = b"0123456789abcdef".to_vec();
+        let model = test_model(vec![ModelFile {
+            name: "voice.pth",
+            bytes: body.len() as u64,
+            sha256: Some(checksum(&body)),
+        }]);
+        let root = temp_root("dropped-retry");
+        let dir = root.join("test/repo");
+        fs::create_dir_all(&dir).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let served = body.clone();
+        let server = thread::spawn(move || {
+            let mut ranges = Vec::new();
+
+            // Promise the whole body but deliver half, then drop the connection.
+            let (mut stream, _) = listener.accept().unwrap();
+            let (_, range) = read_request(&stream);
+            ranges.push(range.unwrap_or_default());
+            stream
+                .write_all(response_head(served.len(), 0).as_bytes())
+                .unwrap();
+            stream.write_all(&served[..8]).unwrap();
+            drop(stream);
+
+            let (mut stream, _) = listener.accept().unwrap();
+            let (_, range) = read_request(&stream);
+            let start = range_start(&range);
+            ranges.push(range.unwrap_or_default());
+            respond(&mut stream, &served, start);
+            ranges
+        });
+
+        let failed = finish(&model, &base_url, &root);
+
+        assert!(
+            matches!(failed, Finish::Failed(_)),
+            "a dropped connection fails the Model"
+        );
+        assert_eq!(file_len(&dir.join("voice.pth.part")), Some(8));
+
+        let outcome = finish(&model, &base_url, &root);
+
+        assert!(matches!(outcome, Finish::Done));
+        assert_eq!(fs::read(dir.join("voice.pth")).unwrap(), body);
+        assert_eq!(server.join().unwrap(), ["", "bytes=8-"]);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_worker_that_stops_for_a_pause_keeps_the_model_paused() {
+        let root = temp_root("paused-worker");
+        let model = &models::CATALOGUE[0];
+        let dir = root.join(model.repo);
+        fs::create_dir_all(&dir).unwrap();
+        let part = part_path(&dir.join(model.files[0].name));
+        fs::write(&part, b"ab").unwrap();
+        let mut downloads = Downloads::at(root.clone(), "http://127.0.0.1:9");
+        downloads.snapshots[0].state = DownloadState::Downloading;
+        downloads.workers[0] = Some(finished_worker(
+            Arc::new(Control::default()),
+            Some(Finish::Paused),
+        ));
+
+        assert!(!downloads.poll());
+
+        assert_eq!(downloads[0].state, DownloadState::Paused);
+        assert!(part.exists(), "Pause keeps the part file");
         let _ = fs::remove_dir_all(root);
     }
 
@@ -881,6 +1105,16 @@ mod tests {
         assert_eq!(paused.state, DownloadState::Paused);
         assert_eq!(paused.bytes, 2);
 
+        let oversized = temp_root("scan-oversized");
+        let dir = oversized.join("test/repo");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("voice.pth.part"), b"abcdef").unwrap();
+        assert_eq!(
+            scan(&oversized, &model).state,
+            DownloadState::NotDownloaded,
+            "an oversized part is discarded, so it stores nothing"
+        );
+
         let complete = temp_root("scan-complete");
         let dir = complete.join("test/repo");
         fs::create_dir_all(&dir).unwrap();
@@ -891,6 +1125,7 @@ mod tests {
 
         let _ = fs::remove_dir_all(missing);
         let _ = fs::remove_dir_all(partial);
+        let _ = fs::remove_dir_all(oversized);
         let _ = fs::remove_dir_all(complete);
     }
 

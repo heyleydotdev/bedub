@@ -67,10 +67,11 @@ Downloads go to `<app-data>/Bedub/models/<repository>/` (APPDATA on Windows,
 - When a file finishes, its size is checked; the weights' SHA-256 is also checked against
   the Hugging Face LFS hash. Only then is the part renamed into place. A mismatch discards
   the part and fails the download with the reason.
-- Pause stops the worker at the next chunk and keeps the parts. Resume continues them.
-  Retry continues after a failure. Cancel stops the worker and deletes the Model's folder.
+- Pause stops the worker at the next chunk and keeps the parts. Resume starts a new
+  worker that continues them with a Range request. Retry continues after a failure.
+  Cancel stops the worker and deletes the Model's folder.
 - One worker thread per Model; all started Models transfer in parallel. The app polls
-  progress every 100 ms while anything is downloading.
+  progress every 100 ms while a worker is running.
 
 ## Out of scope (v1)
 
