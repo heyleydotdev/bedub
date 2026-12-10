@@ -135,27 +135,11 @@ fn replace_all(text: &str, mut mapping: Vec<(String, String)>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde::Deserialize;
-
-    const GOLDEN_JSON: &str = include_str!("../tests/fixtures/text_frontend/golden.json");
-
-    #[derive(Deserialize)]
-    struct Golden {
-        cases: Vec<GoldenCase>,
-    }
-
-    #[derive(Deserialize)]
-    struct GoldenCase {
-        name: String,
-        sinhala: String,
-        romanized: String,
-    }
+    use crate::test_fixtures::golden;
 
     #[test]
     fn every_golden_case_romanizes_exactly_as_the_reference() {
-        let golden: Golden = serde_json::from_str(GOLDEN_JSON).unwrap();
-
-        for case in golden.cases {
+        for case in golden().cases {
             assert_eq!(
                 sinhala_to_roman(&case.sinhala),
                 case.romanized,
