@@ -34,6 +34,7 @@ use crate::{
     models,
     project::{now_millis, untitled_name, visible_projects, Project, Sort, Store},
     script,
+    synthesis::Synthesis,
 };
 
 /// Narrowest a Project card may get; the grid only adds a column once it fits.
@@ -553,6 +554,8 @@ pub struct BedubApp {
     history: History,
     downloads: Downloads,
     downloads_ticking: bool,
+    /// The engine that owns the ONNX session; it lives as long as the app.
+    synthesis: Synthesis,
     script: Entity<TextareaState>,
     /// The focus active when a title-bar menu trigger was pressed; its dropdown
     /// dispatches there so Edit reaches the field being edited.
@@ -652,6 +655,7 @@ impl BedubApp {
             history: History::new(),
             downloads: Downloads::load(),
             downloads_ticking: false,
+            synthesis: Synthesis::load(),
             script,
             menu_focus: None,
             menu_text: None,
@@ -1142,6 +1146,7 @@ impl BedubApp {
 
     fn delete_download(&mut self, index: usize, cx: &mut Context<Self>) {
         self.downloads.delete(index);
+        self.synthesis.release(index);
         self.pump_downloads(cx);
         cx.notify();
     }
@@ -3033,7 +3038,9 @@ mod tests {
     use crate::{
         downloads::{Download, DownloadState, Downloads},
         logging::{Entry as LogEntry, Level as LogLevel, Source as LogSource, FILE_NAME},
+        models::Model,
         project::{now_millis, Project, Store},
+        synthesis::{Runner, Synthesis},
     };
     use gpui_kit::base::input::InputContextMenuCapabilities;
     use gpui_kit::base::test_support;
@@ -3045,7 +3052,12 @@ mod tests {
         AnyWindowHandle, AppContext as _, Entity, MouseButton, NavigationDirection, TestAppContext,
         WindowOptions,
     };
-    use std::{fs, path::PathBuf, time::Duration};
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
 
     const UI_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -3120,26 +3132,62 @@ mod tests {
         bottom_of(window, scope) - top_of(window, scope)
     }
 
+    /// A Synthesis runner that records the worker's calls and never touches a GPU.
+    struct FakeEngine(Arc<Mutex<Vec<String>>>);
+
+    impl Runner for FakeEngine {
+        fn load(&mut self, model: &'static Model, _dir: &Path) -> Result<(), String> {
+            self.0.lock().unwrap().push(format!("load {}", model.repo));
+            Ok(())
+        }
+
+        fn synthesize(&mut self, text: &str) -> Result<Vec<u8>, String> {
+            self.0.lock().unwrap().push(format!("synthesize {text}"));
+            Ok(Vec::new())
+        }
+
+        fn unload(&mut self) {
+            self.0.lock().unwrap().push("unload".to_owned());
+        }
+    }
+
     fn open_bedub(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<BedubApp>) {
+        let (window, app, _engine) = open_bedub_with_engine(cx);
+        (window, app)
+    }
+
+    /// Opens the Browser with a fake Synthesis engine that records the runner's calls.
+    fn open_bedub_with_engine(
+        cx: &mut TestAppContext,
+    ) -> (AnyWindowHandle, Entity<BedubApp>, Arc<Mutex<Vec<String>>>) {
         cx.update(|cx| {
             gpui_kit::init(cx);
             bind_keys(cx);
             crate::theme::init(cx);
         });
-        cx.update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                cx.new(|cx| BedubApp::new(window, cx))
+        let engine = Arc::new(Mutex::new(Vec::new()));
+        let (window, app) = cx
+            .update(|cx| {
+                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                    cx.new(|cx| BedubApp::new(window, cx))
+                })
             })
-        })
-        .map(|(window, app)| {
-            // Tests must never touch the real Models folder or the network.
-            let root = std::env::temp_dir().join(format!("bedub-test-downloads-{}", now_millis()));
-            app.update(cx, |app, _| {
-                app.downloads = Downloads::at(root, "http://127.0.0.1:1");
-            });
-            (window, app)
-        })
-        .expect("open the Bedub window")
+            .map(|(window, app)| {
+                // Tests must never touch the real Models folder, the network or a GPU.
+                let root =
+                    std::env::temp_dir().join(format!("bedub-test-downloads-{}", now_millis()));
+                let fake = Arc::clone(&engine);
+                app.update(cx, |app, _| {
+                    app.downloads = Downloads::at(root, "http://127.0.0.1:1");
+                    app.synthesis = Synthesis::with_runner(
+                        PathBuf::from("synthesis"),
+                        Box::new(FakeEngine(fake)),
+                    );
+                });
+                (window, app)
+            })
+            .expect("open the Bedub window");
+        (window, app, engine)
     }
 
     fn open_bedub_with_project(
@@ -4059,6 +4107,27 @@ mod tests {
             DownloadState::Removing,
             "confirming starts removing the stored files"
         );
+    }
+
+    #[gpui_kit::test]
+    async fn deleting_a_model_releases_its_resident_engine_session(cx: &mut TestAppContext) {
+        let (window, app, engine) = open_bedub_with_engine(cx);
+        app.update(cx, |app, _| app.synthesis.submit(0, "text"));
+        cx.wait_for(window, UI_TIMEOUT, |_, _| {
+            engine
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| event == "synthesize text")
+        })
+        .await;
+
+        app.update(cx, |app, cx| app.delete_download(0, cx));
+
+        cx.wait_for(window, UI_TIMEOUT, |_, _| {
+            engine.lock().unwrap().last().map(String::as_str) == Some("unload")
+        })
+        .await;
     }
 
     #[gpui_kit::test]

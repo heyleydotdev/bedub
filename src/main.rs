@@ -5,11 +5,11 @@ mod logging;
 #[allow(dead_code)] // The synthesis engine consumes it next.
 mod model_config;
 mod models;
+mod onnx;
 mod project;
 #[allow(dead_code)] // The synthesis engine consumes it next.
 mod romanizer;
 mod script;
-#[allow(dead_code)] // The Test voice UI consumes it next.
 mod synthesis;
 #[cfg(test)]
 mod test_fixtures;
