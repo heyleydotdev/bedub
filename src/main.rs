@@ -4,6 +4,7 @@ mod downloads;
 mod logging;
 mod models;
 mod project;
+mod romanizer;
 mod script;
 mod theme;
 mod wav;
