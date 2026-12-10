@@ -1093,6 +1093,53 @@ impl BedubApp {
         cx.notify();
     }
 
+    /// Cancel deletes what it stored, so it asks first, like Delete.
+    fn open_cancel_download_dialog(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(model) = models::CATALOGUE.get(index) else {
+            return;
+        };
+        let stored = self.downloads.snapshots().get(index).map_or(0, |d| d.bytes);
+        let title = format!("Cancel download of \"{}\"?", model.voice.name);
+        let description = format!(
+            "This removes the {} already downloaded. This cannot be undone.",
+            models::format_mb(stored)
+        );
+        let app = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |alert, _, cx| {
+            let app = app.clone();
+            alert
+                .bg(cx.theme().popover)
+                .pb(px(0.))
+                .title(title.clone())
+                .description(description.clone())
+                .footer(
+                    dialog_footer(cx)
+                        .child(
+                            Button::new("cancel-download-keep")
+                                .label("Keep")
+                                .flex_1()
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("cancel-download-confirm")
+                                .label("Cancel download")
+                                .danger()
+                                .flex_1()
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    let _ = app
+                                        .update(cx, |this, cx| this.cancel_download(index, cx));
+                                }),
+                        ),
+                )
+        });
+    }
+
     fn delete_download(&mut self, index: usize, cx: &mut Context<Self>) {
         self.downloads.delete(index);
         self.pump_downloads(cx);
@@ -2304,8 +2351,10 @@ impl BedubApp {
                     if state.can_cancel() {
                         let cancel_app = app.clone();
                         menu = menu.separator().item(PopupMenuItem::new("Cancel").on_click(
-                            move |_, _, cx| {
-                                cancel_app.update(cx, |this, cx| this.cancel_download(index, cx));
+                            move |_, window, cx| {
+                                cancel_app.update(cx, |this, cx| {
+                                    this.open_cancel_download_dialog(index, window, cx)
+                                });
                             },
                         ));
                     } else if state == DownloadState::Downloaded {
@@ -2400,12 +2449,12 @@ impl BedubApp {
                 .icon(action.icon())
                 .tooltip(action.label())
                 .accessibility_label(action.label())
-                .on_click(move |_, _, cx| {
+                .on_click(move |_, window, cx| {
                     app.update(cx, |this, cx| match action {
                         QueueAction::Pause => this.pause_download(index, cx),
                         QueueAction::Resume => this.resume_download(index, cx),
                         QueueAction::Retry => this.retry_download(index, cx),
-                        QueueAction::Cancel => this.cancel_download(index, cx),
+                        QueueAction::Cancel => this.open_cancel_download_dialog(index, window, cx),
                     });
                 });
                 actions = actions.child(button);
@@ -3936,6 +3985,45 @@ mod tests {
             cx.read(|cx| app.read(cx).downloads[0].state),
             DownloadState::Downloading,
             "Resume acts from the Models section"
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn cancelling_a_download_from_the_queue_asks_first(cx: &mut TestAppContext) {
+        let (window, app) = open_bedub(cx);
+        open_settings_from_the_file_menu(cx, window, &app).await;
+        select_settings_section(cx, window, SettingsSection::Models);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("download-0", cx);
+            window.render_frame(cx);
+            window.click("pause-0", cx);
+            window.render_frame(cx);
+            window.click("downloads", cx);
+            window.render_frame(cx);
+            window.click("queue-cancel-0", cx);
+        })
+        .unwrap();
+
+        assert_eq!(
+            cx.read(|cx| app.read(cx).downloads[0].state),
+            DownloadState::Paused,
+            "Cancel asks before it discards the files"
+        );
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("cancel-download-confirm").is_some(),
+                "the alert offers the destructive action"
+            );
+            window.click("cancel-download-confirm", cx);
+        })
+        .unwrap();
+        assert_eq!(
+            cx.read(|cx| app.read(cx).downloads[0].state),
+            DownloadState::Removing,
+            "confirming starts removing the stored files"
         );
     }
 
