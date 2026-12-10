@@ -1132,8 +1132,8 @@ impl BedubApp {
                                 .flex_1()
                                 .on_click(move |_, window, cx| {
                                     window.close_dialog(cx);
-                                    let _ = app
-                                        .update(cx, |this, cx| this.cancel_download(index, cx));
+                                    let _ =
+                                        app.update(cx, |this, cx| this.cancel_download(index, cx));
                                 }),
                         ),
                 )
