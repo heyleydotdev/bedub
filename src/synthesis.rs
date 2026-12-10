@@ -1,7 +1,8 @@
 //! Runs Synthesis on one background worker thread, one job at a time.
 //!
-//! The real ONNX runner arrives in #109; this module owns the queue and the resident
-//! session around the `Runner` seam. The UI thread only submits, cancels and polls.
+//! The worker owns the queue, the resident session and the `Runner` seam. The UI
+//! thread only submits, cancels and polls. The runner probes its device when the worker
+//! starts, so an unusable device is recorded once in the Log instead of failing startup.
 
 use std::{
     collections::VecDeque,
@@ -16,7 +17,8 @@ use crate::{
     project,
 };
 
-/// The real ONNX runner implements this in `onnx.rs`; tests supply fakes.
+/// The Synthesis worker drives this; `onnx.rs` is the real implementation and tests
+/// supply fakes.
 pub trait Runner: Send {
     /// Loads `model`'s files from `dir`, replacing any resident session.
     fn load(&mut self, model: &'static Model, dir: &Path) -> Result<(), String>;
@@ -24,27 +26,39 @@ pub trait Runner: Send {
     fn synthesize(&mut self, text: &str) -> Result<Vec<u8>, String>;
     /// Releases the resident session.
     fn unload(&mut self);
+    /// Why this machine cannot run Models, if it cannot; `None` means ready.
+    fn unavailable_reason(&self) -> Option<String> {
+        None
+    }
 }
 
+/// Whether one Model's Synthesis is idle, waiting, or running.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum JobState {
+    /// Nothing queued or running for this Model.
     #[default]
     Idle,
+    /// Waiting behind an earlier job.
     Queued,
+    /// The worker is synthesising it now.
     Running,
 }
 
 /// What the UI renders for one Model's Synthesis.
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
+    /// The Model's current job state.
     pub state: JobState,
+    /// The last failure's short cause, until the Model is submitted again.
     pub error: Option<String>,
 }
 
 /// A finished job; `model` indexes the Model catalogue.
 #[allow(dead_code)] // #100's Test voice UI reads the result.
 pub struct Finished {
+    /// The catalogue index of the Model that ran.
     pub model: usize,
+    /// The WAV bytes on success, or the short cause on failure.
     pub result: Result<Vec<u8>, String>,
 }
 
@@ -66,6 +80,10 @@ struct State {
     /// Models whose session must be unloaded before the next job.
     releases: Vec<usize>,
     running: Option<usize>,
+    /// Why the runner reported it cannot run Models, set once at worker startup.
+    unavailable: Option<String>,
+    /// Whether the worker finished its startup probe.
+    probed: bool,
     shutdown: bool,
 }
 
@@ -86,6 +104,8 @@ impl Synthesis {
                 finished: VecDeque::new(),
                 releases: Vec::new(),
                 running: None,
+                unavailable: None,
+                probed: false,
                 shutdown: false,
             }),
             ready: Condvar::new(),
@@ -109,6 +129,7 @@ impl Synthesis {
         )
     }
 
+    /// The engine for tests: `root` holds Models and `runner` stands in for DirectML.
     #[cfg(test)]
     pub fn with_runner(root: PathBuf, runner: Box<dyn Runner>) -> Self {
         Self::spawn(root, runner, Box::new(Entry::write))
@@ -151,14 +172,32 @@ impl Synthesis {
         state.settle(snapshot);
     }
 
-    /// Unloads `model`'s session once the worker is free, for example after its files go.
+    /// Drops `model`'s queued jobs and unloads its session once the worker is free, for
+    /// example after its files go. A running job still finishes.
     pub fn release(&self, model: usize) {
         let Some(snapshot) = self.model_index(model) else {
             return;
         };
         let mut state = lock(&self.shared);
+        state.jobs.retain(|job| job.model != snapshot);
         state.releases.push(snapshot);
+        state.settle(snapshot);
         self.shared.ready.notify_one();
+    }
+
+    /// Why this machine cannot run Models, if the startup probe found a reason; waits for
+    /// the worker's one-time probe.
+    #[allow(dead_code)] // The Test voice UI (#100) shows it.
+    pub fn unavailable_reason(&self) -> Option<String> {
+        let mut state = lock(&self.shared);
+        while !state.probed {
+            state = self
+                .shared
+                .ready
+                .wait(state)
+                .unwrap_or_else(|error| error.into_inner());
+        }
+        state.unavailable.clone()
     }
 
     /// One snapshot per catalogue Model, in catalogue order.
@@ -180,6 +219,8 @@ impl Synthesis {
 
 impl Drop for Synthesis {
     fn drop(&mut self) {
+        // shortcut: Exit waits for a running job (and the startup probe) to finish, because
+        // the resident session must unload; revisit if exit ever stalls.
         {
             let mut state = lock(&self.shared);
             state.shutdown = true;
@@ -205,6 +246,16 @@ impl State {
 }
 
 fn work(shared: &Shared, runner: &mut dyn Runner, root: &Path, log: &LogSink) {
+    let unavailable = runner.unavailable_reason();
+    if let Some(reason) = &unavailable {
+        log(Entry::new(Level::Error, Source::Synthesis, reason.clone()));
+    }
+    {
+        let mut state = lock(shared);
+        state.unavailable = unavailable;
+        state.probed = true;
+        shared.ready.notify_all();
+    }
     let mut resident = None;
     loop {
         let mut state = lock(shared);
@@ -348,6 +399,7 @@ mod tests {
         gate: Arc<Gate>,
         load_cause: Option<&'static str>,
         synth_cause: Option<&'static str>,
+        unavailable: Option<&'static str>,
     }
 
     impl Runner for Fake {
@@ -377,6 +429,10 @@ mod tests {
                 .events
                 .push("unload".to_owned());
         }
+
+        fn unavailable_reason(&self) -> Option<String> {
+            self.unavailable.map(str::to_owned)
+        }
     }
 
     fn fake_synthesis(label: &str) -> (Synthesis, Arc<Mutex<Recorded>>, Arc<Gate>) {
@@ -387,6 +443,7 @@ mod tests {
             gate: Arc::clone(&gate),
             load_cause: None,
             synth_cause: None,
+            unavailable: None,
         });
         let synthesis = Synthesis::with_runner(PathBuf::from(label), runner);
         (synthesis, recorded, gate)
@@ -547,6 +604,77 @@ mod tests {
     }
 
     #[test]
+    fn release_drops_queued_jobs_before_they_reach_the_runner() {
+        let (synthesis, recorded, gate) = fake_synthesis("release-queued");
+        gate.pause();
+        synthesis.submit(0, "resident");
+        gate.wait_entered();
+        gate.resume();
+        results(&synthesis, 1);
+
+        gate.pause();
+        synthesis.submit(0, "running");
+        gate.wait_entered();
+        synthesis.submit(0, "queued");
+        synthesis.release(0);
+        gate.resume();
+
+        results(&synthesis, 1);
+        wait_until("the session to unload", || {
+            events(&recorded).last().map(String::as_str) == Some("unload")
+        });
+
+        assert!(
+            !events(&recorded)
+                .iter()
+                .any(|event| event == "synthesize queued"),
+            "a released Model's queued job never reaches the runner"
+        );
+    }
+
+    fn probe_test(unavailable: Option<&'static str>) -> (Synthesis, Arc<Mutex<Vec<Entry>>>) {
+        let entries = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&entries);
+        let runner = Box::new(Fake {
+            recorded: Arc::new(Mutex::new(Recorded::default())),
+            gate: Arc::new(Gate::default()),
+            load_cause: None,
+            synth_cause: None,
+            unavailable,
+        });
+        let synthesis =
+            Synthesis::with_runner_and_log(PathBuf::from("probe"), runner, move |entry| {
+                log.lock().unwrap().push(entry)
+            });
+        (synthesis, entries)
+    }
+
+    #[test]
+    fn a_startup_probe_failure_is_reported_and_logged_once() {
+        let (synthesis, entries) = probe_test(Some("DirectML is not available"));
+
+        assert_eq!(
+            synthesis.unavailable_reason().as_deref(),
+            Some("DirectML is not available")
+        );
+
+        let entries = entries.lock().unwrap();
+        assert_eq!(entries.len(), 1, "the startup failure is logged once");
+        assert_eq!(entries[0].level, Level::Error);
+        assert_eq!(entries[0].source, Source::Synthesis);
+        assert_eq!(entries[0].message, "DirectML is not available");
+    }
+
+    #[test]
+    fn a_usable_device_writes_no_startup_error() {
+        let (synthesis, entries) = probe_test(None);
+
+        assert!(synthesis.unavailable_reason().is_none());
+
+        assert!(entries.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn dropping_the_engine_unloads_the_resident_model() {
         let (synthesis, recorded, _gate) = fake_synthesis("drop");
         synthesis.submit(0, "a");
@@ -575,6 +703,7 @@ mod tests {
                 gate: Arc::new(Gate::default()),
                 load_cause,
                 synth_cause,
+                unavailable: None,
             });
             let entries = Arc::new(Mutex::new(Vec::new()));
             let log = Arc::clone(&entries);

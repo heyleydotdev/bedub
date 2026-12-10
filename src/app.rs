@@ -1093,6 +1093,7 @@ impl BedubApp {
 
     fn cancel_download(&mut self, index: usize, cx: &mut Context<Self>) {
         self.downloads.cancel(index);
+        self.synthesis.release(index);
         self.pump_downloads(cx);
         cx.notify();
     }
@@ -4123,6 +4124,27 @@ mod tests {
         .await;
 
         app.update(cx, |app, cx| app.delete_download(0, cx));
+
+        cx.wait_for(window, UI_TIMEOUT, |_, _| {
+            engine.lock().unwrap().last().map(String::as_str) == Some("unload")
+        })
+        .await;
+    }
+
+    #[gpui_kit::test]
+    async fn cancelling_a_download_releases_its_resident_engine_session(cx: &mut TestAppContext) {
+        let (window, app, engine) = open_bedub_with_engine(cx);
+        app.update(cx, |app, _| app.synthesis.submit(0, "text"));
+        cx.wait_for(window, UI_TIMEOUT, |_, _| {
+            engine
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| event == "synthesize text")
+        })
+        .await;
+
+        app.update(cx, |app, cx| app.cancel_download(0, cx));
 
         cx.wait_for(window, UI_TIMEOUT, |_, _| {
             engine.lock().unwrap().last().map(String::as_str) == Some("unload")
