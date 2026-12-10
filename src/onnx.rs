@@ -73,9 +73,8 @@ impl Noise {
 }
 
 impl OrtRunner {
-    /// Probes DirectML once per process and offers itself to the engine.
+    /// A runner with no session; the worker probes DirectML when it starts.
     pub fn new() -> Self {
-        let _ = probe();
         Self { session: None }
     }
 }
@@ -104,6 +103,8 @@ impl Runner for OrtRunner {
         let length_scale = loaded.config.length_scale();
 
         let text_len = tokens.len();
+        // shortcut: The buffer is sized from token count, not predicted duration; a long
+        // line or length_scale > 1 can overrun it. Upgrade when the graph returns frames.
         let z_frames = text_len
             .saturating_mul(Z_NOISE_FRAMES_PER_TOKEN)
             .max(Z_NOISE_MIN_FRAMES);
@@ -146,6 +147,20 @@ impl Runner for OrtRunner {
     fn unload(&mut self) {
         self.session.take();
     }
+
+    fn unavailable_reason(&self) -> Option<String> {
+        probe().clone().err()
+    }
+}
+
+/// A short cause for an ONNX Runtime that could not start.
+fn runtime_cause(error: impl std::fmt::Display) -> String {
+    format!("Could not start ONNX Runtime: {error}")
+}
+
+/// A short cause naming the file that could not be read.
+fn unreadable(path: &Path) -> String {
+    format!("{} is missing or unreadable", path.display())
 }
 
 /// The process's one ONNX Runtime environment.
@@ -156,7 +171,7 @@ fn environment() -> Result<&'static Environment, String> {
             ort::init()
                 .with_name("bedub")
                 .build()
-                .map_err(|error| format!("Could not start ONNX Runtime: {error}"))
+                .map_err(runtime_cause)
         })
         .as_ref()
         .map_err(Clone::clone)
@@ -178,7 +193,7 @@ fn probe() -> &'static Result<(), String> {
 fn directml_builder() -> Result<SessionBuilder, String> {
     let environment = environment()?;
     Session::builder(environment)
-        .map_err(|error| format!("Could not start ONNX Runtime: {error}"))?
+        .map_err(runtime_cause)?
         .with_execution_providers([ep::DirectML::default().build().error_on_failure()])
         .map_err(|error| directml_cause(&error))
 }
@@ -211,10 +226,10 @@ fn resolve(model: &Model, dir: &Path) -> Result<(PathBuf, String), String> {
     let graph = dir.join(listed(GRAPH_SUFFIX)?.name);
     let config = dir.join(listed(CONFIG_SUFFIX)?.name);
     if !fs::metadata(&graph).is_ok_and(|metadata| metadata.is_file()) {
-        return Err(format!("{} is missing or unreadable", graph.display()));
+        return Err(unreadable(&graph));
     }
-    let config = fs::read_to_string(&config)
-        .map_err(|error| format!("{} is missing or unreadable: {error}", config.display()))?;
+    let config =
+        fs::read_to_string(&config).map_err(|error| format!("{}: {error}", unreadable(&config)))?;
     Ok((graph, config))
 }
 
@@ -344,18 +359,22 @@ mod tests {
         assert!(cause.starts_with("Synthesis failed:"), "{cause}");
     }
 
-    #[test]
-    fn the_same_text_produces_the_same_noise_and_different_text_differs() {
-        let draw = |text: &str| {
-            let mut noise = Noise::seeded(text);
-            (0..8).map(|_| noise.gaussian()).collect::<Vec<_>>()
-        };
+    fn draw_noise(text: &str) -> Vec<f32> {
+        let mut noise = Noise::seeded(text);
+        (0..8).map(|_| noise.gaussian()).collect()
+    }
 
-        assert_eq!(draw(SHARED_SENTENCE), draw(SHARED_SENTENCE));
-        assert_ne!(draw(SHARED_SENTENCE), draw("ඔබට"));
-        assert!(draw(SHARED_SENTENCE)
+    #[test]
+    fn the_same_text_produces_the_same_finite_noise() {
+        assert_eq!(draw_noise(SHARED_SENTENCE), draw_noise(SHARED_SENTENCE));
+        assert!(draw_noise(SHARED_SENTENCE)
             .iter()
             .all(|sample| sample.is_finite()));
+    }
+
+    #[test]
+    fn different_text_produces_different_noise() {
+        assert_ne!(draw_noise(SHARED_SENTENCE), draw_noise("ඔබට"));
     }
 
     #[test]

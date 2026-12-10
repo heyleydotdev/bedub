@@ -2,19 +2,17 @@ mod app;
 mod assets;
 mod downloads;
 mod logging;
-#[allow(dead_code)] // The synthesis engine consumes it next.
+#[allow(dead_code)] // The config keeps training-time fields only the tests read.
 mod model_config;
 mod models;
 mod onnx;
 mod project;
-#[allow(dead_code)] // The synthesis engine consumes it next.
 mod romanizer;
 mod script;
 mod synthesis;
 #[cfg(test)]
 mod test_fixtures;
 mod theme;
-#[allow(dead_code)] // The synthesis engine consumes it next.
 mod wav;
 
 use app::{bind_keys, BedubApp, APP_NAME};
