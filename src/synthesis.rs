@@ -115,7 +115,7 @@ impl Synthesis {
 
     /// Queues `text` for `model`; the job runs when every earlier job has finished.
     pub fn submit(&self, model: usize, text: impl Into<String>) {
-        let Some(snapshot) = self.snapshots_index(model) else {
+        let Some(snapshot) = self.model_index(model) else {
             return;
         };
         let mut state = lock(&self.shared);
@@ -130,7 +130,7 @@ impl Synthesis {
 
     /// Drops `model`'s queued jobs; a running job always finishes.
     pub fn cancel(&self, model: usize) {
-        let Some(snapshot) = self.snapshots_index(model) else {
+        let Some(snapshot) = self.model_index(model) else {
             return;
         };
         let mut state = lock(&self.shared);
@@ -140,7 +140,7 @@ impl Synthesis {
 
     /// Unloads `model`'s session once the worker is free, for example after its files go.
     pub fn release(&self, model: usize) {
-        let Some(snapshot) = self.snapshots_index(model) else {
+        let Some(snapshot) = self.model_index(model) else {
             return;
         };
         let mut state = lock(&self.shared);
@@ -158,7 +158,7 @@ impl Synthesis {
         lock(&self.shared).finished.pop_front()
     }
 
-    fn snapshots_index(&self, model: usize) -> Option<usize> {
+    fn model_index(&self, model: usize) -> Option<usize> {
         (model < models::CATALOGUE.len()).then_some(model)
     }
 }
