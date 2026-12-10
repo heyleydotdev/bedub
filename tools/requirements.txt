@@ -1,0 +1,11 @@
+# Developer-only export environment (Windows x64, Python 3.11).
+#
+# torch/torchaudio come from the CUDA 12.1 wheel index. Everything else is from
+# PyPI. These are the pins that produced the parity evidence in ticket #102.
+--extra-index-url https://download.pytorch.org/whl/cu121
+torch==2.5.1
+torchaudio==2.5.1
+coqui-tts==0.28.0
+onnx==1.17.0
+onnxruntime-directml==1.24.4
+six==1.17.0
