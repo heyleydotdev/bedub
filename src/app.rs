@@ -3989,7 +3989,9 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    async fn cancelling_a_download_from_the_queue_asks_first(cx: &mut TestAppContext) {
+    async fn cancelling_a_download_from_the_queue_asks_first_and_keep_leaves_it_paused(
+        cx: &mut TestAppContext,
+    ) {
         let (window, app) = open_bedub(cx);
         open_settings_from_the_file_menu(cx, window, &app).await;
         select_settings_section(cx, window, SettingsSection::Models);
@@ -4016,6 +4018,37 @@ mod tests {
             assert!(
                 window.try_find("cancel-download-confirm").is_some(),
                 "the alert offers the destructive action"
+            );
+            window.click("cancel-download-keep", cx);
+        })
+        .unwrap();
+        assert_eq!(
+            cx.read(|cx| app.read(cx).downloads[0].state),
+            DownloadState::Paused,
+            "Keep leaves the download paused"
+        );
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("cancel-download-confirm").is_none(),
+                "Keep dismisses the alert"
+            );
+            window.click("downloads", cx);
+            window.render_frame(cx);
+            window.click("queue-cancel-0", cx);
+        })
+        .unwrap();
+
+        assert_eq!(
+            cx.read(|cx| app.read(cx).downloads[0].state),
+            DownloadState::Paused,
+            "a second Cancel asks again"
+        );
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("cancel-download-confirm").is_some(),
+                "the alert returns after Keep"
             );
             window.click("cancel-download-confirm", cx);
         })
