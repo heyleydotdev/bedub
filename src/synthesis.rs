@@ -13,9 +13,10 @@ use std::{
 use crate::{
     logging::{Entry, Level, Source},
     models::{self, Model},
+    project,
 };
 
-/// The real ORT runner will implement this in #109; tests supply fakes.
+/// The real ONNX runner implements this in `onnx.rs`; tests supply fakes.
 pub trait Runner: Send {
     /// Loads `model`'s files from `dir`, replacing any resident session.
     fn load(&mut self, model: &'static Model, dir: &Path) -> Result<(), String>;
@@ -41,6 +42,7 @@ pub struct Snapshot {
 }
 
 /// A finished job; `model` indexes the Model catalogue.
+#[allow(dead_code)] // #100's Test voice UI reads the result.
 pub struct Finished {
     pub model: usize,
     pub result: Result<Vec<u8>, String>,
@@ -98,6 +100,15 @@ impl Synthesis {
         }
     }
 
+    /// The app's engine: Models under app data, the real ONNX runner and the production Log.
+    pub fn load() -> Self {
+        Self::spawn(
+            project::app_data_dir().join("models"),
+            Box::new(crate::onnx::OrtRunner::new()),
+            Box::new(Entry::write),
+        )
+    }
+
     #[cfg(test)]
     pub fn with_runner(root: PathBuf, runner: Box<dyn Runner>) -> Self {
         Self::spawn(root, runner, Box::new(Entry::write))
@@ -114,6 +125,7 @@ impl Synthesis {
     }
 
     /// Queues `text` for `model`; the job runs when every earlier job has finished.
+    #[allow(dead_code)] // #100's Test voice UI submits jobs.
     pub fn submit(&self, model: usize, text: impl Into<String>) {
         let Some(snapshot) = self.model_index(model) else {
             return;
@@ -129,6 +141,7 @@ impl Synthesis {
     }
 
     /// Drops `model`'s queued jobs; a running job always finishes.
+    #[allow(dead_code)] // #100's Test voice UI cancels jobs.
     pub fn cancel(&self, model: usize) {
         let Some(snapshot) = self.model_index(model) else {
             return;
@@ -149,11 +162,13 @@ impl Synthesis {
     }
 
     /// One snapshot per catalogue Model, in catalogue order.
+    #[allow(dead_code)] // #100's Test voice UI reads job state.
     pub fn snapshots(&self) -> Vec<Snapshot> {
         lock(&self.shared).snapshots.clone()
     }
 
     /// The oldest finished job, if any.
+    #[allow(dead_code)] // #100's Test voice UI collects finished jobs.
     pub fn take_finished(&self) -> Option<Finished> {
         lock(&self.shared).finished.pop_front()
     }
