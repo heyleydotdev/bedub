@@ -10,6 +10,7 @@ use ort::{
     environment::Environment,
     ep,
     session::{builder::SessionBuilder, Session},
+    value::Tensor,
 };
 
 use crate::{model_config::ModelConfig, models::Model, synthesis::Runner};
@@ -20,6 +21,14 @@ const PROBE_GRAPH: &[u8] = include_bytes!("../tests/fixtures/synthesis/probe.onn
 const GRAPH_SUFFIX: &str = ".onnx";
 /// The config suffix a Model's catalogue entry carries.
 const CONFIG_SUFFIX: &str = "_config.json";
+/// Decoder frames of z noise per text token; the graph slices what it needs.
+const Z_NOISE_FRAMES_PER_TOKEN: usize = 32;
+/// A floor that covers short texts; the shared sentence needs about 241 frames.
+const Z_NOISE_MIN_FRAMES: usize = 1024;
+/// The z noise channel count the graph expects.
+const Z_NOISE_CHANNELS: usize = 192;
+/// The duration predictor noise channel count the graph expects.
+const SDP_NOISE_CHANNELS: usize = 2;
 
 /// The real runner: one resident DirectML session, created on the Synthesis worker.
 pub struct OrtRunner {
@@ -27,10 +36,40 @@ pub struct OrtRunner {
 }
 
 struct Loaded {
-    #[allow(dead_code)] // The Synthesis run in #110 drives the session.
     session: Session,
-    #[allow(dead_code)] // The Synthesis math in #110 reads the config.
     config: ModelConfig,
+}
+
+/// Deterministic normal noise, seeded from the text so a request is reproducible.
+struct Noise(u64);
+
+impl Noise {
+    fn seeded(text: &str) -> Self {
+        // FNV-1a; xorshift never leaves zero, so force a bit.
+        let seed = text.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+        Self(seed | 1)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    /// A uniform draw in the open interval `(0, 1)`.
+    fn unit(&mut self) -> f64 {
+        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    /// Box-Muller, because the model was trained on standard normal noise.
+    fn gaussian(&mut self) -> f32 {
+        let first = self.unit().max(f64::MIN_POSITIVE);
+        let second = self.unit();
+        ((-2.0 * first.ln()).sqrt() * (std::f64::consts::TAU * second).cos()) as f32
+    }
 }
 
 impl OrtRunner {
@@ -53,8 +92,55 @@ impl Runner for OrtRunner {
         Ok(())
     }
 
-    fn synthesize(&mut self, _text: &str) -> Result<Vec<u8>, String> {
-        Err("Synthesis is not implemented yet".to_owned())
+    fn synthesize(&mut self, text: &str) -> Result<Vec<u8>, String> {
+        let Some(loaded) = self.session.as_mut() else {
+            return Err("Synthesis failed: no model is loaded".to_owned());
+        };
+        // Encoding owns the text handling, so a bad character keeps its own cause.
+        let tokens = loaded.config.encode(text)?;
+        let sample_rate = loaded.config.sample_rate();
+        let noise_scale = loaded.config.inference_noise_scale();
+        let noise_scale_dp = loaded.config.inference_noise_scale_dp();
+        let length_scale = loaded.config.length_scale();
+
+        let text_len = tokens.len();
+        let z_frames = text_len
+            .saturating_mul(Z_NOISE_FRAMES_PER_TOKEN)
+            .max(Z_NOISE_MIN_FRAMES);
+        let mut noise = Noise::seeded(text);
+        let sdp_noise: Vec<f32> = (0..SDP_NOISE_CHANNELS * text_len)
+            .map(|_| noise.gaussian())
+            .collect();
+        let z_noise: Vec<f32> = (0..Z_NOISE_CHANNELS * z_frames)
+            .map(|_| noise.gaussian())
+            .collect();
+        let ids: Vec<i64> = tokens.into_iter().map(i64::from).collect();
+
+        let outputs = loaded
+            .session
+            .run(ort::inputs![
+                "x" => Tensor::from_array(([1usize, text_len], ids)).map_err(synthesis_failure)?,
+                "x_lengths" => Tensor::from_array(([1usize], vec![text_len as i64])).map_err(synthesis_failure)?,
+                "sdp_noise" => Tensor::from_array(([1usize, SDP_NOISE_CHANNELS, text_len], sdp_noise)).map_err(synthesis_failure)?,
+                "z_noise" => Tensor::from_array(([1usize, Z_NOISE_CHANNELS, z_frames], z_noise)).map_err(synthesis_failure)?,
+                "noise_scale" => Tensor::from_array(((), vec![noise_scale])).map_err(synthesis_failure)?,
+                "noise_scale_dp" => Tensor::from_array(((), vec![noise_scale_dp])).map_err(synthesis_failure)?,
+                "length_scale" => Tensor::from_array(((), vec![length_scale])).map_err(synthesis_failure)?,
+            ])
+            .map_err(synthesis_failure)?;
+
+        let (shape, samples) = outputs["wav"]
+            .try_extract_tensor::<f32>()
+            .map_err(synthesis_failure)?;
+        if shape.len() != 3 || shape[0] != 1 || shape[1] != 1 {
+            return Err(format!(
+                "Synthesis failed: expected wav [1, 1, samples], got {shape}"
+            ));
+        }
+
+        let mut wav = Vec::new();
+        crate::wav::write_wav(&mut wav, samples, sample_rate).map_err(synthesis_failure)?;
+        Ok(wav)
     }
 
     fn unload(&mut self) {
@@ -106,6 +192,11 @@ fn load_session(graph: &Path) -> Result<Session, String> {
 
 fn directml_cause(error: &impl std::fmt::Display) -> String {
     format!("DirectML is not available: {error}")
+}
+
+/// A short cause the Synthesis error dialog and Log can show.
+fn synthesis_failure(error: impl std::fmt::Display) -> String {
+    format!("Synthesis failed: {error}")
 }
 
 /// The graph path and config text a downloaded Model stores under `dir`.
@@ -204,6 +295,9 @@ mod tests {
         }
     }
 
+    /// The sentence the shared Test voice uses for manual and end-to-end checks.
+    const SHARED_SENTENCE: &str = "ආයුබෝවන්, ඔබට කොහොමද?";
+
     /// Sanjaya's published session, the same asset the catalogue will pin in #99.
     static SANJAYA: Model = Model {
         voice: Voice {
@@ -226,9 +320,8 @@ mod tests {
         ],
     };
 
-    #[test]
-    #[ignore = "needs a DirectML GPU and the exported Sanjaya session"]
-    fn loads_sanjayas_published_session_on_a_developer_gpu() {
+    /// The exported Sanjaya assets, or a clear failure when the developer cache is absent.
+    fn sanjaya_cache() -> PathBuf {
         let cache = std::env::var_os("BEDUB_ONNX_CACHE")
             .map(PathBuf::from)
             .unwrap_or_else(|| std::env::temp_dir().join("opencode").join("bedub-onnx"));
@@ -241,9 +334,62 @@ mod tests {
             graph.display(),
             config.display()
         );
+        dir
+    }
 
+    #[test]
+    fn synthesising_without_a_loaded_model_reports_a_readable_cause() {
+        let cause = OrtRunner::new().synthesize(SHARED_SENTENCE).unwrap_err();
+
+        assert!(cause.starts_with("Synthesis failed:"), "{cause}");
+    }
+
+    #[test]
+    fn the_same_text_produces_the_same_noise_and_different_text_differs() {
+        let draw = |text: &str| {
+            let mut noise = Noise::seeded(text);
+            (0..8).map(|_| noise.gaussian()).collect::<Vec<_>>()
+        };
+
+        assert_eq!(draw(SHARED_SENTENCE), draw(SHARED_SENTENCE));
+        assert_ne!(draw(SHARED_SENTENCE), draw("ඔබට"));
+        assert!(draw(SHARED_SENTENCE)
+            .iter()
+            .all(|sample| sample.is_finite()));
+    }
+
+    #[test]
+    #[ignore = "needs a DirectML GPU and the exported Sanjaya session"]
+    fn loads_sanjayas_published_session_on_a_developer_gpu() {
         OrtRunner::new()
-            .load(&SANJAYA, &dir)
+            .load(&SANJAYA, &sanjaya_cache())
             .expect("Sanjaya's session loads on DirectML");
+    }
+
+    #[test]
+    #[ignore = "needs a DirectML GPU and the exported Sanjaya session"]
+    fn synthesises_the_shared_sentence_into_a_wav_on_a_developer_gpu() {
+        let mut runner = OrtRunner::new();
+        runner
+            .load(&SANJAYA, &sanjaya_cache())
+            .expect("Sanjaya's session loads on DirectML");
+
+        let wav = runner
+            .synthesize(SHARED_SENTENCE)
+            .expect("Sanjaya synthesises the shared sentence");
+
+        assert_eq!(&wav[0..4], b"RIFF", "the result is a WAV");
+        assert_eq!(&wav[8..12], b"WAVE", "the result is a WAV");
+        assert_eq!(
+            u32::from_le_bytes(wav[24..28].try_into().unwrap()),
+            22_050,
+            "the header records Sanjaya's sample rate"
+        );
+        let data_len = u32::from_le_bytes(wav[40..44].try_into().unwrap());
+        assert!(
+            data_len / 2 > 11_025,
+            "expected more than half a second of audio, got {} samples",
+            data_len / 2
+        );
     }
 }

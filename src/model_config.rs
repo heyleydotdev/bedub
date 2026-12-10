@@ -69,6 +69,26 @@ impl ModelConfig {
         })
     }
 
+    /// The rate the model's audio output is sampled at.
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    /// The scale of the speaker latent noise used for inference.
+    pub fn inference_noise_scale(&self) -> f32 {
+        self.inference_noise_scale
+    }
+
+    /// The scale of the duration predictor noise used for inference.
+    pub fn inference_noise_scale_dp(&self) -> f32 {
+        self.inference_noise_scale_dp
+    }
+
+    /// The scale applied to the predicted token durations.
+    pub fn length_scale(&self) -> f32 {
+        self.length_scale
+    }
+
     /// Encodes Sinhala text to the token ids the model expects.
     pub fn encode(&self, sinhala: &str) -> Result<Vec<u32>, String> {
         let romanized = sinhala_to_roman(sinhala);
@@ -180,13 +200,13 @@ mod tests {
         let config = ModelConfig::from_json(CONFIG_JSON).unwrap();
         let golden = golden();
 
-        assert_eq!(config.sample_rate, 22_050);
+        assert_eq!(config.sample_rate(), 22_050);
         assert!(config.add_blank);
         assert_eq!(config.noise_scale, 1.0);
-        assert_eq!(config.inference_noise_scale, 0.667);
+        assert_eq!(config.inference_noise_scale(), 0.667);
         assert_eq!(config.noise_scale_dp, 1.0);
-        assert_eq!(config.inference_noise_scale_dp, 1.0);
-        assert_eq!(config.length_scale, 1.0);
+        assert_eq!(config.inference_noise_scale_dp(), 1.0);
+        assert_eq!(config.length_scale(), 1.0);
         assert_eq!(config.vocab.len(), golden.tokenizer.vocabulary_size);
         assert_eq!(config.blank_id, golden.tokenizer.blank_id);
         assert_eq!(config.vocab.first().unwrap(), "<PAD>");
