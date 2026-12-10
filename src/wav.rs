@@ -65,7 +65,7 @@ mod tests {
         let wav = written(&[0.0; 4]);
 
         assert_eq!(&wav[0..4], b"RIFF");
-        assert_eq!(u32_at(&wav, 4), HEADER_LEN - 8 + 4 * BYTES_PER_SAMPLE);
+        assert_eq!(u32_at(&wav, 4), 44);
         assert_eq!(&wav[8..12], b"WAVE");
         assert_eq!(&wav[12..16], b"fmt ");
         assert_eq!(u32_at(&wav, 16), 16);
@@ -73,6 +73,8 @@ mod tests {
         assert_eq!(u16_at(&wav, 22), CHANNELS);
         assert_eq!(u16_at(&wav, 34), BITS_PER_SAMPLE);
         assert_eq!(&wav[36..40], b"data");
+        assert_eq!(u32_at(&wav, 40), 8);
+        assert_eq!(wav.len(), 52);
     }
 
     #[test]
@@ -80,22 +82,16 @@ mod tests {
         let wav = written(&[0.0; 4]);
 
         assert_eq!(u32_at(&wav, 24), SAMPLE_RATE);
-        assert_eq!(
-            u32_at(&wav, 28),
-            SAMPLE_RATE * CHANNELS as u32 * BYTES_PER_SAMPLE
-        );
-        assert_eq!(u16_at(&wav, 32), CHANNELS * BYTES_PER_SAMPLE as u16);
+        assert_eq!(u32_at(&wav, 28), 48_000);
+        assert_eq!(u16_at(&wav, 32), 2);
     }
 
     #[test]
     fn header_declares_the_number_of_samples_in_the_buffer() {
         let wav = written(&[0.0; 5]);
 
-        assert_eq!(u32_at(&wav, 40), 5 * BYTES_PER_SAMPLE);
-        assert_eq!(
-            wav.len(),
-            HEADER_LEN as usize + 5 * BYTES_PER_SAMPLE as usize
-        );
+        assert_eq!(u32_at(&wav, 40), 10);
+        assert_eq!(wav.len(), 54);
     }
 
     #[test]

@@ -11,6 +11,7 @@
 
 It is committed only as the source of truth for the Rust port (#105) and for
 regenerating the golden fixtures in `tests/fixtures/text_frontend/`. The app
-does not ship it and the downloader no longer fetches it. CI never runs it.
+does not ship Python, though the current Model catalogue still lists
+`romanizer.py` among the files it downloads. CI never runs it.
 
 Regenerate the fixtures with `tools/generate_text_frontend_fixtures.py`.

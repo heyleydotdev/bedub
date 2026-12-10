@@ -2,12 +2,17 @@ mod app;
 mod assets;
 mod downloads;
 mod logging;
+#[allow(dead_code)] // The synthesis engine consumes it next.
 mod model_config;
 mod models;
 mod project;
+#[allow(dead_code)] // The synthesis engine consumes it next.
 mod romanizer;
 mod script;
+#[cfg(test)]
+mod test_fixtures;
 mod theme;
+#[allow(dead_code)] // The synthesis engine consumes it next.
 mod wav;
 
 use app::{bind_keys, BedubApp, APP_NAME};

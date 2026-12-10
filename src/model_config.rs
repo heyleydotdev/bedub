@@ -25,6 +25,7 @@ impl ModelConfig {
     /// Loads a config from its JSON text.
     pub fn from_json(json: &str) -> Result<Self, String> {
         // Coqui writes Python's Infinity for this unused training field; serde_json cannot.
+        // shortcut: only this exact spacing is rewritten, widen if the config format changes.
         let json = json.replace("\"max_text_len\": Infinity", "\"max_text_len\": null");
         let root: Value = serde_json::from_str(&json)
             .map_err(|error| format!("config is not valid JSON: {error}"))?;
@@ -34,12 +35,12 @@ impl ModelConfig {
         let characters = string(&root, "characters.characters")?;
         let punctuations = string(&root, "characters.punctuations")?;
         let add_blank = boolean(&root, "add_blank")?;
-        let sample_rate = count(&root, "audio.sample_rate")?;
-        let noise_scale = number(&root, "model_args.noise_scale")?;
-        let inference_noise_scale = number(&root, "model_args.inference_noise_scale")?;
-        let noise_scale_dp = number(&root, "model_args.noise_scale_dp")?;
-        let inference_noise_scale_dp = number(&root, "model_args.inference_noise_scale_dp")?;
-        let length_scale = number(&root, "model_args.length_scale")?;
+        let sample_rate = integer(&root, "audio.sample_rate")?;
+        let noise_scale = decimal(&root, "model_args.noise_scale")?;
+        let inference_noise_scale = decimal(&root, "model_args.inference_noise_scale")?;
+        let noise_scale_dp = decimal(&root, "model_args.noise_scale_dp")?;
+        let inference_noise_scale_dp = decimal(&root, "model_args.inference_noise_scale_dp")?;
+        let length_scale = decimal(&root, "model_args.length_scale")?;
 
         // VitsCharacters: [pad, *punctuations, *characters, blank], then last-wins ids.
         let vocab: Vec<String> = std::iter::once(pad)
@@ -115,14 +116,14 @@ fn boolean(root: &Value, path: &str) -> Result<bool, String> {
         .ok_or_else(|| format!("config field `{path}` must be a boolean"))
 }
 
-fn count(root: &Value, path: &str) -> Result<u32, String> {
+fn integer(root: &Value, path: &str) -> Result<u32, String> {
     value_at(root, path)?
         .as_u64()
         .and_then(|count| u32::try_from(count).ok())
         .ok_or_else(|| format!("config field `{path}` must be a non-negative integer"))
 }
 
-fn number(root: &Value, path: &str) -> Result<f32, String> {
+fn decimal(root: &Value, path: &str) -> Result<f32, String> {
     value_at(root, path)?
         .as_f64()
         .map(|number| number as f32)
@@ -132,36 +133,10 @@ fn number(root: &Value, path: &str) -> Result<f32, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde::Deserialize;
+    use crate::test_fixtures::golden;
     use serde_json::json;
 
     const CONFIG_JSON: &str = include_str!("../tests/fixtures/text_frontend/Sanjaya_config.json");
-    const GOLDEN_JSON: &str = include_str!("../tests/fixtures/text_frontend/golden.json");
-
-    #[derive(Deserialize)]
-    struct Golden {
-        tokenizer: GoldenTokenizer,
-        cases: Vec<GoldenCase>,
-    }
-
-    #[derive(Deserialize)]
-    struct GoldenTokenizer {
-        blank_id: u32,
-        vocabulary_size: usize,
-    }
-
-    #[derive(Deserialize)]
-    struct GoldenCase {
-        name: String,
-        sinhala: String,
-        token_ids: Vec<u32>,
-        #[serde(default)]
-        dropped_characters: Vec<String>,
-    }
-
-    fn golden() -> Golden {
-        serde_json::from_str(GOLDEN_JSON).unwrap()
-    }
 
     fn minimal_config() -> String {
         r#"{
@@ -184,25 +159,19 @@ mod tests {
         .to_owned()
     }
 
-    fn config_without(path: &[&str]) -> String {
+    fn config_with(path: &[&str], replacement: Option<Value>) -> String {
         let mut value: Value = serde_json::from_str(&minimal_config()).unwrap();
         let (last, parents) = path.split_last().unwrap();
         let mut target = &mut value;
         for key in parents {
             target = &mut target[*key];
         }
-        target.as_object_mut().unwrap().remove(*last);
-        serde_json::to_string(&value).unwrap()
-    }
-
-    fn config_with(path: &[&str], replacement: Value) -> String {
-        let mut value: Value = serde_json::from_str(&minimal_config()).unwrap();
-        let (last, parents) = path.split_last().unwrap();
-        let mut target = &mut value;
-        for key in parents {
-            target = &mut target[*key];
+        match replacement {
+            Some(replacement) => target[*last] = replacement,
+            None => {
+                target.as_object_mut().unwrap().remove(*last);
+            }
         }
-        target[*last] = replacement;
         serde_json::to_string(&value).unwrap()
     }
 
@@ -255,7 +224,30 @@ mod tests {
                 "case {} returned {error}",
                 case.name
             );
+
+            let cleaned = case
+                .dropped_characters
+                .iter()
+                .fold(case.romanized.clone(), |text, dropped| {
+                    text.replace(dropped.as_str(), "")
+                });
+            assert_eq!(
+                config.encode(&cleaned).unwrap(),
+                case.token_ids,
+                "case {} differs beyond the dropped characters",
+                case.name
+            );
         }
+    }
+
+    #[test]
+    fn the_configs_sample_rate_reaches_the_wav_header() {
+        let config = ModelConfig::from_json(CONFIG_JSON).unwrap();
+        let mut wav = Vec::new();
+
+        crate::wav::write_wav(&mut wav, &[0.0], config.sample_rate).unwrap();
+
+        assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 22_050);
     }
 
     #[test]
@@ -293,7 +285,7 @@ mod tests {
         ];
 
         for (path, field) in cases {
-            let error = ModelConfig::from_json(&config_without(path)).unwrap_err();
+            let error = ModelConfig::from_json(&config_with(path, None)).unwrap_err();
             assert!(error.contains(field), "{path:?} returned {error}");
         }
     }
@@ -320,7 +312,7 @@ mod tests {
         ];
 
         for (path, bad, field) in cases {
-            let error = ModelConfig::from_json(&config_with(path, bad)).unwrap_err();
+            let error = ModelConfig::from_json(&config_with(path, Some(bad))).unwrap_err();
             assert!(error.contains(field), "{path:?} returned {error}");
         }
     }
