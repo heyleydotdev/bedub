@@ -2,6 +2,7 @@ mod app;
 mod assets;
 mod downloads;
 mod logging;
+mod model_config;
 mod models;
 mod project;
 mod romanizer;
