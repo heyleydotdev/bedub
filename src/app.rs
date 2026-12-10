@@ -1938,6 +1938,7 @@ impl BedubApp {
             (Some(LogSource::App), "App"),
             (Some(LogSource::Project), "Project"),
             (Some(LogSource::Download), "Download"),
+            (Some(LogSource::Synthesis), "Synthesis"),
         ]
         .into_iter()
         .enumerate()
@@ -4682,6 +4683,7 @@ mod tests {
                         "log-source-1",
                         "log-source-2",
                         "log-source-3",
+                        "log-source-4",
                     ][..],
                 ),
             ] {
@@ -4765,6 +4767,7 @@ mod tests {
                 "log-source-1",
                 "log-source-2",
                 "log-source-3",
+                "log-source-4",
                 "log-source-0",
             ] {
                 window.click(id, cx);
@@ -4774,6 +4777,7 @@ mod tests {
                     "log-source-1",
                     "log-source-2",
                     "log-source-3",
+                    "log-source-4",
                 ]
                 .into_iter()
                 .filter(|source| window.find(*source).checked() == Some(true))

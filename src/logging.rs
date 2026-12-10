@@ -60,6 +60,7 @@ pub enum Source {
     App,
     Project,
     Download,
+    Synthesis,
 }
 
 impl Source {
@@ -69,6 +70,7 @@ impl Source {
             Self::App => "App",
             Self::Project => "Project",
             Self::Download => "Download",
+            Self::Synthesis => "Synthesis",
         }
     }
 }
