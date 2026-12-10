@@ -70,7 +70,7 @@ EVIDENCE_FILE = CACHE_DIR / "evidence.md"
 # assignment, neither of which ONNX can trace. This version computes the spline
 # for every element on clamped inputs and selects with torch.where; the math for
 # in-range values is identical. It is patched into the two modules that call it
-# so the PyTorch reference and the exported graph use the same code.
+# only for the wrapper and the export; the stock Coqui reference runs unpatched.
 
 import torch
 import torch.nn.functional as F
@@ -219,12 +219,27 @@ def export_piecewise_rational_quadratic_transform(
     return torch.where(inside, outputs, inputs), torch.where(inside, logabsdet, torch.zeros_like(logabsdet))
 
 
+_ORIGINAL_SPLINE: dict[str, object] = {}
+
+
 def patch_spline() -> None:
     import TTS.tts.layers.vits.networks as networks
     import TTS.tts.layers.vits.stochastic_duration_predictor as sdp
 
-    networks.piecewise_rational_quadratic_transform = export_piecewise_rational_quadratic_transform
-    sdp.piecewise_rational_quadratic_transform = export_piecewise_rational_quadratic_transform
+    for module in (networks, sdp):
+        name = module.__name__
+        if name not in _ORIGINAL_SPLINE:
+            _ORIGINAL_SPLINE[name] = (
+                module,
+                getattr(module, "piecewise_rational_quadratic_transform", None),
+            )
+        module.piecewise_rational_quadratic_transform = export_piecewise_rational_quadratic_transform
+
+
+def unpatch_spline() -> None:
+    for module, original in _ORIGINAL_SPLINE.values():
+        if original is not None:
+            module.piecewise_rational_quadratic_transform = original
 
 
 # ---------------------------------------------------------------------------
@@ -476,7 +491,6 @@ def parse_args(argv=None):
 
 def main(argv=None) -> int:
     args = parse_args(argv)
-    patch_spline()
 
     checkpoint = resolve(args.checkpoint, CHECKPOINT_NAME)
     config = resolve(args.config, CONFIG_NAME)
@@ -497,6 +511,13 @@ def main(argv=None) -> int:
         torch.tensor(model.length_scale, dtype=torch.float32, device=device),
     )
     print(f"text ids: {x.shape[1]} tokens")
+
+    # The stock reference must not use our replacement, or the comparison is moot.
+    from TTS.tts.layers.vits import stochastic_duration_predictor as _sdp
+
+    assert _sdp.piecewise_rational_quadratic_transform is not export_piecewise_rational_quadratic_transform, (
+        "stock reference must run Coqui's original spline"
+    )
 
     loaded = False
     if args.noise.exists():
@@ -522,10 +543,15 @@ def main(argv=None) -> int:
     sdp_noise = sdp_noise.to(device)
     z_noise = z_noise.to(device)
 
+    # The stock reference above ran Coqui's original boolean-mask spline. Patch
+    # the export-safe spline only now, for the wrapper comparison and export.
+    patch_spline()
+    assert _sdp.piecewise_rational_quadratic_transform is export_piecewise_rational_quadratic_transform
+
     wrapped = run_wrapper(model, x, x_lengths, sdp_noise, z_noise, scales)
     wrap_mel = log_mel(reference, model.config.audio)
     wrap_corr = correlation(wrap_mel, log_mel(wrapped, model.config.audio))
-    print(f"stock vs wrapper log-mel correlation: {wrap_corr:.6f}")
+    print(f"stock vs wrapper log-mel correlation: {wrap_corr:.8f}")
 
     example = (x, x_lengths, sdp_noise, z_noise, *scales)
 
@@ -556,7 +582,7 @@ def main(argv=None) -> int:
 
     cpu_out, _, _, _ = run_onnx(args.out, feeds, "CPUExecutionProvider")
     cpu_corr = correlation(wrap_mel, log_mel(torch.from_numpy(cpu_out), model.config.audio))
-    print(f"stock vs ONNX CPU log-mel correlation: {cpu_corr:.6f}")
+    print(f"stock vs ONNX CPU log-mel correlation: {cpu_corr:.8f}")
 
     dml_note = "onnxruntime-directml not installed"
     dml_corr = None
@@ -568,7 +594,7 @@ def main(argv=None) -> int:
             if "DmlExecutionProvider" in ort.get_available_providers():
                 dml_out, dml_used, fallback, providers = run_onnx(args.out, feeds, "DmlExecutionProvider")
                 dml_corr = correlation(wrap_mel, log_mel(torch.from_numpy(dml_out), model.config.audio))
-                print(f"stock vs ONNX DirectML log-mel correlation: {dml_corr:.6f}")
+                print(f"stock vs ONNX DirectML log-mel correlation: {dml_corr:.8f}")
                 heavy = {"Conv", "FusedConv", "ConvTranspose", "MatMul", "FusedMatMul", "LayerNormalization"}
                 heavy_fallback = sorted(heavy & set(fallback))
                 fallback_text = ", ".join(f"{op}x{count}" for op, count in sorted(fallback.items()))
@@ -588,7 +614,7 @@ def main(argv=None) -> int:
             print(dml_note)
 
     onnx_corr = max(cpu_corr, dml_corr if dml_corr is not None else -1.0)
-    print(f"best ONNX correlation: {onnx_corr:.6f}")
+    print(f"best ONNX correlation: {onnx_corr:.8f}")
 
     from TTS.utils.audio.numpy_transforms import save_wav
 
@@ -600,7 +626,7 @@ def main(argv=None) -> int:
 
     size = args.out.stat().st_size
     digest = sha256(args.out)
-    command = "python " + " ".join([Path(sys.argv[0]).name, *sys.argv[1:]])
+    command = "python " + " ".join([sys.argv[0], *sys.argv[1:]])
     evidence = f"""# Sanjaya ONNX export evidence
 
 - Command: `{command}`
@@ -610,9 +636,9 @@ def main(argv=None) -> int:
 - ONNX SHA-256: `{digest}`
 - Test text: `{args.text}`
 - Tokens: {x.shape[1]}, decoder frames: {z_noise.shape[-1]} noise buffer
-- Stock vs wrapper (PyTorch) log-mel correlation: {wrap_corr:.6f}
-- Stock vs ONNX CPU log-mel correlation: {cpu_corr:.6f}
-- Stock vs ONNX DirectML log-mel correlation: {dml_corr if dml_corr is None else f"{dml_corr:.6f}"}
+- Stock Coqui (original spline) vs wrapper (patched, PyTorch) log-mel correlation: {wrap_corr:.8f}
+- Stock Coqui (original spline) vs ONNX CPU log-mel correlation: {cpu_corr:.8f}
+- Stock Coqui (original spline) vs ONNX DirectML log-mel correlation: {dml_corr if dml_corr is None else f"{dml_corr:.8f}"}
 - DirectML notes: {dml_note}
 - Listening: `{pytorch_wav}`, `{onnx_wav}`
 """
