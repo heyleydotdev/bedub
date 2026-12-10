@@ -6,6 +6,7 @@ mod models;
 mod project;
 mod script;
 mod theme;
+mod wav;
 
 use app::{bind_keys, BedubApp, APP_NAME};
 use gpui_kit::component::{theme::Theme, TitleBar};
