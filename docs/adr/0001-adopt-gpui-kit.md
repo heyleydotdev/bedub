@@ -33,6 +33,9 @@ The Script is edited as one `Textarea`. The Script's stored shape is unchanged: 
 derived from the text and trimmed on save. Line numbers and Tab-between-lines are dropped
 because nothing depends on them yet.
 
+_Superseded by [0005](0005-timed-script-lines.md): the Script is now a list of timed,
+voiced lines._
+
 ## Consequences
 
 - Roughly a third of `app.rs` (the custom field and key handler) is deleted.
@@ -41,4 +44,6 @@ because nothing depends on them yet.
   add a direct `gpui` dependency, and do not enable `gpui-fast` without migrating the whole
   graph.
 - Theme choices belong to Kit; the app's old hard-coded palette constants are gone.
-- The Script is written shortly after typing pauses, and flushed on Back and on window close.
+- The Script was written shortly after typing pauses, and flushed on Back and on window
+  close. _Superseded by [0005](0005-timed-script-lines.md): it is now written when a line
+  is committed._

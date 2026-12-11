@@ -5,7 +5,9 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
+
+use crate::script::{self, ScriptLine};
 
 /// A dubbing project. Identity is `id`; `name` is only a label.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -15,19 +17,8 @@ pub struct Project {
     pub created_at: u64,
     pub updated_at: u64,
     /// The ordered lines of speech. Empty for projects saved before Scripts existed.
-    #[serde(default, deserialize_with = "script_or_empty")]
-    pub script: Vec<String>,
-}
-
-/// A Script of any other shape (hand-edited, or from a future build) reads as empty.
-/// shortcut: a malformed Script is replaced on the next save, no raw value is kept, upgrade
-/// when a build ever writes a Script shape this code does not understand.
-fn script_or_empty<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let value = serde_json::Value::deserialize(deserializer)?;
-    Ok(serde_json::from_value(value).unwrap_or_default())
+    #[serde(default, deserialize_with = "script::deserialize_lines")]
+    pub script: Vec<ScriptLine>,
 }
 
 /// The Project Browser's order; stored in settings.json as `"modified"` or `"name"`.
@@ -200,7 +191,7 @@ impl Store {
     }
 
     /// Replaces the project's Script and marks it modified.
-    pub fn save_script(&self, id: &str, script: &[String]) -> Result<Project, String> {
+    pub fn save_script(&self, id: &str, script: &[ScriptLine]) -> Result<Project, String> {
         let folder = self.folder(id)?;
         let mut project = self.get(id)?;
         project.script = script.to_vec();
@@ -410,15 +401,65 @@ mod tests {
     fn script_survives_a_reload_in_a_fresh_store() {
         let (store, dir) = temp_store("script");
         let project = store.create("Episode 1", &dir).unwrap();
-        let lines = ["First line".to_owned(), "Second line".to_owned()];
+        let lines = [
+            ScriptLine {
+                text: "First line".to_owned(),
+                start_ms: Some(0),
+                end_ms: Some(2_000),
+                voice: Some("Sanjaya".to_owned()),
+            },
+            ScriptLine {
+                text: "Second line".to_owned(),
+                start_ms: Some(2_000),
+                end_ms: Some(4_500),
+                voice: None,
+            },
+        ];
 
         let saved = store.save_script(&project.id, &lines).unwrap();
 
         assert!(saved.updated_at >= project.updated_at);
-        assert_eq!(
-            Store::at(dir.clone()).list()[0].script,
-            ["First line", "Second line"]
-        );
+        assert_eq!(Store::at(dir.clone()).list()[0].script, lines);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_text_script_from_an_older_build_loads_as_untimed_lines() {
+        let (_, dir) = temp_store("legacy-script");
+        let folder = dir.join("44");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(
+            folder.join("project.json"),
+            r#"{"id":"44","name":"Old","created_at":1,"updated_at":1,"script":["First","Second"]}"#,
+        )
+        .unwrap();
+
+        let script = Store::at(dir.clone()).list()[0].script.clone();
+
+        assert_eq!(script.len(), 2);
+        assert_eq!(script[0].text, "First");
+        assert_eq!(script[0].start_ms, None);
+        assert_eq!(script[1].text, "Second");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_malformed_line_is_skipped_without_losing_its_neighbours() {
+        let (_, dir) = temp_store("mixed-script");
+        let folder = dir.join("45");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(
+            folder.join("project.json"),
+            r#"{"id":"45","name":"Mixed","created_at":1,"updated_at":1,"script":["Kept",7,{"text":"Timed","start_ms":1000,"end_ms":3000,"voice":"Sanjaya"}]}"#,
+        )
+        .unwrap();
+
+        let script = Store::at(dir.clone()).list()[0].script.clone();
+
+        assert_eq!(script.len(), 2);
+        assert_eq!(script[0].text, "Kept");
+        assert_eq!(script[1].text, "Timed");
+        assert_eq!(script[1].end_ms, Some(3_000));
         let _ = fs::remove_dir_all(dir);
     }
 

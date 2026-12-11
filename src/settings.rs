@@ -19,7 +19,7 @@ use crate::{
 pub struct Settings {
     /// The Project Browser's order on launch; its own sort control is session-only.
     pub sort: Sort,
-    /// Write the Script after typing pauses; explicit saves always run.
+    /// Write the Script when a line is committed; explicit saves always run.
     pub auto_save: bool,
     /// Resume partial Model downloads found when the app starts.
     pub resume_downloads: bool,

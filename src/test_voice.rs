@@ -21,13 +21,11 @@ use gpui_kit::{
 use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player};
 
 use crate::{
-    app::{dialog_footer, BedubApp, BODY_WEIGHT, DIALOG_PADDING, STATUS_FONT},
+    app::{dialog_footer, BedubApp, BODY_WEIGHT, DIALOG_PADDING, SINHALA_FONT, STATUS_FONT},
     synthesis::{self, JobState},
     wav,
 };
 
-/// The font that carries Sinhala; Geist has no Sinhala glyphs.
-const SINHALA_FONT: &str = "Noto Sans Sinhala";
 /// Bars in the player's waveform; enough shape for a sentence, little enough to render.
 const WAVEFORM_BARS: usize = 56;
 /// How often the player samples its own playhead.

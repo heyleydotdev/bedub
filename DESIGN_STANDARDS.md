@@ -66,7 +66,8 @@ Font family: `Geist`, set once in `src/main.rs`. Base size: `theme.font_size = 1
 Download status line below.
 
 `Noto Sans Sinhala` is loaded alongside Geist and used only where the user types or reads
-Sinhala speech text: the Test voice field. Geist has no Sinhala glyphs.
+Sinhala speech text: the Test voice field and the Editor's line text. Geist has no Sinhala
+glyphs.
 
 Weights live in `src/app.rs`: `HEADING_WEIGHT = 530`, `BODY_WEIGHT = 440`. Never use 700.
 
