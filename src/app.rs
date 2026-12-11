@@ -75,8 +75,6 @@ const SETTINGS_SIDEBAR_WIDTH: f32 = 240.;
 const TIME_COLUMN_WIDTH: f32 = 110.;
 /// The Editor's Voice column, shared by the composer and every row.
 const VOICE_COLUMN_WIDTH: f32 = 160.;
-/// A new Script line's length before the user edits its end time.
-const DEFAULT_LINE_MS: u64 = 2_000;
 const DIALOG_WIDTH: f32 = 500.;
 /// The dialog surface's inner padding; the footer band bleeds by this much to reach its edges.
 pub(crate) const DIALOG_PADDING: f32 = 16.;
@@ -680,7 +678,7 @@ impl BedubApp {
         let window_close = this.clone();
         window.on_window_should_close(cx, move |_, cx| {
             let saved = window_close
-                .update(cx, |this, cx| this.save_script(cx))
+                .update(cx, |this, _| this.save_script())
                 .unwrap_or(true);
             if saved {
                 LogEntry::new(LogLevel::Info, LogSource::App, "Bedub closing").write();
@@ -1003,7 +1001,7 @@ impl BedubApp {
         if self.current_location() == location {
             return;
         }
-        if !self.save_script(cx) {
+        if !self.save_script() {
             cx.notify();
             return;
         }
@@ -1014,7 +1012,7 @@ impl BedubApp {
     }
 
     fn close_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.open.is_none() || !self.save_script(cx) {
+        if self.open.is_none() || !self.save_script() {
             cx.notify();
             return;
         }
@@ -1165,7 +1163,7 @@ impl BedubApp {
         else {
             return;
         };
-        if !self.save_script(cx) {
+        if !self.save_script() {
             cx.notify();
             return;
         }
@@ -1183,7 +1181,7 @@ impl BedubApp {
         else {
             return;
         };
-        if !self.save_script(cx) {
+        if !self.save_script() {
             cx.notify();
             return;
         }
@@ -1515,7 +1513,7 @@ impl BedubApp {
     }
 
     fn exit_app(&mut self, cx: &mut Context<Self>) {
-        if self.save_script(cx) {
+        if self.save_script() {
             LogEntry::new(LogLevel::Info, LogSource::App, "Bedub exiting").write();
             cx.quit();
         } else {
@@ -1559,7 +1557,7 @@ impl BedubApp {
     }
 
     /// Returns whether the Script made it to disk, so Exit can refuse to quit.
-    fn save_script(&mut self, _cx: &mut Context<Self>) -> bool {
+    fn save_script(&mut self) -> bool {
         let Some(project) = self.open.clone() else {
             return true;
         };
@@ -1602,21 +1600,14 @@ impl BedubApp {
             .as_ref()
             .map(|project| project.script.clone())
             .unwrap_or_default();
-        let start = script.last().and_then(|line| line.end_ms).unwrap_or(0);
-        let voice = script
-            .last()
-            .and_then(|line| line.voice.clone())
-            .or_else(|| {
-                self.downloaded_voice_names()
-                    .first()
-                    .map(|name| (*name).to_owned())
-            });
+        let defaults =
+            script::line_defaults(&script, self.downloaded_voice_names().first().copied());
         self.composer.editing = None;
         self.composer.error = None;
-        self.composer.voice = voice;
+        self.composer.voice = defaults.voice;
         self.set_composer_fields(
-            script::format_time(start),
-            script::format_time(start + DEFAULT_LINE_MS),
+            script::format_time(defaults.start_ms),
+            script::format_time(defaults.end_ms),
             "",
             window,
             cx,
@@ -1682,32 +1673,19 @@ impl BedubApp {
         }
         let start_text = self.composer.start.read(cx).value().to_string();
         let end_text = self.composer.end.read(cx).value().to_string();
-        let text = self.composer.text.read(cx).value().trim().to_owned();
-        let Ok(start) = script::parse_time(&start_text) else {
-            self.composer.error = Some("Enter a start time like 0:12.500 or 12.5.".to_owned());
-            cx.notify();
-            return;
-        };
-        let Ok(end) = script::parse_time(&end_text) else {
-            self.composer.error = Some("Enter an end time like 0:12.500 or 12.5.".to_owned());
-            cx.notify();
-            return;
-        };
-        if end <= start {
-            self.composer.error = Some("The end time must come after the start time.".to_owned());
-            cx.notify();
-            return;
-        }
-        if text.is_empty() {
-            self.composer.error = Some("Type the line's text.".to_owned());
-            cx.notify();
-            return;
-        }
-        let line = ScriptLine {
-            text,
-            start_ms: Some(start),
-            end_ms: Some(end),
-            voice: self.composer.voice.clone(),
+        let text = self.composer.text.read(cx).value().to_string();
+        let line = match script::line_from_fields(
+            &start_text,
+            &end_text,
+            &text,
+            self.composer.voice.clone(),
+        ) {
+            Ok(line) => line,
+            Err(error) => {
+                self.composer.error = Some(error);
+                cx.notify();
+                return;
+            }
         };
         let editing = self.composer.editing;
         let Some(project) = self.open.as_mut() else {
@@ -1717,7 +1695,7 @@ impl BedubApp {
             Some(index) if index < project.script.len() => project.script[index] = line,
             _ => project.script.push(line),
         }
-        self.save_after_change(cx);
+        self.save_after_change();
         self.reset_composer(window, cx);
         window.focus(&self.composer.text.read(cx).focus_handle(cx), cx);
         cx.notify();
@@ -1733,7 +1711,7 @@ impl BedubApp {
             }
             project.script.remove(index);
         }
-        self.save_after_change(cx);
+        self.save_after_change();
         match self.composer.editing {
             Some(editing) if editing == index => {
                 self.reset_composer(window, cx);
@@ -1746,9 +1724,9 @@ impl BedubApp {
     }
 
     /// Writes a committed change now, unless Auto-save is off; navigation and close always do.
-    fn save_after_change(&mut self, cx: &mut Context<Self>) {
+    fn save_after_change(&mut self) {
         if self.settings.auto_save {
-            self.save_script(cx);
+            self.save_script();
         }
     }
 
@@ -3175,22 +3153,18 @@ impl BedubApp {
                     .flex()
                     .items_center()
                     .gap_3()
-                    .child(
-                        div().w(px(TIME_COLUMN_WIDTH)).flex_none().child(
-                            Input::new(&self.composer.start)
-                                .id("composer-start")
-                                .w_full()
-                                .bg(cx.theme().muted),
-                        ),
-                    )
-                    .child(
-                        div().w(px(TIME_COLUMN_WIDTH)).flex_none().child(
-                            Input::new(&self.composer.end)
-                                .id("composer-end")
-                                .w_full()
-                                .bg(cx.theme().muted),
-                        ),
-                    )
+                    .child(Self::composer_time_input(
+                        &self.composer.start,
+                        "composer-start",
+                        "Start",
+                        cx,
+                    ))
+                    .child(Self::composer_time_input(
+                        &self.composer.end,
+                        "composer-end",
+                        "End",
+                        cx,
+                    ))
                     .child(
                         div().w(px(VOICE_COLUMN_WIDTH)).flex_none().child(
                             Button::new("composer-voice")
@@ -3201,6 +3175,7 @@ impl BedubApp {
                                 .bg(cx.theme().muted)
                                 .dropdown_caret(true)
                                 .tooltip("Voice")
+                                .accessibility_label("Voice")
                                 .dropdown_menu(move |menu, _, cx| {
                                     let names =
                                         app.read_with(cx, |app, _| app.downloaded_voice_names());
@@ -3231,6 +3206,7 @@ impl BedubApp {
                         div().flex_1().min_w(px(0.)).child(
                             Input::new(&self.composer.text)
                                 .id("composer-text")
+                                .aria_label("Text")
                                 .w_full()
                                 .bg(cx.theme().muted)
                                 .font_family(SINHALA_FONT),
@@ -3244,6 +3220,26 @@ impl BedubApp {
                 Label::new(hint)
                     .text_sm()
                     .text_color(cx.theme().muted_foreground),
+            )
+            .into_any_element()
+    }
+
+    /// One composer time column, fixed to the list's column width.
+    fn composer_time_input(
+        state: &Entity<InputState>,
+        id: &'static str,
+        label: &'static str,
+        cx: &App,
+    ) -> AnyElement {
+        div()
+            .w(px(TIME_COLUMN_WIDTH))
+            .flex_none()
+            .child(
+                Input::new(state)
+                    .id(id)
+                    .aria_label(label)
+                    .w_full()
+                    .bg(cx.theme().muted),
             )
             .into_any_element()
     }
@@ -3292,7 +3288,6 @@ impl BedubApp {
         let app = cx.entity();
         let click_app = app.clone();
         let menu_app = app;
-        let muted = cx.theme().muted_foreground;
         let hover = cx.theme().accent;
         let start = line
             .start_ms
@@ -3311,9 +3306,12 @@ impl BedubApp {
             (Some(name), false) => name.clone(),
             (None, _) => "None".to_owned(),
         };
+        let label = format!("Start {start}, End {end}, Voice {voice}, {}", line.text);
 
         div()
             .id(ElementId::Name(format!("script-line-{index}").into()))
+            .test_support()
+            .aria_label(label)
             .flex()
             .items_center()
             .gap_3()
@@ -3336,28 +3334,8 @@ impl BedubApp {
                             }),
                     )
             })
-            .child(
-                Label::new(start)
-                    .flex_none()
-                    .w(px(TIME_COLUMN_WIDTH))
-                    .text_sm()
-                    .text_color(if line.start_ms.is_some() {
-                        cx.theme().foreground
-                    } else {
-                        muted
-                    }),
-            )
-            .child(
-                Label::new(end)
-                    .flex_none()
-                    .w(px(TIME_COLUMN_WIDTH))
-                    .text_sm()
-                    .text_color(if line.end_ms.is_some() {
-                        cx.theme().foreground
-                    } else {
-                        muted
-                    }),
-            )
+            .child(Self::time_label(start, line.start_ms.is_some(), cx))
+            .child(Self::time_label(end, line.end_ms.is_some(), cx))
             .child(
                 Label::new(voice)
                     .flex_none()
@@ -3365,7 +3343,7 @@ impl BedubApp {
                     .text_sm()
                     .text_ellipsis()
                     .text_color(if line.voice.is_none() || voice_missing {
-                        muted
+                        cx.theme().muted_foreground
                     } else {
                         cx.theme().foreground
                     }),
@@ -3378,6 +3356,20 @@ impl BedubApp {
                     .text_ellipsis()
                     .font_family(SINHALA_FONT),
             )
+            .into_any_element()
+    }
+
+    /// One row time column; a line saved before timing shows an em dash.
+    fn time_label(text: String, timed: bool, cx: &App) -> AnyElement {
+        Label::new(text)
+            .flex_none()
+            .w(px(TIME_COLUMN_WIDTH))
+            .text_sm()
+            .text_color(if timed {
+                cx.theme().foreground
+            } else {
+                cx.theme().muted_foreground
+            })
             .into_any_element()
     }
 }
@@ -3427,8 +3419,8 @@ impl Render for BedubApp {
                     .border_color(cx.theme().border)
                     // On Linux the kit close button removes the window directly,
                     // bypassing the should-close save that native decorations run.
-                    .on_close_window(cx.listener(|this, _, window, cx| {
-                        if this.save_script(cx) {
+                    .on_close_window(cx.listener(|this, _, window, _| {
+                        if this.save_script() {
                             window.remove_window();
                         }
                     }))
@@ -3916,8 +3908,8 @@ mod tests {
     use super::{
         app_menus, bind_keys, can_test_voice, grid_cols, has_unfinished_downloads, queue_actions,
         queue_tone, BedubApp, History, Location, MenuItem, MenuState, QueueAction, QueueTone,
-        SettingsSection, TextFieldSnapshot, CARD_MIN_WIDTH, DEFAULT_LINE_MS, GRID_MAX_COLS,
-        HEADER_HEIGHT, HEADER_SIDE_WIDTH, MODEL_CARD_MIN_WIDTH, MODEL_GRID_MAX_COLS, SEARCH_WIDTH,
+        SettingsSection, TextFieldSnapshot, CARD_MIN_WIDTH, GRID_MAX_COLS, HEADER_HEIGHT,
+        HEADER_SIDE_WIDTH, MODEL_CARD_MIN_WIDTH, MODEL_GRID_MAX_COLS, SEARCH_WIDTH,
     };
     use crate::{
         downloads::{self, Download, DownloadState, Downloads},
@@ -5734,7 +5726,7 @@ mod tests {
         assert_eq!(script.len(), 1);
         assert_eq!(script[0].text, "First line");
         assert_eq!(script[0].start_ms, Some(0), "the first line starts at 0");
-        assert_eq!(script[0].end_ms, Some(DEFAULT_LINE_MS));
+        assert_eq!(script[0].end_ms, Some(2_000));
         assert_eq!(
             (start.as_str(), end.as_str()),
             ("00:02.000", "00:04.000"),
@@ -5755,8 +5747,8 @@ mod tests {
         let script = cx.read(|cx| app.read(cx).open.as_ref().unwrap().script.clone());
         assert_eq!(script.len(), 2);
         assert_eq!(script[1].text, "Second line");
-        assert_eq!(script[1].start_ms, Some(DEFAULT_LINE_MS));
-        assert_eq!(script[1].end_ms, Some(DEFAULT_LINE_MS * 2));
+        assert_eq!(script[1].start_ms, Some(2_000));
+        assert_eq!(script[1].end_ms, Some(4_000));
 
         let stored = cx.read(|cx| {
             app.read(cx)
@@ -5784,7 +5776,7 @@ mod tests {
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
-            app.update(cx, |app, cx| app.edit_line(0, window, cx));
+            window.click("script-line-0", cx);
             assert_eq!(
                 app.read(cx).composer.editing,
                 Some(0),
@@ -5967,6 +5959,43 @@ mod tests {
                 drawn(window, "Roshan (not downloaded)"),
                 "a stored Voice whose Model is gone stays visible and is marked"
             );
+        })
+        .unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn editor_opens_a_legacy_text_script_with_blank_times(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "legacy-script");
+        let legacy = serde_json::json!({
+            "id": project.id,
+            "name": project.name,
+            "created_at": project.created_at,
+            "updated_at": project.updated_at,
+            "script": ["First", "Second"],
+        });
+        fs::write(
+            dir.join(&project.id).join("project.json"),
+            legacy.to_string(),
+        )
+        .unwrap();
+
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+            window.render_frame(cx);
+            assert!(drawn(window, "First"), "the legacy text is on screen");
+            let dashes = test_support::texts(window)
+                .iter()
+                .filter(|snapshot| {
+                    snapshot.text() == "\u{2014}"
+                        && snapshot
+                            .path()
+                            .iter()
+                            .any(|id| format!("{id:?}").contains("script-line-0"))
+                })
+                .count();
+            assert_eq!(dashes, 2, "both time columns draw an em dash");
         })
         .unwrap();
 
