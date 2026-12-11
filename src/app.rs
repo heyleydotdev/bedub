@@ -2261,40 +2261,11 @@ impl BedubApp {
             return;
         };
         let title = format!("Downloading {} failed", model.voice.name);
-        let message = self.downloads[index]
+        let cause = self.downloads[index]
             .error
             .clone()
             .unwrap_or_else(|| "The download failed for an unknown reason.".to_owned());
-        window.open_dialog(cx, move |dialog, _, cx| {
-            dialog
-                .title(title.clone())
-                .bg(cx.theme().popover)
-                .width(px(DIALOG_WIDTH))
-                .overlay_closable(true)
-                .child(
-                    div()
-                        .w_full()
-                        .rounded(cx.theme().radius)
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .bg(cx.theme().muted)
-                        .p_3()
-                        .font_weight(BODY_WEIGHT)
-                        .child(
-                            Label::new(message.clone())
-                                .text_sm()
-                                .font_family(STATUS_FONT)
-                                .text_color(cx.theme().foreground),
-                        ),
-                )
-                .footer(
-                    dialog_footer(cx).mb(px(-DIALOG_PADDING)).child(
-                        Button::new("download-error-close")
-                            .label("Close")
-                            .on_click(|_, window, cx| window.close_dialog(cx)),
-                    ),
-                )
-        });
+        open_cause_dialog(title, None, cause, "download-error-close", window, cx);
     }
 
     fn open_synthesis_failed_dialog(
@@ -2307,48 +2278,14 @@ impl BedubApp {
         let Some(model) = models::CATALOGUE.get(index) else {
             return;
         };
-        let message = format!("Test voice for {} failed.", model.voice.name);
-        window.open_dialog(cx, move |dialog, _, cx| {
-            dialog
-                .title("Synthesis failed")
-                .bg(cx.theme().popover)
-                .width(px(DIALOG_WIDTH))
-                .overlay_closable(true)
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .font_weight(BODY_WEIGHT)
-                        .child(
-                            Label::new(message.clone())
-                                .text_sm()
-                                .text_color(cx.theme().foreground),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .rounded(cx.theme().radius)
-                                .border_1()
-                                .border_color(cx.theme().border)
-                                .bg(cx.theme().muted)
-                                .p_3()
-                                .child(
-                                    Label::new(cause.clone())
-                                        .text_sm()
-                                        .font_family(STATUS_FONT)
-                                        .text_color(cx.theme().foreground),
-                                ),
-                        ),
-                )
-                .footer(
-                    dialog_footer(cx).mb(px(-DIALOG_PADDING)).child(
-                        Button::new("synthesis-error-close")
-                            .label("Close")
-                            .on_click(|_, window, cx| window.close_dialog(cx)),
-                    ),
-                )
-        });
+        open_cause_dialog(
+            "Synthesis failed".to_owned(),
+            Some(format!("Test voice for {} failed.", model.voice.name)),
+            cause,
+            "synthesis-error-close",
+            window,
+            cx,
+        );
     }
 
     fn model_card(
@@ -3166,6 +3103,56 @@ fn dialog_footer(cx: &App) -> DialogFooter {
         .font_weight(BODY_WEIGHT)
         .px_4()
         .py_3()
+}
+
+/// Opens a dialog with an optional message, a Geist Mono cause box and one Close button.
+fn open_cause_dialog(
+    title: String,
+    message: Option<String>,
+    cause: String,
+    close_id: &'static str,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let mut body = div().flex().flex_col().gap_2().font_weight(BODY_WEIGHT);
+        if let Some(message) = &message {
+            body = body.child(
+                Label::new(message.clone())
+                    .text_sm()
+                    .text_color(cx.theme().foreground),
+            );
+        }
+        dialog
+            .title(title.clone())
+            .bg(cx.theme().popover)
+            .width(px(DIALOG_WIDTH))
+            .overlay_closable(true)
+            .child(
+                body.child(
+                    div()
+                        .w_full()
+                        .rounded(cx.theme().radius)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().muted)
+                        .p_3()
+                        .child(
+                            Label::new(cause.clone())
+                                .text_sm()
+                                .font_family(STATUS_FONT)
+                                .text_color(cx.theme().foreground),
+                        ),
+                ),
+            )
+            .footer(
+                dialog_footer(cx).mb(px(-DIALOG_PADDING)).child(
+                    Button::new(close_id)
+                        .label("Close")
+                        .on_click(|_, window, cx| window.close_dialog(cx)),
+                ),
+            )
+    });
 }
 
 /// One labelled fact in the Model info dialog.
