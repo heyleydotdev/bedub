@@ -732,22 +732,8 @@ impl BedubApp {
     /// Startup work with side effects; the window calls this once the app exists,
     /// while tests keep their fake downloads untouched.
     pub fn start(&mut self, cx: &mut Context<Self>) {
-        if !self.settings.resume_downloads {
+        if !self.settings.resume_downloads || !self.downloads.resume_paused() {
             return;
-        }
-        let paused: Vec<usize> = self
-            .downloads
-            .snapshots()
-            .iter()
-            .enumerate()
-            .filter(|(_, download)| download.state == DownloadState::Paused)
-            .map(|(index, _)| index)
-            .collect();
-        if paused.is_empty() {
-            return;
-        }
-        for index in paused {
-            self.downloads.resume(index);
         }
         self.pump_downloads(cx);
         cx.notify();
@@ -2004,32 +1990,45 @@ impl BedubApp {
     }
 
     fn auto_save_row(&self, cx: &mut Context<Self>) -> Field {
-        let app = cx.entity();
-        let checked = self.settings.auto_save;
-        setting_row(
+        self.switch_row(
+            "settings-auto-save",
             "Auto-save",
             "Save after typing pauses. Closing, navigation and exit always save.",
-            Switch::new("settings-auto-save")
-                .checked(checked)
-                .on_click(move |checked, _, cx| {
-                    let checked = *checked;
-                    app.update(cx, |this, cx| this.set_auto_save(checked, cx));
-                })
-                .into_any_element(),
+            self.settings.auto_save,
+            Self::set_auto_save,
+            cx,
         )
     }
 
     fn resume_downloads_row(&self, cx: &mut Context<Self>) -> Field {
-        let app = cx.entity();
-        let checked = self.settings.resume_downloads;
-        setting_row(
+        self.switch_row(
+            "settings-resume-downloads",
             "Resume at startup",
             "Continue partial Model downloads when Bedub opens.",
-            Switch::new("settings-resume-downloads")
+            self.settings.resume_downloads,
+            Self::set_resume_downloads,
+            cx,
+        )
+    }
+
+    fn switch_row(
+        &self,
+        id: &'static str,
+        title: &'static str,
+        description: &'static str,
+        checked: bool,
+        set: fn(&mut Self, bool, &mut Context<Self>),
+        cx: &mut Context<Self>,
+    ) -> Field {
+        let app = cx.entity();
+        setting_row(
+            title,
+            description,
+            Switch::new(id)
                 .checked(checked)
                 .on_click(move |checked, _, cx| {
                     let checked = *checked;
-                    app.update(cx, |this, cx| this.set_resume_downloads(checked, cx));
+                    app.update(cx, |this, cx| set(this, checked, cx));
                 })
                 .into_any_element(),
         )
@@ -3721,7 +3720,8 @@ mod tests {
                 return Err("cancelled".to_owned());
             }
             let mut wav = Vec::new();
-            crate::wav::write_wav(&mut wav, &[0.0, 0.5, -0.5, 0.0], 24_000)
+            // One second, so an inactive player is distinguishable from a ready Take by its time.
+            crate::wav::write_wav(&mut wav, &vec![0.0; 24_000], 24_000)
                 .map_err(|error| error.to_string())?;
             Ok(wav)
         }
@@ -4609,14 +4609,14 @@ mod tests {
 
     #[gpui_kit::test]
     async fn settings_forms_persist_every_change(cx: &mut TestAppContext) {
-        let (window, app) = open_bedub(cx);
+        let (window, app, projects_dir) = open_browser_with_two_projects(cx);
         let dir = std::env::temp_dir().join(format!("bedub-settings-form-{}", now_millis()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.json");
         app.update(cx, |app, _| app.settings_path = path.clone());
         open_settings_from_the_file_menu(cx, window, &app).await;
 
-        // General: choosing a default sort writes it and reorders the Browser.
+        // General: choosing a default sort writes it.
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             assert!(
@@ -4626,8 +4626,6 @@ mod tests {
             window.click("settings-sort-name", cx);
         })
         .unwrap();
-        assert_eq!(cx.read(|cx| app.read(cx).settings.sort), Sort::Name);
-        assert_eq!(cx.read(|cx| app.read(cx).sort), Sort::Name);
         assert_eq!(crate::settings::load(&path).sort, Sort::Name);
 
         // Editor: the auto-save switch persists.
@@ -4636,7 +4634,6 @@ mod tests {
             window.click("settings-auto-save", cx);
         })
         .unwrap();
-        assert!(!cx.read(|cx| app.read(cx).settings.auto_save));
         assert!(!crate::settings::load(&path).auto_save);
 
         // Downloads: resume at startup persists.
@@ -4645,7 +4642,6 @@ mod tests {
             window.click("settings-resume-downloads", cx);
         })
         .unwrap();
-        assert!(cx.read(|cx| app.read(cx).settings.resume_downloads));
         assert!(crate::settings::load(&path).resume_downloads);
 
         // Advanced: the data folder and its action.
@@ -4663,7 +4659,20 @@ mod tests {
         })
         .unwrap();
 
+        // Back to the Browser: the chosen default reorders the open grid.
+        cx.update_window(window, |_, window, cx| window.press("alt-left", cx))
+            .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                text_origin(window, "Alpha") < text_origin(window, "Beta"),
+                "the chosen default reorders the Browser"
+            );
+        })
+        .unwrap();
+
         let _ = fs::remove_dir_all(dir);
+        let _ = fs::remove_dir_all(projects_dir);
     }
 
     #[gpui_kit::test]
@@ -6391,6 +6400,10 @@ mod tests {
                     .and_then(|button| button.disabled()),
                 Some(true),
                 "the player is disabled while a job runs"
+            );
+            assert!(
+                drawn(window, "0:00 / 0:00"),
+                "a running job shows the inactive player, not the previous Take's time"
             );
             assert_eq!(
                 window

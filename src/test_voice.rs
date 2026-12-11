@@ -519,12 +519,22 @@ impl TestVoice {
     /// Always drawn; without a Take, or while a job runs, it is inactive.
     fn player(&self, cx: &mut Context<Self>) -> AnyElement {
         let take = self.take.as_ref();
-        let inactive = self.busy() || take.is_none();
-        let duration = take.map_or(Duration::ZERO, |take| take.duration);
+        let active = !self.busy() && take.is_some();
+        // Inactive means nothing to show yet: no Take, or its result is superseded by a running job.
+        let duration = if active {
+            take.map_or(Duration::ZERO, |take| take.duration)
+        } else {
+            Duration::ZERO
+        };
+        let position = if active {
+            self.position
+        } else {
+            Duration::ZERO
+        };
         let progress = if duration.is_zero() {
             0.0
         } else {
-            (self.position.as_secs_f32() / duration.as_secs_f32()).clamp(0.0, 1.0)
+            (position.as_secs_f32() / duration.as_secs_f32()).clamp(0.0, 1.0)
         };
         let icon = if self.playing {
             IconName::Pause
@@ -535,11 +545,14 @@ impl TestVoice {
 
         let mut bars = div().flex().items_end().gap_0p5().h(px(28.)).w_full();
         for index in 0..WAVEFORM_BARS {
-            let peak = take
-                .and_then(|take| take.peaks.get(index))
-                .copied()
-                .unwrap_or(0.0);
-            let played = take.is_some() && (index as f32 + 0.5) / WAVEFORM_BARS as f32 <= progress;
+            let peak = if active {
+                take.and_then(|take| take.peaks.get(index))
+                    .copied()
+                    .unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            let played = active && (index as f32 + 0.5) / WAVEFORM_BARS as f32 <= progress;
             bars = bars.child(
                 div()
                     .flex_1()
@@ -567,7 +580,7 @@ impl TestVoice {
                     .icon(icon)
                     .tooltip(label)
                     .accessibility_label(label)
-                    .disabled(inactive)
+                    .disabled(!active)
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_play(cx))),
             )
             .child(
@@ -586,14 +599,14 @@ impl TestVoice {
                             .child(
                                 div().flex_1().child(
                                     Slider::new(&self.slider)
-                                        .disabled(inactive)
+                                        .disabled(!active)
                                         .accessibility_label("Playback position"),
                                 ),
                             )
                             .child(
                                 Label::new(format!(
                                     "{} / {}",
-                                    time_label(self.position),
+                                    time_label(position),
                                     time_label(duration)
                                 ))
                                 .text_sm()
@@ -613,7 +626,7 @@ impl TestVoice {
             .bg(cx.theme().muted)
             .border_1()
             .border_color(cx.theme().border)
-            .when(inactive, |this| this.opacity(0.5))
+            .when(!active, |this| this.opacity(0.5))
             .child(row);
         if let Some(error) = &self.audio_error {
             player = player.child(

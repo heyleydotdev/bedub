@@ -67,6 +67,7 @@ pub fn load(path: &Path) -> Settings {
     }
 }
 
+/// Writes the whole file, creating its folder; an error leaves the caller's value in memory.
 pub fn save(settings: &Settings, path: &Path) -> Result<(), String> {
     let json = serde_json::to_string_pretty(settings).map_err(|error| error.to_string())?;
     if let Some(parent) = path.parent() {
@@ -115,6 +116,14 @@ mod tests {
         fs::write(&path, "{not json").unwrap();
         assert_eq!(load(&path), Settings::default());
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_failed_write_reports_an_error() {
+        let parent = temp("write-blocked");
+        fs::write(&parent, "not a folder").unwrap();
+        assert!(save(&Settings::default(), &parent.join("settings.json")).is_err());
+        let _ = fs::remove_file(parent);
     }
 
     #[test]
