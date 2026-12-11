@@ -1,4 +1,10 @@
-use std::{fs, path::PathBuf, rc::Rc, sync::mpsc::Receiver, time::Duration};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::mpsc::Receiver,
+    time::Duration,
+};
 
 use chrono::TimeZone as _;
 use gpui_kit::assets::IconName;
@@ -564,6 +570,8 @@ pub struct BedubApp {
     synthesis_ticking: bool,
     /// Where Test voice writes WAVs; app data in the app, a temp folder in tests.
     synthesis_dir: PathBuf,
+    /// Opens a finished Test voice WAV; tests swap in a no-op.
+    open_test_voice: fn(&Path) -> std::io::Result<()>,
     script: Entity<TextareaState>,
     /// The focus active when a title-bar menu trigger was pressed; its dropdown
     /// dispatches there so Edit reaches the field being edited.
@@ -666,6 +674,7 @@ impl BedubApp {
             synthesis: Synthesis::load(),
             synthesis_ticking: false,
             synthesis_dir: app_data_dir().join("synthesis"),
+            open_test_voice: logging::open_file,
             script,
             menu_focus: None,
             menu_text: None,
@@ -1208,23 +1217,48 @@ impl BedubApp {
             cx.background_executor()
                 .timer(downloads::POLL_INTERVAL)
                 .await;
-            let running = this
+            let (running, failures) = this
                 .update(cx, |this, cx| {
-                    while let Some(finished) = this.synthesis.take_finished() {
-                        this.finish_test_voice(finished);
-                    }
-                    let running = this
-                        .synthesis
-                        .snapshots()
-                        .iter()
-                        .any(|snapshot| snapshot.state != JobState::Idle);
+                    let mut failures = Vec::new();
+                    let running = loop {
+                        // Read the states before draining: the worker publishes a result
+                        // and its Idle state in one lock, so an Idle read means no result
+                        // can still be on its way.
+                        let running = this
+                            .synthesis
+                            .snapshots()
+                            .iter()
+                            .any(|snapshot| snapshot.state != JobState::Idle);
+                        match this.synthesis.take_finished() {
+                            Some(finished) => {
+                                if let Some(failure) = this.finish_test_voice(finished) {
+                                    failures.push(failure);
+                                }
+                            }
+                            None => break running,
+                        }
+                    };
                     if !running {
                         this.synthesis_ticking = false;
                     }
                     cx.notify();
-                    running
+                    (running, failures)
                 })
-                .unwrap_or(false);
+                .unwrap_or_default();
+
+            for (index, cause) in failures {
+                let this = this.clone();
+                cx.update(move |cx| {
+                    if let Some(window) = front_window(cx) {
+                        let _ = window.update(cx, move |_, window, cx| {
+                            let _ = this.update(cx, move |this, cx| {
+                                this.open_synthesis_failed_dialog(index, cause, window, cx)
+                            });
+                        });
+                    }
+                });
+            }
+
             if !running {
                 break;
             }
@@ -1232,17 +1266,19 @@ impl BedubApp {
         .detach();
     }
 
-    fn finish_test_voice(&mut self, finished: synthesis::Finished) {
-        let Ok(bytes) = finished.result else {
-            // #115 opens the "Synthesis failed" dialog here; the worker already logged it.
-            return;
+    /// Writes a successful Test voice WAV; returns a failure for the timer to show.
+    fn finish_test_voice(&mut self, finished: synthesis::Finished) -> Option<(usize, String)> {
+        let bytes = match finished.result {
+            Ok(bytes) => bytes,
+            // The worker already logged this; the card only shows it.
+            Err(cause) => return Some((finished.model, cause)),
         };
         let voice = models::CATALOGUE[finished.model].voice.name;
         let dir = self.synthesis_dir.join(voice);
         let path = dir.join(format!("{}.wav", now_millis()));
         match fs::create_dir_all(&dir).and_then(|()| fs::write(&path, bytes)) {
             Ok(()) => {
-                let _ = logging::open_file(&path);
+                let _ = (self.open_test_voice)(&path);
             }
             Err(error) => LogEntry::new(
                 LogLevel::Error,
@@ -1251,6 +1287,7 @@ impl BedubApp {
             )
             .write(),
         }
+        None
     }
 
     fn open_delete_model_dialog(
@@ -2262,6 +2299,60 @@ impl BedubApp {
         });
     }
 
+    fn open_synthesis_failed_dialog(
+        &self,
+        index: usize,
+        cause: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(model) = models::CATALOGUE.get(index) else {
+            return;
+        };
+        let message = format!("Test voice for {} failed.", model.voice.name);
+        window.open_dialog(cx, move |dialog, _, cx| {
+            dialog
+                .title("Synthesis failed")
+                .bg(cx.theme().popover)
+                .width(px(DIALOG_WIDTH))
+                .overlay_closable(true)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .font_weight(BODY_WEIGHT)
+                        .child(
+                            Label::new(message.clone())
+                                .text_sm()
+                                .text_color(cx.theme().foreground),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .rounded(cx.theme().radius)
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .bg(cx.theme().muted)
+                                .p_3()
+                                .child(
+                                    Label::new(cause.clone())
+                                        .text_sm()
+                                        .font_family(STATUS_FONT)
+                                        .text_color(cx.theme().foreground),
+                                ),
+                        ),
+                )
+                .footer(
+                    dialog_footer(cx).mb(px(-DIALOG_PADDING)).child(
+                        Button::new("synthesis-error-close")
+                            .label("Close")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    ),
+                )
+        });
+    }
+
     fn model_card(
         &self,
         index: usize,
@@ -3137,7 +3228,10 @@ mod tests {
     use gpui_kit::px;
     use gpui_kit::size;
     use gpui_kit::{
-        test::{ClickOptions, ElementSnapshot, TestAppContextExt as _, TestWindowExt as _},
+        test::{
+            ClickOptions, ElementSnapshot, TestAppContextExt as _, TestQueryExt as _,
+            TestWindowExt as _,
+        },
         AnyWindowHandle, AppContext as _, Entity, MouseButton, NavigationDirection, TestAppContext,
         WindowOptions,
     };
@@ -3265,6 +3359,25 @@ mod tests {
         }
     }
 
+    /// A runner that fails every Synthesis and records the submits.
+    struct FailingEngine {
+        cause: &'static str,
+        calls: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Runner for FailingEngine {
+        fn load(&mut self, _model: &'static Model, _dir: &Path) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn synthesize(&mut self, text: &str) -> Result<Vec<u8>, String> {
+            self.calls.lock().unwrap().push(text.to_owned());
+            Err(self.cause.to_owned())
+        }
+
+        fn unload(&mut self) {}
+    }
+
     /// A runner that holds its job and then fails, keeping the success path (and the
     /// OS opener) out of the window test.
     struct GatedEngine {
@@ -3320,6 +3433,7 @@ mod tests {
                         Box::new(FakeEngine(fake)),
                     );
                     app.synthesis_dir = synthesis_dir;
+                    app.open_test_voice = |_| Ok(());
                 });
                 (window, app)
             })
@@ -5459,5 +5573,141 @@ mod tests {
         })
         .await;
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[gpui_kit::test]
+    async fn a_failed_synthesis_opens_the_dialog_logs_once_and_can_run_again(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, app) = open_bedub(cx);
+        open_settings_from_the_file_menu(cx, window, &app).await;
+        select_settings_section(cx, window, SettingsSection::Models);
+
+        let root = std::env::temp_dir().join(format!("bedub-test-failure-{}", now_millis()));
+        let cleanup = root.clone();
+        downloads::store_complete_model(&root, &models::CATALOGUE[0]);
+        let voice = models::CATALOGUE[0].voice.name;
+        let repo = models::CATALOGUE[0].repo;
+        let cause = "Synthesis failed: injected";
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let entries = Arc::new(Mutex::new(Vec::new()));
+        {
+            let calls = Arc::clone(&calls);
+            let entries = Arc::clone(&entries);
+            app.update(cx, move |app, _| {
+                app.downloads = Downloads::at(root.clone(), "http://127.0.0.1:1");
+                app.synthesis_dir = root.join("synthesis");
+                app.synthesis = Synthesis::with_runner_and_log(
+                    PathBuf::from("synthesis"),
+                    Box::new(FailingEngine { cause, calls }),
+                    move |entry| entries.lock().unwrap().push(entry),
+                );
+            });
+        }
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.within("model-actions-0").click("popup", cx);
+            window.render_frame(cx);
+            window.within("popup-menu").click(1usize, cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |_, _| calls.lock().unwrap().len() == 1)
+            .await;
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            window.try_find("synthesis-error-close").is_some()
+        })
+        .await;
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find_by_label("Synthesis failed").is_some(),
+                "the dialog title names the failure"
+            );
+            assert!(
+                drawn(window, &format!("Test voice for {voice} failed.")),
+                "the dialog names the Voice"
+            );
+            assert!(drawn(window, cause), "the dialog shows the cause");
+            let entries = entries.lock().unwrap();
+            assert_eq!(entries.len(), 1, "the worker writes exactly one entry");
+            assert_eq!(entries[0].level, LogLevel::Error);
+            assert_eq!(entries[0].source, LogSource::Synthesis);
+            assert_eq!(entries[0].model.as_deref(), Some(repo));
+            drop(entries);
+            window.click("synthesis-error-close", cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            window.try_find("synthesis-error-close").is_none()
+        })
+        .await;
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.within("model-actions-0").click("popup", cx);
+            window.render_frame(cx);
+            assert_ne!(
+                window
+                    .within("popup-menu")
+                    .find_by_label("Test voice")
+                    .disabled(),
+                Some(true),
+                "the card is usable again"
+            );
+            window.within("popup-menu").click(1usize, cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |_, _| calls.lock().unwrap().len() == 2)
+            .await;
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            window.try_find("synthesis-error-close").is_some()
+        })
+        .await;
+
+        let _ = fs::remove_dir_all(cleanup);
+    }
+
+    #[gpui_kit::test]
+    async fn a_successful_synthesis_does_not_open_the_dialog(cx: &mut TestAppContext) {
+        let (window, app, engine) = open_bedub_with_engine(cx);
+        open_settings_from_the_file_menu(cx, window, &app).await;
+        select_settings_section(cx, window, SettingsSection::Models);
+
+        let root = std::env::temp_dir().join(format!("bedub-test-success-{}", now_millis()));
+        let cleanup = root.clone();
+        downloads::store_complete_model(&root, &models::CATALOGUE[0]);
+        let voice = models::CATALOGUE[0].voice.name;
+        let dir = root.join("synthesis").join(voice);
+        app.update(cx, move |app, _| {
+            app.downloads = Downloads::at(root.clone(), "http://127.0.0.1:1");
+            app.synthesis_dir = root.join("synthesis");
+        });
+        app.update(cx, |app, cx| app.start_test_voice(0, cx));
+
+        cx.wait_for(window, UI_TIMEOUT, |_, _| {
+            engine
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| event.starts_with("synthesize"))
+        })
+        .await;
+        // The timer writes the WAV once it drains the successful result.
+        cx.wait_for(window, UI_TIMEOUT, |_, _| {
+            fs::read_dir(&dir).is_ok_and(|mut entries| entries.next().is_some())
+        })
+        .await;
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("synthesis-error-close").is_none(),
+                "a successful Synthesis shows no dialog"
+            );
+        })
+        .unwrap();
+
+        let _ = fs::remove_dir_all(cleanup);
     }
 }
