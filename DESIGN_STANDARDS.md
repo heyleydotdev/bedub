@@ -155,9 +155,9 @@ A `.primary()` button paints from the `button_primary` tokens, not from `primary
 - A form dialog focuses its first field on open; the Edit Project Name is selected so
   typing replaces it.
 - A dialog reports its own failure inline; it never stacks another modal on itself.
-- While a dialog is running work it owns, Close and every dismiss path (Escape, backdrop,
-  header X) are disabled. A `Cancel` action stays in the footer until the work stops; the
-  dialog unlocks only once the worker confirms.
+- While a dialog is running work it owns, every dismiss path (Escape, backdrop, header X)
+  is disabled. A `Cancel` action stays in the footer until the work stops; the dialog
+  unlocks only once the worker confirms.
 
 ## Reference
 

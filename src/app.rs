@@ -1254,8 +1254,8 @@ impl BedubApp {
         self.pump_synthesis(cx);
     }
 
-    /// Asks the worker to stop the dialog's job; the dialog unlocks Close when the
-    /// worker confirms with a `Cancelled` outcome.
+    /// Asks the worker to stop the dialog's job; the dialog unlocks when the worker
+    /// confirms with a `Cancelled` outcome.
     pub(crate) fn cancel_test_voice(&mut self, index: usize, _cx: &mut Context<Self>) {
         self.synthesis.cancel(index);
     }
@@ -5755,18 +5755,15 @@ mod tests {
                 Some(true),
                 "Generate is ready"
             );
-            assert_ne!(
-                window
-                    .try_find("test-voice-close")
-                    .and_then(|button| button.disabled()),
-                Some(true),
-                "Close is ready when nothing runs"
+            assert!(
+                window.try_find("test-voice-close").is_none(),
+                "the footer has no Close button; the header X dismisses"
             );
         })
         .unwrap();
 
         cx.update_window(window, |_, window, cx| {
-            window.click("test-voice-close", cx);
+            window.press("escape", cx);
         })
         .unwrap();
         cx.wait_for(window, UI_TIMEOUT, |window, _| {
@@ -5822,13 +5819,6 @@ mod tests {
                 window.try_find("test-voice-open-file").is_some(),
                 "the saved take can be opened outside the app"
             );
-            assert_ne!(
-                window
-                    .try_find("test-voice-close")
-                    .and_then(|button| button.disabled()),
-                Some(true),
-                "Close unlocks when the job ends"
-            );
             window.click("test-voice-open-file", cx);
             window.render_frame(cx);
             assert!(
@@ -5845,7 +5835,7 @@ mod tests {
         .unwrap();
 
         cx.update_window(window, |_, window, cx| {
-            window.click("test-voice-close", cx);
+            window.press("escape", cx);
         })
         .unwrap();
         cx.wait_for(window, UI_TIMEOUT, |window, _| {
@@ -6127,13 +6117,6 @@ mod tests {
                 Some(true),
                 "Open file is disabled while a job runs"
             );
-            assert_eq!(
-                window
-                    .try_find("test-voice-close")
-                    .and_then(|button| button.disabled()),
-                Some(true),
-                "Close is disabled while a job runs"
-            );
         })
         .unwrap();
 
@@ -6293,13 +6276,6 @@ mod tests {
                     .is_some(),
                 "the backdrop cannot dismiss a busy dialog"
             );
-            assert_eq!(
-                window
-                    .try_find("test-voice-close")
-                    .and_then(|button| button.disabled()),
-                Some(true),
-                "Close stays blocked alongside the dismiss paths"
-            );
         })
         .unwrap();
 
@@ -6355,13 +6331,6 @@ mod tests {
             assert!(
                 window.try_find("synthesis-error-close").is_none(),
                 "no second modal stacks on the dialog"
-            );
-            assert_ne!(
-                window
-                    .try_find("test-voice-close")
-                    .and_then(|button| button.disabled()),
-                Some(true),
-                "a failed job unlocks Close"
             );
             let entries = entries.lock().unwrap();
             assert_eq!(entries.len(), 1, "the failure is logged exactly once");
@@ -6430,13 +6399,6 @@ mod tests {
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
-            assert_eq!(
-                window
-                    .try_find("test-voice-close")
-                    .and_then(|button| button.disabled()),
-                Some(true),
-                "Close is blocked while the job runs"
-            );
             window.press("escape", cx);
             window.render_frame(cx);
             assert!(
@@ -6452,13 +6414,6 @@ mod tests {
             window.click("test-voice-cancel", cx);
             window.render_frame(cx);
             assert!(drawn(window, "Cancelling\u{2026}"));
-            assert_eq!(
-                window
-                    .try_find("test-voice-close")
-                    .and_then(|button| button.disabled()),
-                Some(true),
-                "Close stays blocked while the stop is in flight"
-            );
         })
         .unwrap();
 
@@ -6467,19 +6422,12 @@ mod tests {
             .await;
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
-            assert_ne!(
-                window
-                    .try_find("test-voice-close")
-                    .and_then(|button| button.disabled()),
-                Some(true),
-                "a confirmed cancel unlocks Close"
-            );
             assert!(
                 !dir.exists()
                     || fs::read_dir(&dir).is_ok_and(|mut entries| entries.next().is_none()),
                 "a cancelled job writes no WAV"
             );
-            window.click("test-voice-close", cx);
+            window.press("escape", cx);
         })
         .unwrap();
         cx.wait_for(window, UI_TIMEOUT, |window, _| {

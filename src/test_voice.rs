@@ -13,7 +13,7 @@ use gpui_kit::{
         label::Label,
         progress::ProgressCircle,
         slider::{Slider, SliderEvent, SliderState, SliderValue},
-        ActiveTheme as _, Disableable as _, Icon, WindowExt as _,
+        ActiveTheme as _, Disableable as _, Icon,
     },
     prelude::*,
     *,
@@ -193,8 +193,8 @@ impl TestVoice {
         cx.notify();
     }
 
-    /// Asks the app to stop the running load or inference; Close unlocks only after
-    /// the worker confirms with `Cancelled`.
+    /// Asks the app to stop the running load or inference; the dialog unlocks only
+    /// after the worker confirms with `Cancelled`.
     pub fn cancel(&mut self, cx: &mut Context<Self>) {
         if !self.busy() || self.cancelling() {
             return;
@@ -669,7 +669,6 @@ impl Render for TestVoiceActions {
         let has_take = view.take.is_some();
         let can_generate = view.can_generate(cx);
         let open_view = self.view.clone();
-        let close_view = self.view.clone();
         let cancel_view = self.view.clone();
         let generate_view = self.view.clone();
 
@@ -684,16 +683,6 @@ impl Render for TestVoiceActions {
                     }),
             );
         }
-        left = left.child(
-            Button::new("test-voice-close")
-                .label("Close")
-                .disabled(busy)
-                .on_click(move |_, window, cx| {
-                    close_view.update(cx, |view, cx| view.dismiss(cx));
-                    window.close_dialog(cx);
-                }),
-        );
-
         let action = if busy {
             Button::new("test-voice-cancel")
                 .label("Cancel")
