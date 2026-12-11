@@ -498,11 +498,11 @@ mod tests {
         assert_eq!(
             events(&recorded),
             [
-                "load dialoglk/SinhalaVITS-TTS-M1",
+                "load heyleydotdev/bedub-sinhala-sanjaya",
                 "synthesize one",
                 "synthesize two",
                 "unload",
-                "load dialoglk/SinhalaVITS-TTS-M2",
+                "load heyleydotdev/bedub-sinhala-roshan",
                 "synthesize three",
             ]
         );
@@ -552,7 +552,7 @@ mod tests {
         assert_eq!(synthesis.snapshots()[0].state, JobState::Idle);
         assert_eq!(
             events(&recorded),
-            ["load dialoglk/SinhalaVITS-TTS-M1", "synthesize running",]
+            ["load heyleydotdev/bedub-sinhala-sanjaya", "synthesize running",]
         );
     }
 
@@ -570,11 +570,11 @@ mod tests {
         assert_eq!(
             recorded.events,
             [
-                "load dialoglk/SinhalaVITS-TTS-M1",
+                "load heyleydotdev/bedub-sinhala-sanjaya",
                 "synthesize a",
                 "synthesize b",
                 "unload",
-                "load dialoglk/SinhalaVITS-TTS-M2",
+                "load heyleydotdev/bedub-sinhala-roshan",
                 "synthesize c",
             ],
             "the same Voice loads once; another Voice swaps the session"
@@ -582,8 +582,8 @@ mod tests {
         assert_eq!(
             recorded.dirs,
             [
-                PathBuf::from("session").join("dialoglk/SinhalaVITS-TTS-M1"),
-                PathBuf::from("session").join("dialoglk/SinhalaVITS-TTS-M2"),
+                PathBuf::from("session").join("heyleydotdev/bedub-sinhala-sanjaya"),
+                PathBuf::from("session").join("heyleydotdev/bedub-sinhala-roshan"),
             ],
             "load receives the Model's folder under the root"
         );
@@ -730,7 +730,7 @@ mod tests {
             assert_eq!(entries[0].message, cause);
             assert_eq!(
                 entries[0].model.as_deref(),
-                Some("dialoglk/SinhalaVITS-TTS-M1"),
+                Some("heyleydotdev/bedub-sinhala-sanjaya"),
                 "the entry names the Model's repository"
             );
         }
