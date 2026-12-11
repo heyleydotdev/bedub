@@ -27,12 +27,18 @@ Downloads go to `<app-data>/Bedub/models/<repository>/` (APPDATA on Windows,
   the Project Browser. The title bar's Back chevron or Escape does the same.
 - The Model options menu always offers `Model Info`, which opens a dialog with the Voice's
   repository, size, gender, language, architecture and licence.
+- A Downloaded Model's menu offers `Test voice` after `Model Info`. It is disabled while
+  that Model's Synthesis job is queued or running. Success writes a timestamped WAV under
+  `<app-data>/Bedub/synthesis/<Voice>/` and opens it in the default audio app. A failure
+  opens `Synthesis failed`, naming the Voice with the cause in a Geist Mono code box and one
+  Close button; the Log gets one Error entry under the Synthesis source.
 - States: Not downloaded → Downloading → Paused → Downloaded, plus Failed.
   - Not downloaded: `Download`.
   - Downloading: `Pause`, with the circular progress still showing; the menu offers Cancel.
   - Paused: `Resume`, with the same circular progress; the menu and the Download queue
     offer Cancel.
-  - Downloaded: the action is a disabled `Downloaded`; the menu offers Delete.
+  - Downloaded: the action is a disabled `Downloaded`; the menu offers `Test voice` and
+    Delete.
   - Failed: `Retry`; a warning icon button before the split button opens a `Downloading
     <Voice> failed` dialog with the cause in a Geist Mono code box. The menu offers Cancel;
     the queue also offers Retry.

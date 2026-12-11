@@ -48,8 +48,8 @@ The screen where a Project's Script is written, one Script line per line of text
 _Avoid_: Text view, writer, transcript view
 
 **Model**:
-A speech-synthesis model Bedub can run locally, identified by its Hugging Face repository and taken from the Model catalogue. Downloading a Model stores its files on the user's machine.
-_Avoid_: Checkpoint, weights, model file
+A speech-synthesis model Bedub can run locally: one Voice, its ONNX network and its config, taken from the Model catalogue. Its identity is the assets repository the app downloads it from; the upstream Hugging Face repository is provenance. Downloading a Model stores its files on the user's machine.
+_Avoid_: Checkpoint, weights, model file, upstream repository
 
 **Model catalogue**:
 The fixed, app-defined set of Models the Models section lists. Only Models in the catalogue can be downloaded.
@@ -58,6 +58,14 @@ _Avoid_: Model store, repository list
 **Voice**:
 The speaker a Model speaks with. Today each Model has exactly one Voice; a Model may later carry several.
 _Avoid_: Model, speaker file, preset
+
+**Synthesis**:
+Running a Voice's Model over text to produce audio. Works offline once the Model is downloaded.
+_Avoid_: Inference, generation, render, run the model
+
+**Test voice**:
+The Models section action that synthesises one fixed sentence with a downloaded Model and opens the resulting audio, proving the Model runs.
+_Avoid_: Preview, sample, test run
 
 **Settings page**:
 The screen holding the app's settings, opened from File > Settings: a sidebar of Settings
@@ -87,6 +95,10 @@ _Avoid_: Downloads page, transfers, jobs
 
 **Download error**:
 The cause a failed Model download reports in a dialog opened from its card.
+_Avoid_: Log, failure page
+
+**Synthesis error**:
+The cause a failed Synthesis reports in a dialog opened from its Model card.
 _Avoid_: Log, failure page
 
 **Cancel**:
@@ -136,7 +148,7 @@ One event in the Log: when it happened, its level, its source, and what happened
 _Avoid_: Line, message, row
 
 **Log source**:
-The part of Bedub a Log entry came from: the app itself, a Project, or a Model download.
+The part of Bedub a Log entry came from: the app itself, a Project, a Model download, or a Synthesis.
 _Avoid_: Category, module, target
 
 **Logs page**:

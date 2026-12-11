@@ -1,4 +1,9 @@
-use std::{path::PathBuf, rc::Rc, sync::mpsc::Receiver, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::mpsc::Receiver,
+    time::Duration,
+};
 
 use chrono::TimeZone as _;
 use gpui_kit::assets::IconName;
@@ -29,11 +34,12 @@ use gpui_kit::component::{
 use gpui_kit::{prelude::*, *};
 
 use crate::{
-    downloads::{self, Download, DownloadState, Downloads},
+    downloads::{Download, DownloadState, Downloads},
     logging::{self, Entry as LogEntry, Level as LogLevel, Source as LogSource},
     models,
-    project::{now_millis, untitled_name, visible_projects, Project, Sort, Store},
+    project::{app_data_dir, now_millis, untitled_name, visible_projects, Project, Sort, Store},
     script,
+    synthesis::{self, JobState, Synthesis},
 };
 
 /// Narrowest a Project card may get; the grid only adds a column once it fits.
@@ -80,6 +86,8 @@ const HEADING_WEIGHT: FontWeight = FontWeight(530.);
 const BODY_WEIGHT: FontWeight = FontWeight(440.);
 /// How long typing must pause before the Script is written.
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
+/// How often the Download and Synthesis timers wake to collect progress.
+const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 actions!(
     bedub,
@@ -256,6 +264,11 @@ fn has_unfinished_downloads(downloads: &[Download]) -> bool {
     downloads
         .iter()
         .any(|download| download.state.is_unfinished())
+}
+
+/// Whether a Downloaded Model can start a Test voice job.
+fn can_test_voice(state: JobState) -> bool {
+    !matches!(state, JobState::Queued | JobState::Running)
 }
 
 /// One control a Download queue row can offer.
@@ -553,6 +566,13 @@ pub struct BedubApp {
     history: History,
     downloads: Downloads,
     downloads_ticking: bool,
+    /// The engine that owns the ONNX session; it lives as long as the app.
+    synthesis: Synthesis,
+    synthesis_ticking: bool,
+    /// Where Test voice writes WAVs; app data in the app, a temp folder in tests.
+    synthesis_dir: PathBuf,
+    /// Opens a finished Test voice WAV; tests swap in a no-op.
+    open_test_voice: fn(&Path) -> std::io::Result<()>,
     script: Entity<TextareaState>,
     /// The focus active when a title-bar menu trigger was pressed; its dropdown
     /// dispatches there so Edit reaches the field being edited.
@@ -652,6 +672,10 @@ impl BedubApp {
             history: History::new(),
             downloads: Downloads::load(),
             downloads_ticking: false,
+            synthesis: Synthesis::load(),
+            synthesis_ticking: false,
+            synthesis_dir: app_data_dir().join("synthesis"),
+            open_test_voice: logging::open_file,
             script,
             menu_focus: None,
             menu_text: None,
@@ -1089,6 +1113,7 @@ impl BedubApp {
 
     fn cancel_download(&mut self, index: usize, cx: &mut Context<Self>) {
         self.downloads.cancel(index);
+        self.synthesis.release(index);
         self.pump_downloads(cx);
         cx.notify();
     }
@@ -1142,6 +1167,7 @@ impl BedubApp {
 
     fn delete_download(&mut self, index: usize, cx: &mut Context<Self>) {
         self.downloads.delete(index);
+        self.synthesis.release(index);
         self.pump_downloads(cx);
         cx.notify();
     }
@@ -1153,9 +1179,7 @@ impl BedubApp {
         }
         self.downloads_ticking = true;
         cx.spawn(async move |this, cx| loop {
-            cx.background_executor()
-                .timer(downloads::POLL_INTERVAL)
-                .await;
+            cx.background_executor().timer(POLL_INTERVAL).await;
             let running = this
                 .update(cx, |this, cx| {
                     let running = this.downloads.poll();
@@ -1171,6 +1195,97 @@ impl BedubApp {
             }
         })
         .detach();
+    }
+
+    fn start_test_voice(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.downloads[index].state != DownloadState::Downloaded {
+            return;
+        }
+        self.synthesis.submit(index, synthesis::SHARED_SENTENCE);
+        self.pump_synthesis(cx);
+        cx.notify();
+    }
+
+    /// One timer collects every finished Synthesis job, and stops when none is left.
+    fn pump_synthesis(&mut self, cx: &mut Context<Self>) {
+        if self.synthesis_ticking {
+            return;
+        }
+        self.synthesis_ticking = true;
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(POLL_INTERVAL).await;
+            let (running, failures) = this
+                .update(cx, |this, cx| {
+                    let mut failures = Vec::new();
+                    let running = loop {
+                        // Read the states before draining: the worker publishes a result
+                        // and its Idle state in one lock, so an Idle read means no result
+                        // can still be on its way.
+                        let running = this
+                            .synthesis
+                            .snapshots()
+                            .iter()
+                            .any(|snapshot| snapshot.state != JobState::Idle);
+                        match this.synthesis.take_finished() {
+                            Some(finished) => {
+                                if let Some(failure) = this.finish_test_voice(finished) {
+                                    failures.push(failure);
+                                }
+                            }
+                            None => break running,
+                        }
+                    };
+                    if !running {
+                        this.synthesis_ticking = false;
+                    }
+                    cx.notify();
+                    (running, failures)
+                })
+                .unwrap_or_default();
+
+            for (index, cause) in failures {
+                let this = this.clone();
+                cx.update(move |cx| {
+                    if let Some(window) = front_window(cx) {
+                        let _ = window.update(cx, move |_, window, cx| {
+                            let _ = this.update(cx, move |this, cx| {
+                                this.open_synthesis_failed_dialog(index, cause, window, cx)
+                            });
+                        });
+                    }
+                });
+            }
+
+            if !running {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    /// Writes a successful Test voice WAV and opens it; returns a failure for the timer to show.
+    fn finish_test_voice(&mut self, finished: synthesis::Finished) -> Option<(usize, String)> {
+        let index = finished.model;
+        let bytes = match finished.result {
+            Ok(bytes) => bytes,
+            // The worker already logged this; the card only shows it.
+            Err(cause) => return Some((index, cause)),
+        };
+        let voice = models::CATALOGUE[index].voice.name;
+        let written =
+            synthesis::write_test_voice(&self.synthesis_dir, voice, &bytes).and_then(|path| {
+                (self.open_test_voice)(&path)
+                    .map_err(|error| format!("Could not open the Test voice file: {error}"))
+            });
+        match written {
+            Ok(()) => None,
+            Err(cause) => {
+                LogEntry::new(LogLevel::Error, LogSource::Synthesis, cause.clone())
+                    .model(models::CATALOGUE[index].repo)
+                    .write();
+                Some((index, cause))
+            }
+        }
     }
 
     fn open_delete_model_dialog(
@@ -1938,6 +2053,7 @@ impl BedubApp {
             (Some(LogSource::App), "App"),
             (Some(LogSource::Project), "Project"),
             (Some(LogSource::Download), "Download"),
+            (Some(LogSource::Synthesis), "Synthesis"),
         ]
         .into_iter()
         .enumerate()
@@ -2145,40 +2261,31 @@ impl BedubApp {
             return;
         };
         let title = format!("Downloading {} failed", model.voice.name);
-        let message = self.downloads[index]
+        let cause = self.downloads[index]
             .error
             .clone()
             .unwrap_or_else(|| "The download failed for an unknown reason.".to_owned());
-        window.open_dialog(cx, move |dialog, _, cx| {
-            dialog
-                .title(title.clone())
-                .bg(cx.theme().popover)
-                .width(px(DIALOG_WIDTH))
-                .overlay_closable(true)
-                .child(
-                    div()
-                        .w_full()
-                        .rounded(cx.theme().radius)
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .bg(cx.theme().muted)
-                        .p_3()
-                        .font_weight(BODY_WEIGHT)
-                        .child(
-                            Label::new(message.clone())
-                                .text_sm()
-                                .font_family(STATUS_FONT)
-                                .text_color(cx.theme().foreground),
-                        ),
-                )
-                .footer(
-                    dialog_footer(cx).mb(px(-DIALOG_PADDING)).child(
-                        Button::new("download-error-close")
-                            .label("Close")
-                            .on_click(|_, window, cx| window.close_dialog(cx)),
-                    ),
-                )
-        });
+        open_cause_dialog(title, None, cause, "download-error-close", window, cx);
+    }
+
+    fn open_synthesis_failed_dialog(
+        &self,
+        index: usize,
+        cause: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(model) = models::CATALOGUE.get(index) else {
+            return;
+        };
+        open_cause_dialog(
+            "Synthesis failed".to_owned(),
+            Some(format!("Test voice for {} failed.", model.voice.name)),
+            cause,
+            "synthesis-error-close",
+            window,
+            cx,
+        );
     }
 
     fn model_card(
@@ -2252,6 +2359,8 @@ impl BedubApp {
         let app = cx.entity();
         let download = self.downloads[index].clone();
         let state = download.state;
+        let test_voice_enabled = (state == DownloadState::Downloaded)
+            .then(|| can_test_voice(self.synthesis.snapshots()[index].state));
         let id = |suffix: &str| ElementId::Name(format!("{suffix}-{index}").into());
 
         let action = match state {
@@ -2348,6 +2457,18 @@ impl BedubApp {
                                     });
                                 },
                             ));
+
+                    if state == DownloadState::Downloaded {
+                        let test_app = app.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new("Test voice")
+                                .disabled(!test_voice_enabled.unwrap_or(false))
+                                .on_click(move |_, _, cx| {
+                                    test_app
+                                        .update(cx, |this, cx| this.start_test_voice(index, cx));
+                                }),
+                        );
+                    }
 
                     if state.can_cancel() {
                         let cancel_app = app.clone();
@@ -2984,6 +3105,56 @@ fn dialog_footer(cx: &App) -> DialogFooter {
         .py_3()
 }
 
+/// Opens a dialog with an optional message, a Geist Mono cause box and one Close button.
+fn open_cause_dialog(
+    title: String,
+    message: Option<String>,
+    cause: String,
+    close_id: &'static str,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let mut body = div().flex().flex_col().gap_2().font_weight(BODY_WEIGHT);
+        if let Some(message) = &message {
+            body = body.child(
+                Label::new(message.clone())
+                    .text_sm()
+                    .text_color(cx.theme().foreground),
+            );
+        }
+        dialog
+            .title(title.clone())
+            .bg(cx.theme().popover)
+            .width(px(DIALOG_WIDTH))
+            .overlay_closable(true)
+            .child(
+                body.child(
+                    div()
+                        .w_full()
+                        .rounded(cx.theme().radius)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().muted)
+                        .p_3()
+                        .child(
+                            Label::new(cause.clone())
+                                .text_sm()
+                                .font_family(STATUS_FONT)
+                                .text_color(cx.theme().foreground),
+                        ),
+                ),
+            )
+            .footer(
+                dialog_footer(cx).mb(px(-DIALOG_PADDING)).child(
+                    Button::new(close_id)
+                        .label("Close")
+                        .on_click(|_, window, cx| window.close_dialog(cx)),
+                ),
+            )
+    });
+}
+
 /// One labelled fact in the Model info dialog.
 fn info_row(label: &'static str, value: &str, cx: &App) -> AnyElement {
     div()
@@ -3025,15 +3196,17 @@ fn ago(timestamp: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        app_menus, bind_keys, grid_cols, has_unfinished_downloads, queue_actions, queue_tone,
-        BedubApp, History, Location, MenuItem, MenuState, QueueAction, QueueTone, SettingsSection,
-        TextFieldSnapshot, CARD_MIN_WIDTH, GRID_MAX_COLS, HEADER_HEIGHT, HEADER_SIDE_WIDTH,
-        MODEL_CARD_MIN_WIDTH, MODEL_GRID_MAX_COLS, SEARCH_WIDTH,
+        app_menus, bind_keys, can_test_voice, grid_cols, has_unfinished_downloads, queue_actions,
+        queue_tone, BedubApp, History, Location, MenuItem, MenuState, QueueAction, QueueTone,
+        SettingsSection, TextFieldSnapshot, CARD_MIN_WIDTH, GRID_MAX_COLS, HEADER_HEIGHT,
+        HEADER_SIDE_WIDTH, MODEL_CARD_MIN_WIDTH, MODEL_GRID_MAX_COLS, SEARCH_WIDTH,
     };
     use crate::{
-        downloads::{Download, DownloadState, Downloads},
+        downloads::{self, Download, DownloadState, Downloads},
         logging::{Entry as LogEntry, Level as LogLevel, Source as LogSource, FILE_NAME},
+        models::{self, Model},
         project::{now_millis, Project, Store},
+        synthesis::{JobState, Runner, Synthesis},
     };
     use gpui_kit::base::input::InputContextMenuCapabilities;
     use gpui_kit::base::test_support;
@@ -3041,11 +3214,19 @@ mod tests {
     use gpui_kit::px;
     use gpui_kit::size;
     use gpui_kit::{
-        test::{ClickOptions, ElementSnapshot, TestAppContextExt as _, TestWindowExt as _},
+        test::{
+            ClickOptions, ElementSnapshot, TestAppContextExt as _, TestQueryExt as _,
+            TestWindowExt as _,
+        },
         AnyWindowHandle, AppContext as _, Entity, MouseButton, NavigationDirection, TestAppContext,
         WindowOptions,
     };
-    use std::{fs, path::PathBuf, time::Duration};
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        sync::{Arc, Condvar, Mutex},
+        time::Duration,
+    };
 
     const UI_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -3120,26 +3301,130 @@ mod tests {
         bottom_of(window, scope) - top_of(window, scope)
     }
 
+    /// A Synthesis runner that records the worker's calls and never touches a GPU.
+    struct FakeEngine(Arc<Mutex<Vec<String>>>);
+
+    impl Runner for FakeEngine {
+        fn load(&mut self, model: &'static Model, _dir: &Path) -> Result<(), String> {
+            self.0.lock().unwrap().push(format!("load {}", model.repo));
+            Ok(())
+        }
+
+        fn synthesize(&mut self, text: &str) -> Result<Vec<u8>, String> {
+            self.0.lock().unwrap().push(format!("synthesize {text}"));
+            Ok(Vec::new())
+        }
+
+        fn unload(&mut self) {
+            self.0.lock().unwrap().push("unload".to_owned());
+        }
+    }
+
+    /// Holds a runner's `synthesize` until the test lets it continue.
+    #[derive(Default)]
+    struct Gate {
+        paused: Mutex<bool>,
+        changed: Condvar,
+    }
+
+    impl Gate {
+        fn pause(&self) {
+            *self.paused.lock().unwrap() = true;
+        }
+
+        fn enter(&self) {
+            let mut paused = self.paused.lock().unwrap();
+            while *paused {
+                paused = self.changed.wait(paused).unwrap();
+            }
+        }
+
+        fn resume(&self) {
+            *self.paused.lock().unwrap() = false;
+            self.changed.notify_all();
+        }
+    }
+
+    /// A runner that fails every Synthesis and records the submits.
+    struct FailingEngine {
+        cause: &'static str,
+        calls: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Runner for FailingEngine {
+        fn load(&mut self, _model: &'static Model, _dir: &Path) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn synthesize(&mut self, text: &str) -> Result<Vec<u8>, String> {
+            self.calls.lock().unwrap().push(text.to_owned());
+            Err(self.cause.to_owned())
+        }
+
+        fn unload(&mut self) {}
+    }
+
+    /// A runner that holds its job and then fails, keeping the success path (and the
+    /// OS opener) out of the window test.
+    struct GatedEngine {
+        gate: Arc<Gate>,
+        cause: &'static str,
+    }
+
+    impl Runner for GatedEngine {
+        fn load(&mut self, _model: &'static Model, _dir: &Path) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn synthesize(&mut self, _text: &str) -> Result<Vec<u8>, String> {
+            self.gate.enter();
+            Err(self.cause.to_owned())
+        }
+
+        fn unload(&mut self) {}
+    }
+
     fn open_bedub(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<BedubApp>) {
+        let (window, app, _engine) = open_bedub_with_engine(cx);
+        (window, app)
+    }
+
+    /// Opens the Browser with a fake Synthesis engine that records the runner's calls.
+    fn open_bedub_with_engine(
+        cx: &mut TestAppContext,
+    ) -> (AnyWindowHandle, Entity<BedubApp>, Arc<Mutex<Vec<String>>>) {
         cx.update(|cx| {
             gpui_kit::init(cx);
             bind_keys(cx);
             crate::theme::init(cx);
         });
-        cx.update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                cx.new(|cx| BedubApp::new(window, cx))
+        let engine = Arc::new(Mutex::new(Vec::new()));
+        let (window, app) = cx
+            .update(|cx| {
+                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                    cx.new(|cx| BedubApp::new(window, cx))
+                })
             })
-        })
-        .map(|(window, app)| {
-            // Tests must never touch the real Models folder or the network.
-            let root = std::env::temp_dir().join(format!("bedub-test-downloads-{}", now_millis()));
-            app.update(cx, |app, _| {
-                app.downloads = Downloads::at(root, "http://127.0.0.1:1");
-            });
-            (window, app)
-        })
-        .expect("open the Bedub window")
+            .map(|(window, app)| {
+                // Tests must never touch the real Models folder, the network or a GPU.
+                let root =
+                    std::env::temp_dir().join(format!("bedub-test-downloads-{}", now_millis()));
+                let synthesis_dir =
+                    std::env::temp_dir().join(format!("bedub-test-synthesis-{}", now_millis()));
+                let fake = Arc::clone(&engine);
+                app.update(cx, |app, _| {
+                    app.downloads = Downloads::at(root, "http://127.0.0.1:1");
+                    app.synthesis = Synthesis::with_runner(
+                        PathBuf::from("synthesis"),
+                        Box::new(FakeEngine(fake)),
+                    );
+                    app.synthesis_dir = synthesis_dir;
+                    app.open_test_voice = |_| Ok(());
+                });
+                (window, app)
+            })
+            .expect("open the Bedub window");
+        (window, app, engine)
     }
 
     fn open_bedub_with_project(
@@ -4062,6 +4347,48 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    async fn deleting_a_model_releases_its_resident_engine_session(cx: &mut TestAppContext) {
+        let (window, app, engine) = open_bedub_with_engine(cx);
+        app.update(cx, |app, _| app.synthesis.submit(0, "text"));
+        cx.wait_for(window, UI_TIMEOUT, |_, _| {
+            engine
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| event == "synthesize text")
+        })
+        .await;
+
+        app.update(cx, |app, cx| app.delete_download(0, cx));
+
+        cx.wait_for(window, UI_TIMEOUT, |_, _| {
+            engine.lock().unwrap().last().map(String::as_str) == Some("unload")
+        })
+        .await;
+    }
+
+    #[gpui_kit::test]
+    async fn cancelling_a_download_releases_its_resident_engine_session(cx: &mut TestAppContext) {
+        let (window, app, engine) = open_bedub_with_engine(cx);
+        app.update(cx, |app, _| app.synthesis.submit(0, "text"));
+        cx.wait_for(window, UI_TIMEOUT, |_, _| {
+            engine
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| event == "synthesize text")
+        })
+        .await;
+
+        app.update(cx, |app, cx| app.cancel_download(0, cx));
+
+        cx.wait_for(window, UI_TIMEOUT, |_, _| {
+            engine.lock().unwrap().last().map(String::as_str) == Some("unload")
+        })
+        .await;
+    }
+
+    #[gpui_kit::test]
     async fn opening_settings_saves_the_script_and_back_returns_to_the_editor(
         cx: &mut TestAppContext,
     ) {
@@ -4683,6 +5010,7 @@ mod tests {
                         "log-source-1",
                         "log-source-2",
                         "log-source-3",
+                        "log-source-4",
                     ][..],
                 ),
             ] {
@@ -4766,6 +5094,7 @@ mod tests {
                 "log-source-1",
                 "log-source-2",
                 "log-source-3",
+                "log-source-4",
                 "log-source-0",
             ] {
                 window.click(id, cx);
@@ -4775,6 +5104,7 @@ mod tests {
                     "log-source-1",
                     "log-source-2",
                     "log-source-3",
+                    "log-source-4",
                 ]
                 .into_iter()
                 .filter(|source| window.find(*source).checked() == Some(true))
@@ -5134,5 +5464,282 @@ mod tests {
         assert!(has_unfinished_downloads(&[state(DownloadState::Paused)]));
         assert!(has_unfinished_downloads(&[state(DownloadState::Failed)]));
         assert!(has_unfinished_downloads(&[state(DownloadState::Removing)]));
+    }
+
+    #[test]
+    fn test_voice_is_available_between_jobs() {
+        assert!(can_test_voice(JobState::Idle));
+        assert!(!can_test_voice(JobState::Queued));
+        assert!(!can_test_voice(JobState::Running));
+    }
+
+    #[gpui_kit::test]
+    async fn test_voice_appears_only_for_a_downloaded_model_and_is_disabled_while_it_runs(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, app) = open_bedub(cx);
+        open_settings_from_the_file_menu(cx, window, &app).await;
+        select_settings_section(cx, window, SettingsSection::Models);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.within("model-actions-0").click("popup", cx);
+            window.render_frame(cx);
+            assert!(
+                window
+                    .within("popup-menu")
+                    .try_find_by_label("Test voice")
+                    .is_none(),
+                "a Model that is not Downloaded has no Test voice"
+            );
+        })
+        .unwrap();
+        dismiss_menu(cx, window).await;
+
+        // Store every file at its expected size so the first Model reads as Downloaded.
+        let root = std::env::temp_dir().join(format!("bedub-test-voice-{}", now_millis()));
+        downloads::store_complete_model(&root, &models::CATALOGUE[0]);
+        app.update(cx, |app, _| {
+            app.downloads = Downloads::at(root.clone(), "http://127.0.0.1:1");
+            app.synthesis_dir = root.join("synthesis");
+        });
+
+        // A gated failure keeps the job Running for the assertion and never writes a WAV.
+        let gate = Arc::new(Gate::default());
+        gate.pause();
+        app.update(cx, |app, _| {
+            app.synthesis = Synthesis::with_runner(
+                PathBuf::from("synthesis"),
+                Box::new(GatedEngine {
+                    gate: Arc::clone(&gate),
+                    cause: "Synthesis failed: test",
+                }),
+            );
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.within("model-actions-0").click("popup", cx);
+            window.render_frame(cx);
+            assert_ne!(
+                window
+                    .within("popup-menu")
+                    .find_by_label("Test voice")
+                    .disabled(),
+                Some(true),
+                "a Downloaded Model can run Test voice"
+            );
+            window.within("popup-menu").click(1usize, cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| {
+            app.read(cx).synthesis.snapshots()[0].state == JobState::Running
+        })
+        .await;
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.within("model-actions-0").click("popup", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window
+                    .within("popup-menu")
+                    .find_by_label("Test voice")
+                    .disabled(),
+                Some(true),
+                "Test voice is disabled while the job runs"
+            );
+        })
+        .unwrap();
+        dismiss_menu(cx, window).await;
+
+        gate.resume();
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| {
+            app.read(cx).synthesis.snapshots()[0].state == JobState::Idle
+        })
+        .await;
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[gpui_kit::test]
+    async fn a_failed_synthesis_opens_the_dialog_logs_once_and_can_run_again(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, app) = open_bedub(cx);
+        open_settings_from_the_file_menu(cx, window, &app).await;
+        select_settings_section(cx, window, SettingsSection::Models);
+
+        let root = std::env::temp_dir().join(format!("bedub-test-failure-{}", now_millis()));
+        let cleanup = root.clone();
+        downloads::store_complete_model(&root, &models::CATALOGUE[0]);
+        let repo = models::CATALOGUE[0].repo;
+        let cause = "Synthesis failed: injected";
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let entries = Arc::new(Mutex::new(Vec::new()));
+        {
+            let calls = Arc::clone(&calls);
+            let entries = Arc::clone(&entries);
+            app.update(cx, move |app, _| {
+                app.downloads = Downloads::at(root.clone(), "http://127.0.0.1:1");
+                app.synthesis_dir = root.join("synthesis");
+                app.synthesis = Synthesis::with_runner_and_log(
+                    PathBuf::from("synthesis"),
+                    Box::new(FailingEngine { cause, calls }),
+                    move |entry| entries.lock().unwrap().push(entry),
+                );
+            });
+        }
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.within("model-actions-0").click("popup", cx);
+            window.render_frame(cx);
+            window.within("popup-menu").click(1usize, cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |_, _| calls.lock().unwrap().len() == 1)
+            .await;
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            window.try_find("synthesis-error-close").is_some()
+        })
+        .await;
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find_by_label("Synthesis failed").is_some(),
+                "the dialog title names the failure"
+            );
+            assert!(
+                drawn(window, "Test voice for Sanjaya failed."),
+                "the dialog names the Voice"
+            );
+            assert!(drawn(window, cause), "the dialog shows the cause");
+            let entries = entries.lock().unwrap();
+            assert_eq!(entries.len(), 1, "the worker writes exactly one entry");
+            assert_eq!(entries[0].level, LogLevel::Error);
+            assert_eq!(entries[0].source, LogSource::Synthesis);
+            assert_eq!(entries[0].model.as_deref(), Some(repo));
+            drop(entries);
+            window.click("synthesis-error-close", cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            window.try_find("synthesis-error-close").is_none()
+        })
+        .await;
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.within("model-actions-0").click("popup", cx);
+            window.render_frame(cx);
+            assert_ne!(
+                window
+                    .within("popup-menu")
+                    .find_by_label("Test voice")
+                    .disabled(),
+                Some(true),
+                "the card is usable again"
+            );
+            window.within("popup-menu").click(1usize, cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |_, _| calls.lock().unwrap().len() == 2)
+            .await;
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            window.try_find("synthesis-error-close").is_some()
+        })
+        .await;
+
+        let _ = fs::remove_dir_all(cleanup);
+    }
+
+    #[gpui_kit::test]
+    async fn a_failed_test_voice_open_shows_the_dialog(cx: &mut TestAppContext) {
+        let (window, app) = open_bedub(cx);
+        open_settings_from_the_file_menu(cx, window, &app).await;
+        select_settings_section(cx, window, SettingsSection::Models);
+
+        let root = std::env::temp_dir().join(format!("bedub-test-open-{}", now_millis()));
+        let cleanup = root.clone();
+        downloads::store_complete_model(&root, &models::CATALOGUE[0]);
+        app.update(cx, |app, _| {
+            app.downloads = Downloads::at(root.clone(), "http://127.0.0.1:1");
+            app.synthesis_dir = root.join("synthesis");
+            app.open_test_voice = failing_open;
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.within("model-actions-0").click("popup", cx);
+            window.render_frame(cx);
+            window.within("popup-menu").click(1usize, cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            window.try_find("synthesis-error-close").is_some()
+        })
+        .await;
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                drawn(window, "Test voice for Sanjaya failed."),
+                "the dialog names the Voice"
+            );
+            assert!(
+                drawn(window, "Could not open the Test voice file: no audio app"),
+                "the dialog shows why opening failed"
+            );
+        })
+        .unwrap();
+
+        let _ = fs::remove_dir_all(cleanup);
+    }
+
+    fn failing_open(_: &Path) -> std::io::Result<()> {
+        Err(std::io::Error::other("no audio app"))
+    }
+
+    #[gpui_kit::test]
+    async fn a_successful_synthesis_does_not_open_the_dialog(cx: &mut TestAppContext) {
+        let (window, app, engine) = open_bedub_with_engine(cx);
+        open_settings_from_the_file_menu(cx, window, &app).await;
+        select_settings_section(cx, window, SettingsSection::Models);
+
+        let root = std::env::temp_dir().join(format!("bedub-test-success-{}", now_millis()));
+        let cleanup = root.clone();
+        downloads::store_complete_model(&root, &models::CATALOGUE[0]);
+        let voice = models::CATALOGUE[0].voice.name;
+        let dir = root.join("synthesis").join(voice);
+        app.update(cx, move |app, _| {
+            app.downloads = Downloads::at(root.clone(), "http://127.0.0.1:1");
+            app.synthesis_dir = root.join("synthesis");
+        });
+        app.update(cx, |app, cx| app.start_test_voice(0, cx));
+
+        cx.wait_for(window, UI_TIMEOUT, |_, _| {
+            engine
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| event.starts_with("synthesize"))
+        })
+        .await;
+        // The timer writes the WAV once it drains the successful result.
+        cx.wait_for(window, UI_TIMEOUT, |_, _| {
+            fs::read_dir(&dir).is_ok_and(|mut entries| entries.next().is_some())
+        })
+        .await;
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("synthesis-error-close").is_none(),
+                "a successful Synthesis shows no dialog"
+            );
+        })
+        .unwrap();
+
+        let _ = fs::remove_dir_all(cleanup);
     }
 }

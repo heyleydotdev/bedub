@@ -1,0 +1,812 @@
+//! Runs Synthesis on one background worker thread, one job at a time.
+//!
+//! The worker owns the queue, the resident session and the `Runner` seam. The UI
+//! thread only submits, cancels and polls. The runner probes its device when the worker
+//! starts, so an unusable device is recorded once in the Log instead of failing startup.
+
+use std::{
+    collections::VecDeque,
+    fs,
+    path::{Path, PathBuf},
+    sync::{Arc, Condvar, Mutex, MutexGuard},
+    thread::{self, JoinHandle},
+};
+
+use crate::{
+    logging::{Entry, Level, Source},
+    models::{self, Model},
+    project,
+};
+
+/// The one sentence Test voice submits; it exercises vowel signs, a comma and a question mark.
+pub const SHARED_SENTENCE: &str = "ආයුබෝවන්, ඔබට කොහොමද?";
+
+/// The Synthesis worker drives this; `onnx.rs` is the real implementation and tests
+/// supply fakes.
+pub trait Runner: Send {
+    /// Loads `model`'s files from `dir`, replacing any resident session.
+    fn load(&mut self, model: &'static Model, dir: &Path) -> Result<(), String>;
+    /// Synthesises `text` with the resident session; returns WAV bytes.
+    fn synthesize(&mut self, text: &str) -> Result<Vec<u8>, String>;
+    /// Releases the resident session.
+    fn unload(&mut self);
+    /// Why this machine cannot run Models, if it cannot; `None` means ready.
+    fn unavailable_reason(&self) -> Option<String> {
+        None
+    }
+}
+
+/// Whether one Model's Synthesis is idle, waiting, or running.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum JobState {
+    /// Nothing queued or running for this Model.
+    #[default]
+    Idle,
+    /// Waiting behind an earlier job.
+    Queued,
+    /// The worker is synthesising it now.
+    Running,
+}
+
+/// What the UI renders for one Model's Synthesis.
+#[derive(Clone, Debug, Default)]
+pub struct Snapshot {
+    /// The Model's current job state.
+    pub state: JobState,
+    /// The last failure's short cause, until the Model is submitted again.
+    pub error: Option<String>,
+}
+
+/// A finished job; `model` indexes the Model catalogue.
+pub struct Finished {
+    /// The catalogue index of the Model that ran.
+    pub model: usize,
+    /// The WAV bytes on success, or the short cause on failure.
+    pub result: Result<Vec<u8>, String>,
+}
+
+/// The queue, snapshots and worker behind the UI's Synthesis handle.
+pub struct Synthesis {
+    shared: Arc<Shared>,
+    handle: Option<JoinHandle<()>>,
+}
+
+struct Shared {
+    state: Mutex<State>,
+    ready: Condvar,
+}
+
+struct State {
+    jobs: VecDeque<Job>,
+    snapshots: Vec<Snapshot>,
+    finished: VecDeque<Finished>,
+    /// Models whose session must be unloaded before the next job.
+    releases: Vec<usize>,
+    running: Option<usize>,
+    /// Why the runner reported it cannot run Models, set once at worker startup.
+    unavailable: Option<String>,
+    /// Whether the worker finished its startup probe.
+    probed: bool,
+    shutdown: bool,
+}
+
+struct Job {
+    model: usize,
+    text: String,
+}
+
+type LogSink = Box<dyn Fn(Entry) + Send>;
+
+impl Synthesis {
+    /// Spawns the worker; the runner stays on that thread for its whole life.
+    fn spawn(root: PathBuf, mut runner: Box<dyn Runner>, log: LogSink) -> Self {
+        let shared = Arc::new(Shared {
+            state: Mutex::new(State {
+                jobs: VecDeque::new(),
+                snapshots: vec![Snapshot::default(); models::CATALOGUE.len()],
+                finished: VecDeque::new(),
+                releases: Vec::new(),
+                running: None,
+                unavailable: None,
+                probed: false,
+                shutdown: false,
+            }),
+            ready: Condvar::new(),
+        });
+        let handle = {
+            let shared = Arc::clone(&shared);
+            thread::spawn(move || work(&shared, runner.as_mut(), &root, &log))
+        };
+        Self {
+            shared,
+            handle: Some(handle),
+        }
+    }
+
+    /// The app's engine: Models under app data, the real ONNX runner and the production Log.
+    pub fn load() -> Self {
+        Self::spawn(
+            project::app_data_dir().join("models"),
+            Box::new(crate::onnx::OrtRunner::new()),
+            Box::new(Entry::write),
+        )
+    }
+
+    /// The engine for tests: `root` holds Models and `runner` stands in for DirectML.
+    #[cfg(test)]
+    pub fn with_runner(root: PathBuf, runner: Box<dyn Runner>) -> Self {
+        Self::spawn(root, runner, Box::new(Entry::write))
+    }
+
+    /// Like `with_runner`, but the failure Log entry goes to `log` instead of the real Log.
+    #[cfg(test)]
+    pub fn with_runner_and_log(
+        root: PathBuf,
+        runner: Box<dyn Runner>,
+        log: impl Fn(Entry) + Send + 'static,
+    ) -> Self {
+        Self::spawn(root, runner, Box::new(log))
+    }
+
+    /// Queues `text` for `model`; the job runs when every earlier job has finished.
+    pub fn submit(&self, model: usize, text: impl Into<String>) {
+        let Some(snapshot) = self.model_index(model) else {
+            return;
+        };
+        let mut state = lock(&self.shared);
+        state.snapshots[snapshot].error = None;
+        state.jobs.push_back(Job {
+            model: snapshot,
+            text: text.into(),
+        });
+        state.settle(snapshot);
+        self.shared.ready.notify_one();
+    }
+
+    /// Drops `model`'s queued jobs; a running job always finishes.
+    #[allow(dead_code)] // #100's Test voice UI cancels jobs.
+    pub fn cancel(&self, model: usize) {
+        let Some(snapshot) = self.model_index(model) else {
+            return;
+        };
+        let mut state = lock(&self.shared);
+        state.jobs.retain(|job| job.model != snapshot);
+        state.settle(snapshot);
+    }
+
+    /// Drops `model`'s queued jobs and unloads its session once the worker is free, for
+    /// example after its files go. A running job still finishes.
+    pub fn release(&self, model: usize) {
+        let Some(snapshot) = self.model_index(model) else {
+            return;
+        };
+        let mut state = lock(&self.shared);
+        state.jobs.retain(|job| job.model != snapshot);
+        state.releases.push(snapshot);
+        state.settle(snapshot);
+        self.shared.ready.notify_one();
+    }
+
+    /// Why this machine cannot run Models, if the startup probe found a reason; waits for
+    /// the worker's one-time probe.
+    #[allow(dead_code)] // The Test voice UI (#100) shows it.
+    pub fn unavailable_reason(&self) -> Option<String> {
+        let mut state = lock(&self.shared);
+        while !state.probed {
+            state = self
+                .shared
+                .ready
+                .wait(state)
+                .unwrap_or_else(|error| error.into_inner());
+        }
+        state.unavailable.clone()
+    }
+
+    /// One snapshot per catalogue Model, in catalogue order.
+    pub fn snapshots(&self) -> Vec<Snapshot> {
+        lock(&self.shared).snapshots.clone()
+    }
+
+    /// The oldest finished job, if any.
+    pub fn take_finished(&self) -> Option<Finished> {
+        lock(&self.shared).finished.pop_front()
+    }
+
+    fn model_index(&self, model: usize) -> Option<usize> {
+        (model < models::CATALOGUE.len()).then_some(model)
+    }
+}
+
+impl Drop for Synthesis {
+    fn drop(&mut self) {
+        // shortcut: Exit waits for a running job (and the startup probe) to finish, because
+        // the resident session must unload; revisit if exit ever stalls.
+        {
+            let mut state = lock(&self.shared);
+            state.shutdown = true;
+            self.shared.ready.notify_all();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl State {
+    /// Derives a Model's state from what is queued and running.
+    fn settle(&mut self, model: usize) {
+        self.snapshots[model].state = if self.running == Some(model) {
+            JobState::Running
+        } else if self.jobs.iter().any(|job| job.model == model) {
+            JobState::Queued
+        } else {
+            JobState::Idle
+        };
+    }
+}
+
+/// Writes a Test voice WAV under `<root>/<voice>/<timestamp>.wav` and returns the path.
+pub fn write_test_voice(root: &Path, voice: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    let dir = root.join(voice);
+    fs::create_dir_all(&dir)
+        .map_err(|error| format!("Could not create the Test voice folder: {error}"))?;
+    let mut timestamp = project::now_millis();
+    loop {
+        let path = dir.join(format!("{timestamp}.wav"));
+        if path.exists() {
+            timestamp += 1;
+            continue;
+        }
+        return fs::write(&path, bytes)
+            .map(|()| path)
+            .map_err(|error| format!("Could not write the Test voice file: {error}"));
+    }
+}
+
+fn work(shared: &Shared, runner: &mut dyn Runner, root: &Path, log: &LogSink) {
+    let unavailable = runner.unavailable_reason();
+    if let Some(reason) = &unavailable {
+        log(Entry::new(Level::Error, Source::Synthesis, reason.clone()));
+    }
+    {
+        let mut state = lock(shared);
+        state.unavailable = unavailable;
+        state.probed = true;
+        shared.ready.notify_all();
+    }
+    let mut resident = None;
+    loop {
+        let mut state = lock(shared);
+        let job = loop {
+            if state.shutdown {
+                break None;
+            }
+            if !state.releases.is_empty() {
+                let model = state.releases.pop().expect("just seen");
+                if resident == Some(model) {
+                    // Unload outside the lock so the UI keeps responding.
+                    drop(state);
+                    runner.unload();
+                    resident = None;
+                    state = lock(shared);
+                }
+                continue;
+            }
+            if let Some(job) = state.jobs.pop_front() {
+                state.running = Some(job.model);
+                state.settle(job.model);
+                break Some(job);
+            }
+            state = shared
+                .ready
+                .wait(state)
+                .unwrap_or_else(|error| error.into_inner());
+        };
+        drop(state);
+
+        let Some(job) = job else {
+            // Shutting down: release the session before the thread ends.
+            if resident.take().is_some() {
+                runner.unload();
+            }
+            return;
+        };
+
+        let result = run_job(runner, &mut resident, root, &job);
+        if let Err(cause) = &result {
+            log(Entry::new(Level::Error, Source::Synthesis, cause.clone())
+                .model(models::CATALOGUE[job.model].repo));
+        }
+
+        let mut state = lock(shared);
+        state.running = None;
+        state.snapshots[job.model].error = result.as_ref().err().cloned();
+        state.settle(job.model);
+        state.finished.push_back(Finished {
+            model: job.model,
+            result,
+        });
+    }
+}
+
+/// Reuses the resident session when it is the same Model, otherwise swaps it out.
+fn run_job(
+    runner: &mut dyn Runner,
+    resident: &mut Option<usize>,
+    root: &Path,
+    job: &Job,
+) -> Result<Vec<u8>, String> {
+    if *resident != Some(job.model) {
+        if resident.take().is_some() {
+            runner.unload();
+        }
+        let model = &models::CATALOGUE[job.model];
+        runner.load(model, &root.join(model.repo))?;
+        *resident = Some(job.model);
+    }
+    runner.synthesize(&job.text)
+}
+
+fn lock(shared: &Shared) -> MutexGuard<'_, State> {
+    shared
+        .state
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        sync::{Arc, Condvar, Mutex},
+        thread,
+        time::Duration,
+    };
+
+    const TIMEOUT_STEPS: usize = 5_000;
+
+    /// Holds the fake's `synthesize` until the test lets it continue.
+    #[derive(Default)]
+    struct Gate {
+        inner: Mutex<GateInner>,
+        changed: Condvar,
+    }
+
+    #[derive(Default)]
+    struct GateInner {
+        paused: bool,
+        entered: usize,
+    }
+
+    impl Gate {
+        fn pause(&self) {
+            self.inner.lock().unwrap().paused = true;
+        }
+
+        fn enter(&self) {
+            let mut inner = self.inner.lock().unwrap();
+            inner.entered += 1;
+            self.changed.notify_all();
+            while inner.paused {
+                inner = self.changed.wait(inner).unwrap();
+            }
+        }
+
+        fn wait_entered(&self) {
+            let mut inner = self.inner.lock().unwrap();
+            while inner.entered == 0 {
+                inner = self.changed.wait(inner).unwrap();
+            }
+            inner.entered -= 1;
+        }
+
+        fn resume(&self) {
+            self.inner.lock().unwrap().paused = false;
+            self.changed.notify_all();
+        }
+    }
+
+    #[derive(Default)]
+    struct Recorded {
+        events: Vec<String>,
+        dirs: Vec<PathBuf>,
+    }
+
+    struct Fake {
+        recorded: Arc<Mutex<Recorded>>,
+        gate: Arc<Gate>,
+        load_cause: Option<&'static str>,
+        synth_cause: Option<&'static str>,
+        unavailable: Option<&'static str>,
+    }
+
+    impl Runner for Fake {
+        fn load(&mut self, model: &'static Model, dir: &Path) -> Result<(), String> {
+            let mut recorded = self.recorded.lock().unwrap();
+            recorded.events.push(format!("load {}", model.repo));
+            recorded.dirs.push(dir.to_owned());
+            self.load_cause
+                .map_or(Ok(()), |cause| Err(cause.to_owned()))
+        }
+
+        fn synthesize(&mut self, text: &str) -> Result<Vec<u8>, String> {
+            self.recorded
+                .lock()
+                .unwrap()
+                .events
+                .push(format!("synthesize {text}"));
+            self.gate.enter();
+            self.synth_cause
+                .map_or(Ok(text.as_bytes().to_vec()), |cause| Err(cause.to_owned()))
+        }
+
+        fn unload(&mut self) {
+            self.recorded
+                .lock()
+                .unwrap()
+                .events
+                .push("unload".to_owned());
+        }
+
+        fn unavailable_reason(&self) -> Option<String> {
+            self.unavailable.map(str::to_owned)
+        }
+    }
+
+    fn fake_synthesis(label: &str) -> (Synthesis, Arc<Mutex<Recorded>>, Arc<Gate>) {
+        let recorded = Arc::new(Mutex::new(Recorded::default()));
+        let gate = Arc::new(Gate::default());
+        let runner = Box::new(Fake {
+            recorded: Arc::clone(&recorded),
+            gate: Arc::clone(&gate),
+            load_cause: None,
+            synth_cause: None,
+            unavailable: None,
+        });
+        let synthesis = Synthesis::with_runner(PathBuf::from(label), runner);
+        (synthesis, recorded, gate)
+    }
+
+    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        for _ in 0..TIMEOUT_STEPS {
+            if done() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    fn results(synthesis: &Synthesis, count: usize) -> Vec<Finished> {
+        let mut finished = Vec::new();
+        wait_until("Synthesis results", || {
+            while let Some(finished_job) = synthesis.take_finished() {
+                finished.push(finished_job);
+            }
+            finished.len() >= count
+        });
+        finished
+    }
+
+    fn events(recorded: &Arc<Mutex<Recorded>>) -> Vec<String> {
+        recorded.lock().unwrap().events.clone()
+    }
+
+    #[test]
+    fn jobs_run_in_submission_order_on_one_thread() {
+        let (synthesis, recorded, _gate) = fake_synthesis("order");
+        synthesis.submit(0, "one");
+        synthesis.submit(0, "two");
+        synthesis.submit(1, "three");
+
+        let finished = results(&synthesis, 3);
+
+        let results: Vec<_> = finished
+            .iter()
+            .map(|finished| (finished.model, finished.result.clone().unwrap()))
+            .collect();
+        assert_eq!(
+            results,
+            vec![
+                (0, b"one".to_vec()),
+                (0, b"two".to_vec()),
+                (1, b"three".to_vec()),
+            ]
+        );
+        assert_eq!(
+            events(&recorded),
+            [
+                "load heyleydotdev/bedub-sinhala-sanjaya",
+                "synthesize one",
+                "synthesize two",
+                "unload",
+                "load heyleydotdev/bedub-sinhala-roshan",
+                "synthesize three",
+            ]
+        );
+    }
+
+    #[test]
+    fn cancelling_a_queued_job_before_it_starts_never_reaches_the_runner() {
+        let (synthesis, recorded, gate) = fake_synthesis("cancel-queued");
+        gate.pause();
+        synthesis.submit(0, "running");
+        gate.wait_entered();
+        synthesis.submit(1, "queued");
+        synthesis.cancel(1);
+        gate.resume();
+
+        let finished = results(&synthesis, 1);
+
+        assert_eq!(finished.len(), 1, "only the running job reports");
+        assert_eq!(finished[0].model, 0);
+        assert_eq!(synthesis.snapshots()[1].state, JobState::Idle);
+        assert!(synthesis.take_finished().is_none());
+        assert!(
+            !events(&recorded)
+                .iter()
+                .any(|event| event.contains("SinhalaVITS-TTS-M2")),
+            "the cancelled Model is never loaded"
+        );
+    }
+
+    #[test]
+    fn cancelling_a_running_job_lets_it_finish_and_drops_the_next_for_that_model() {
+        let (synthesis, recorded, gate) = fake_synthesis("cancel-running");
+        gate.pause();
+        synthesis.submit(0, "running");
+        gate.wait_entered();
+        synthesis.submit(0, "next");
+        synthesis.cancel(0);
+        gate.resume();
+
+        let finished = results(&synthesis, 1);
+
+        assert_eq!(finished.len(), 1, "only the running job reports");
+        assert_eq!(
+            finished[0].result.as_deref().unwrap(),
+            b"running".as_slice()
+        );
+        assert_eq!(synthesis.snapshots()[0].state, JobState::Idle);
+        assert_eq!(
+            events(&recorded),
+            [
+                "load heyleydotdev/bedub-sinhala-sanjaya",
+                "synthesize running",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_resident_model_is_reused_and_another_unloads_it_first() {
+        let (synthesis, recorded, _gate) = fake_synthesis("session");
+        synthesis.submit(0, "a");
+        results(&synthesis, 1);
+        synthesis.submit(0, "b");
+        results(&synthesis, 1);
+        synthesis.submit(1, "c");
+        results(&synthesis, 1);
+
+        let recorded = recorded.lock().unwrap();
+        assert_eq!(
+            recorded.events,
+            [
+                "load heyleydotdev/bedub-sinhala-sanjaya",
+                "synthesize a",
+                "synthesize b",
+                "unload",
+                "load heyleydotdev/bedub-sinhala-roshan",
+                "synthesize c",
+            ],
+            "the same Voice loads once; another Voice swaps the session"
+        );
+        assert_eq!(
+            recorded.dirs,
+            [
+                PathBuf::from("session").join("heyleydotdev/bedub-sinhala-sanjaya"),
+                PathBuf::from("session").join("heyleydotdev/bedub-sinhala-roshan"),
+            ],
+            "load receives the Model's folder under the root"
+        );
+    }
+
+    #[test]
+    fn release_unloads_the_resident_model() {
+        let (synthesis, recorded, _gate) = fake_synthesis("release");
+        synthesis.submit(0, "a");
+        results(&synthesis, 1);
+
+        synthesis.release(0);
+
+        wait_until("the session to unload", || {
+            events(&recorded).last().map(String::as_str) == Some("unload")
+        });
+        assert_eq!(synthesis.snapshots()[0].state, JobState::Idle);
+    }
+
+    #[test]
+    fn release_drops_queued_jobs_before_they_reach_the_runner() {
+        let (synthesis, recorded, gate) = fake_synthesis("release-queued");
+        gate.pause();
+        synthesis.submit(0, "resident");
+        gate.wait_entered();
+        gate.resume();
+        results(&synthesis, 1);
+
+        gate.pause();
+        synthesis.submit(0, "running");
+        gate.wait_entered();
+        synthesis.submit(0, "queued");
+        synthesis.release(0);
+        gate.resume();
+
+        results(&synthesis, 1);
+        wait_until("the session to unload", || {
+            events(&recorded).last().map(String::as_str) == Some("unload")
+        });
+
+        assert!(
+            !events(&recorded)
+                .iter()
+                .any(|event| event == "synthesize queued"),
+            "a released Model's queued job never reaches the runner"
+        );
+    }
+
+    fn probe_test(unavailable: Option<&'static str>) -> (Synthesis, Arc<Mutex<Vec<Entry>>>) {
+        let entries = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&entries);
+        let runner = Box::new(Fake {
+            recorded: Arc::new(Mutex::new(Recorded::default())),
+            gate: Arc::new(Gate::default()),
+            load_cause: None,
+            synth_cause: None,
+            unavailable,
+        });
+        let synthesis =
+            Synthesis::with_runner_and_log(PathBuf::from("probe"), runner, move |entry| {
+                log.lock().unwrap().push(entry)
+            });
+        (synthesis, entries)
+    }
+
+    #[test]
+    fn a_startup_probe_failure_is_reported_and_logged_once() {
+        let (synthesis, entries) = probe_test(Some("DirectML is not available"));
+
+        assert_eq!(
+            synthesis.unavailable_reason().as_deref(),
+            Some("DirectML is not available")
+        );
+
+        let entries = entries.lock().unwrap();
+        assert_eq!(entries.len(), 1, "the startup failure is logged once");
+        assert_eq!(entries[0].level, Level::Error);
+        assert_eq!(entries[0].source, Source::Synthesis);
+        assert_eq!(entries[0].message, "DirectML is not available");
+    }
+
+    #[test]
+    fn a_usable_device_writes_no_startup_error() {
+        let (synthesis, entries) = probe_test(None);
+
+        assert!(synthesis.unavailable_reason().is_none());
+
+        assert!(entries.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn dropping_the_engine_unloads_the_resident_model() {
+        let (synthesis, recorded, _gate) = fake_synthesis("drop");
+        synthesis.submit(0, "a");
+        results(&synthesis, 1);
+
+        drop(synthesis);
+
+        assert_eq!(
+            events(&recorded).last().map(String::as_str),
+            Some("unload"),
+            "dropping the engine releases the session"
+        );
+    }
+
+    #[test]
+    fn a_failure_reports_the_cause_logs_it_and_returns_to_idle() {
+        let cases = [
+            (Some("the model could not load"), None),
+            (None, Some("the model could not synthesize")),
+        ];
+        for (load_cause, synth_cause) in cases {
+            let cause = load_cause.or(synth_cause).unwrap();
+            let recorded = Arc::new(Mutex::new(Recorded::default()));
+            let runner = Box::new(Fake {
+                recorded,
+                gate: Arc::new(Gate::default()),
+                load_cause,
+                synth_cause,
+                unavailable: None,
+            });
+            let entries = Arc::new(Mutex::new(Vec::new()));
+            let log = Arc::clone(&entries);
+            let synthesis =
+                Synthesis::with_runner_and_log(PathBuf::from("failure"), runner, move |entry| {
+                    log.lock().unwrap().push(entry)
+                });
+
+            synthesis.submit(0, "text");
+            let finished = results(&synthesis, 1);
+
+            assert_eq!(
+                finished[0].result.as_ref().err().map(String::as_str),
+                Some(cause),
+                "the Finished job carries the short cause"
+            );
+            assert_eq!(synthesis.snapshots()[0].state, JobState::Idle);
+            assert_eq!(synthesis.snapshots()[0].error.as_deref(), Some(cause));
+
+            let entries = entries.lock().unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].level, Level::Error);
+            assert_eq!(entries[0].source, Source::Synthesis);
+            assert_eq!(entries[0].message, cause);
+            assert_eq!(
+                entries[0].model.as_deref(),
+                Some("heyleydotdev/bedub-sinhala-sanjaya"),
+                "the entry names the Model's repository"
+            );
+        }
+    }
+
+    fn test_voice_root(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("bedub-synthesis-{label}-{}", project::now_millis()))
+    }
+
+    #[test]
+    fn test_voice_writes_a_timestamped_wav_under_the_voice_folder() {
+        let root = test_voice_root("path");
+
+        let path = write_test_voice(&root, "Sanjaya", b"wav").unwrap();
+
+        assert_eq!(path.parent(), Some(root.join("Sanjaya").as_path()));
+        assert_eq!(
+            path.extension().and_then(|extension| extension.to_str()),
+            Some("wav")
+        );
+        assert!(
+            path.file_stem()
+                .and_then(|stem| stem.to_str())
+                .is_some_and(|stem| stem.parse::<u64>().is_ok()),
+            "the file name is a timestamp"
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"wav");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn repeated_test_voice_writes_keep_distinct_files() {
+        let root = test_voice_root("distinct");
+
+        let first = write_test_voice(&root, "Sanjaya", b"one").unwrap();
+        let second = write_test_voice(&root, "Sanjaya", b"two").unwrap();
+
+        assert_ne!(first, second, "a same-millisecond write picks a free name");
+        assert_eq!(fs::read(&first).unwrap(), b"one");
+        assert_eq!(fs::read(&second).unwrap(), b"two");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_test_voice_write_failure_returns_a_user_facing_cause() {
+        let root = test_voice_root("failure");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("Sanjaya"), b"not a folder").unwrap();
+
+        let cause = write_test_voice(&root, "Sanjaya", b"wav").unwrap_err();
+
+        assert!(
+            cause.contains("Test voice"),
+            "the cause names the failed action: {cause}"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+}

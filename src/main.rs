@@ -2,10 +2,18 @@ mod app;
 mod assets;
 mod downloads;
 mod logging;
+#[allow(dead_code)] // The config keeps training-time fields only the tests read.
+mod model_config;
 mod models;
+mod onnx;
 mod project;
+mod romanizer;
 mod script;
+mod synthesis;
+#[cfg(test)]
+mod test_fixtures;
 mod theme;
+mod wav;
 
 use app::{bind_keys, BedubApp, APP_NAME};
 use gpui_kit::component::{theme::Theme, TitleBar};

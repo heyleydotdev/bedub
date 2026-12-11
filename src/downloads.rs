@@ -26,9 +26,6 @@ use crate::{
     project,
 };
 
-/// How often the app asks the engine for progress.
-pub const POLL_INTERVAL: Duration = Duration::from_millis(100);
-
 const HUB_URL: &str = "https://huggingface.co";
 const USER_AGENT: &str = concat!("bedub/", env!("CARGO_PKG_VERSION"));
 const CHUNK_BYTES: usize = 64 * 1024;
@@ -857,6 +854,21 @@ fn forget(root: &Path, model: &Model) -> Result<(), String> {
     }
 }
 
+/// A Model folder whose every file is already at its expected size; tests use it
+/// to make a Model read as Downloaded without the network.
+#[cfg(test)]
+pub(crate) fn store_complete_model(root: &Path, model: &Model) -> PathBuf {
+    let dir = root.join(model.repo);
+    fs::create_dir_all(&dir).unwrap();
+    for file in model.files {
+        File::create(dir.join(file.name))
+            .unwrap()
+            .set_len(file.bytes)
+            .unwrap();
+    }
+    dir
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1023,19 +1035,6 @@ mod tests {
             Err(Stop::Paused) => Finish::Paused,
             Err(Stop::Failed(error)) => Finish::Failed(error),
         }
-    }
-
-    /// A Model folder whose every file is already at its expected size.
-    fn store_complete_model(root: &Path, model: &Model) -> PathBuf {
-        let dir = root.join(model.repo);
-        fs::create_dir_all(&dir).unwrap();
-        for file in model.files {
-            File::create(dir.join(file.name))
-                .unwrap()
-                .set_len(file.bytes)
-                .unwrap();
-        }
-        dir
     }
 
     /// A worker whose thread stays alive until the test reports how it ended.
