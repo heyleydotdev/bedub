@@ -1,5 +1,4 @@
 use std::{
-    fs,
     path::{Path, PathBuf},
     rc::Rc,
     sync::mpsc::Receiver,
@@ -1266,28 +1265,29 @@ impl BedubApp {
         .detach();
     }
 
-    /// Writes a successful Test voice WAV; returns a failure for the timer to show.
+    /// Writes a successful Test voice WAV and opens it; returns a failure for the timer to show.
     fn finish_test_voice(&mut self, finished: synthesis::Finished) -> Option<(usize, String)> {
+        let index = finished.model;
         let bytes = match finished.result {
             Ok(bytes) => bytes,
             // The worker already logged this; the card only shows it.
-            Err(cause) => return Some((finished.model, cause)),
+            Err(cause) => return Some((index, cause)),
         };
-        let voice = models::CATALOGUE[finished.model].voice.name;
-        let dir = self.synthesis_dir.join(voice);
-        let path = dir.join(format!("{}.wav", now_millis()));
-        match fs::create_dir_all(&dir).and_then(|()| fs::write(&path, bytes)) {
-            Ok(()) => {
-                let _ = (self.open_test_voice)(&path);
+        let voice = models::CATALOGUE[index].voice.name;
+        let written =
+            synthesis::write_test_voice(&self.synthesis_dir, voice, &bytes).and_then(|path| {
+                (self.open_test_voice)(&path)
+                    .map_err(|error| format!("Could not open the Test voice file: {error}"))
+            });
+        match written {
+            Ok(()) => None,
+            Err(cause) => {
+                LogEntry::new(LogLevel::Error, LogSource::Synthesis, cause.clone())
+                    .model(models::CATALOGUE[index].repo)
+                    .write();
+                Some((index, cause))
             }
-            Err(error) => LogEntry::new(
-                LogLevel::Error,
-                LogSource::App,
-                format!("Could not write the Test voice file: {error}"),
-            )
-            .write(),
         }
-        None
     }
 
     fn open_delete_model_dialog(
@@ -5586,7 +5586,6 @@ mod tests {
         let root = std::env::temp_dir().join(format!("bedub-test-failure-{}", now_millis()));
         let cleanup = root.clone();
         downloads::store_complete_model(&root, &models::CATALOGUE[0]);
-        let voice = models::CATALOGUE[0].voice.name;
         let repo = models::CATALOGUE[0].repo;
         let cause = "Synthesis failed: injected";
         let calls = Arc::new(Mutex::new(Vec::new()));
@@ -5626,7 +5625,7 @@ mod tests {
                 "the dialog title names the failure"
             );
             assert!(
-                drawn(window, &format!("Test voice for {voice} failed.")),
+                drawn(window, "Test voice for Sanjaya failed."),
                 "the dialog names the Voice"
             );
             assert!(drawn(window, cause), "the dialog shows the cause");
@@ -5666,6 +5665,53 @@ mod tests {
         .await;
 
         let _ = fs::remove_dir_all(cleanup);
+    }
+
+    #[gpui_kit::test]
+    async fn a_failed_test_voice_open_shows_the_dialog(cx: &mut TestAppContext) {
+        let (window, app) = open_bedub(cx);
+        open_settings_from_the_file_menu(cx, window, &app).await;
+        select_settings_section(cx, window, SettingsSection::Models);
+
+        let root = std::env::temp_dir().join(format!("bedub-test-open-{}", now_millis()));
+        let cleanup = root.clone();
+        downloads::store_complete_model(&root, &models::CATALOGUE[0]);
+        app.update(cx, |app, _| {
+            app.downloads = Downloads::at(root.clone(), "http://127.0.0.1:1");
+            app.synthesis_dir = root.join("synthesis");
+            app.open_test_voice = failing_open;
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.within("model-actions-0").click("popup", cx);
+            window.render_frame(cx);
+            window.within("popup-menu").click(1usize, cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            window.try_find("synthesis-error-close").is_some()
+        })
+        .await;
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                drawn(window, "Test voice for Sanjaya failed."),
+                "the dialog names the Voice"
+            );
+            assert!(
+                drawn(window, "Could not open the Test voice file: no audio app"),
+                "the dialog shows why opening failed"
+            );
+        })
+        .unwrap();
+
+        let _ = fs::remove_dir_all(cleanup);
+    }
+
+    fn failing_open(_: &Path) -> std::io::Result<()> {
+        Err(std::io::Error::other("no audio app"))
     }
 
     #[gpui_kit::test]

@@ -6,6 +6,7 @@
 
 use std::{
     collections::VecDeque,
+    fs,
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex, MutexGuard},
     thread::{self, JoinHandle},
@@ -241,6 +242,24 @@ impl State {
         } else {
             JobState::Idle
         };
+    }
+}
+
+/// Writes a Test voice WAV under `<root>/<voice>/<timestamp>.wav` and returns the path.
+pub fn write_test_voice(root: &Path, voice: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    let dir = root.join(voice);
+    fs::create_dir_all(&dir)
+        .map_err(|error| format!("Could not create the Test voice folder: {error}"))?;
+    let mut timestamp = project::now_millis();
+    loop {
+        let path = dir.join(format!("{timestamp}.wav"));
+        if path.exists() {
+            timestamp += 1;
+            continue;
+        }
+        return fs::write(&path, bytes)
+            .map(|()| path)
+            .map_err(|error| format!("Could not write the Test voice file: {error}"));
     }
 }
 
@@ -736,5 +755,58 @@ mod tests {
                 "the entry names the Model's repository"
             );
         }
+    }
+
+    fn test_voice_root(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("bedub-synthesis-{label}-{}", project::now_millis()))
+    }
+
+    #[test]
+    fn test_voice_writes_a_timestamped_wav_under_the_voice_folder() {
+        let root = test_voice_root("path");
+
+        let path = write_test_voice(&root, "Sanjaya", b"wav").unwrap();
+
+        assert_eq!(path.parent(), Some(root.join("Sanjaya").as_path()));
+        assert_eq!(
+            path.extension().and_then(|extension| extension.to_str()),
+            Some("wav")
+        );
+        assert!(
+            path.file_stem()
+                .and_then(|stem| stem.to_str())
+                .is_some_and(|stem| stem.parse::<u64>().is_ok()),
+            "the file name is a timestamp"
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"wav");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn repeated_test_voice_writes_keep_distinct_files() {
+        let root = test_voice_root("distinct");
+
+        let first = write_test_voice(&root, "Sanjaya", b"one").unwrap();
+        let second = write_test_voice(&root, "Sanjaya", b"two").unwrap();
+
+        assert_ne!(first, second, "a same-millisecond write picks a free name");
+        assert_eq!(fs::read(&first).unwrap(), b"one");
+        assert_eq!(fs::read(&second).unwrap(), b"two");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_test_voice_write_failure_returns_a_user_facing_cause() {
+        let root = test_voice_root("failure");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("Sanjaya"), b"not a folder").unwrap();
+
+        let cause = write_test_voice(&root, "Sanjaya", b"wav").unwrap_err();
+
+        assert!(
+            cause.contains("Test voice"),
+            "the cause names the failed action: {cause}"
+        );
+        let _ = fs::remove_dir_all(root);
     }
 }
