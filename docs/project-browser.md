@@ -37,7 +37,7 @@ Entry screen of Bedub. Premiere-Pro-like structure, minimal behavior.
 - One folder per project, each holding `project.json`: under the OS app-data dir (`%APPDATA%/Bedub/projects/<id>/` on Windows) unless the user picked another location in the dialog, in which case `<location>/<id>/`.
 - Non-default locations are remembered in `%APPDATA%/Bedub/locations.json`, so the Browser lists projects from every chosen location together. Projects already in the default folder need no migration.
 - `<id>` is generated from the creation time in milliseconds (bumped if that id is taken); it never changes, so rename never moves files.
-- `project.json` fields: `id`, `name`, `created_at`, `updated_at` (Unix epoch milliseconds), and `script` (the ordered Script lines, absent in files written before Scripts existed). Voices and models are not stored yet.
+- `project.json` fields: `id`, `name`, `created_at`, `updated_at` (Unix epoch milliseconds), and `script` (the ordered Script lines, absent in files written before Scripts existed). Each line is `{ text, start_ms, end_ms, voice }`; files from before timed lines store strings, which load as text-only lines. Voices and models are not stored at the Project level yet.
 - "Last modified" is shown relative (`just now`, `5m ago`, `3h ago`, `2d ago`); no absolute date formatting yet.
 
 ## Out of scope (v1)

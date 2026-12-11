@@ -40,12 +40,13 @@ A Project's material to be dubbed, as an ordered list of lines. Written in the E
 _Avoid_: Text, document, transcript
 
 **Script line**:
-One unit of speech in a Script; later, the thing a voice and a piece of audio belong to. Positional: a line has no identity of its own.
-_Avoid_: Paragraph, row, entry
+One timed unit of speech in a Script, spoken by one **Voice**. Positional: a line has no identity of its own.
+_Avoid_: Subtitle, cue, paragraph, row, entry
 
 **Editor**:
-The screen where a Project's Script is written, one Script line per line of text.
-_Avoid_: Text view, writer, transcript view
+The screen where a Project's Script is written: a composer for the next **Script line** above
+the list of lines.
+_Avoid_: Text view, writer, transcript view, subtitle editor
 
 **Model**:
 A speech-synthesis model Bedub can run locally: one Voice, its ONNX network and its config, taken from the Model catalogue. Its identity is the assets repository the app downloads it from; the upstream Hugging Face repository is provenance. Downloading a Model stores its files on the user's machine.
@@ -133,9 +134,9 @@ visible but disabled.
 _Avoid_: Enabled state, menu state, greyed state
 
 **Screen focus**:
-The one element the screen on show gives focus to: the Script in the Editor, the page
-itself in Settings, and nothing in the Project Browser. Leaving a screen drops the focus it
-held, so no hidden field stays the target of typing or Edit items.
+The one element the screen on show gives focus to: the editor composer's text field in the
+Editor, the page itself in Settings, and nothing in the Project Browser. Leaving a screen
+drops the focus it held, so no hidden field stays the target of typing or Edit items.
 _Avoid_: Last focused, stale focus, global focus
 
 **Navigation history**:
