@@ -17,6 +17,9 @@ use crate::{
     project,
 };
 
+/// The one sentence Test voice submits; it exercises vowel signs, a comma and a question mark.
+pub const SHARED_SENTENCE: &str = "ආයුබෝවන්, ඔබට කොහොමද?";
+
 /// The Synthesis worker drives this; `onnx.rs` is the real implementation and tests
 /// supply fakes.
 pub trait Runner: Send {
@@ -54,7 +57,6 @@ pub struct Snapshot {
 }
 
 /// A finished job; `model` indexes the Model catalogue.
-#[allow(dead_code)] // #100's Test voice UI reads the result.
 pub struct Finished {
     /// The catalogue index of the Model that ran.
     pub model: usize,
@@ -146,7 +148,6 @@ impl Synthesis {
     }
 
     /// Queues `text` for `model`; the job runs when every earlier job has finished.
-    #[allow(dead_code)] // #100's Test voice UI submits jobs.
     pub fn submit(&self, model: usize, text: impl Into<String>) {
         let Some(snapshot) = self.model_index(model) else {
             return;
@@ -201,13 +202,11 @@ impl Synthesis {
     }
 
     /// One snapshot per catalogue Model, in catalogue order.
-    #[allow(dead_code)] // #100's Test voice UI reads job state.
     pub fn snapshots(&self) -> Vec<Snapshot> {
         lock(&self.shared).snapshots.clone()
     }
 
     /// The oldest finished job, if any.
-    #[allow(dead_code)] // #100's Test voice UI collects finished jobs.
     pub fn take_finished(&self) -> Option<Finished> {
         lock(&self.shared).finished.pop_front()
     }
@@ -552,7 +551,10 @@ mod tests {
         assert_eq!(synthesis.snapshots()[0].state, JobState::Idle);
         assert_eq!(
             events(&recorded),
-            ["load heyleydotdev/bedub-sinhala-sanjaya", "synthesize running",]
+            [
+                "load heyleydotdev/bedub-sinhala-sanjaya",
+                "synthesize running",
+            ]
         );
     }
 
