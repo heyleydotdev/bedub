@@ -309,16 +309,23 @@ fn remove_files(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// The platform program that opens a path with its default application.
+#[cfg(target_os = "windows")]
+const OPENER: &str = "explorer";
+#[cfg(target_os = "macos")]
+const OPENER: &str = "open";
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+const OPENER: &str = "xdg-open";
+
 /// Reveals a Log folder in the platform file manager.
 pub fn open_folder(folder: &Path) -> io::Result<()> {
     fs::create_dir_all(folder)?;
-    #[cfg(target_os = "windows")]
-    let program = "explorer";
-    #[cfg(target_os = "macos")]
-    let program = "open";
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-    let program = "xdg-open";
-    Command::new(program).arg(folder).spawn().map(|_| ())
+    Command::new(OPENER).arg(folder).spawn().map(|_| ())
+}
+
+/// Opens a file with the platform's default application for it.
+pub fn open_file(file: &Path) -> io::Result<()> {
+    Command::new(OPENER).arg(file).spawn().map(|_| ())
 }
 
 /// A live feed of entries written from now on; dropping the receiver ends it.
