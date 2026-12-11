@@ -236,7 +236,10 @@ fn resolve(model: &Model, dir: &Path) -> Result<(PathBuf, String), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{ModelFile, Voice, CATALOGUE};
+    use crate::{
+        models::{ModelFile, Voice, CATALOGUE},
+        synthesis::SHARED_SENTENCE,
+    };
 
     static PROBE_MODEL: Model = Model {
         voice: Voice {
@@ -310,9 +313,6 @@ mod tests {
             Err(cause) => assert!(cause.contains("DirectML"), "{cause}"),
         }
     }
-
-    /// The sentence the shared Test voice uses for manual and end-to-end checks.
-    const SHARED_SENTENCE: &str = "ආයුබෝවන්, ඔබට කොහොමද?";
 
     /// Sanjaya's published session: the same asset the catalogue pins.
     static SANJAYA: &Model = &CATALOGUE[0];
