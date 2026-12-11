@@ -2100,6 +2100,7 @@ impl BedubApp {
         let title = model.voice.name.to_owned();
         let rows = [
             ("Repository", model.repo.to_owned()),
+            ("Upstream", model.upstream.to_owned()),
             ("Size", models::format_mb(model.bytes())),
             (
                 "Gender",

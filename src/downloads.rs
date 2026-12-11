@@ -738,6 +738,7 @@ mod tests {
                 name: "Test",
                 female: false,
             },
+            upstream: "test/upstream",
             repo: "test/repo",
             revision: "v1",
             files: Box::leak(files.into_boxed_slice()),
@@ -961,24 +962,24 @@ mod tests {
     }
 
     #[test]
-    fn a_fresh_download_writes_every_file_and_verifies_the_weights() {
-        let weights = b"the weight bytes".to_vec();
+    fn a_fresh_download_writes_the_onnx_graph_and_config() {
+        let graph = b"the graph bytes".to_vec();
         let config = b"{\"config\":true}".to_vec();
         let model = test_model(vec![
             ModelFile {
-                name: "voice.pth",
-                bytes: weights.len() as u64,
-                sha256: Some(checksum(&weights)),
+                name: "voice.onnx",
+                bytes: graph.len() as u64,
+                sha256: Some(checksum(&graph)),
             },
             ModelFile {
                 name: "voice_config.json",
                 bytes: config.len() as u64,
-                sha256: None,
+                sha256: Some(checksum(&config)),
             },
         ]);
         let (base_url, server) = serve(
             vec![
-                ("voice.pth", weights.clone()),
+                ("voice.onnx", graph.clone()),
                 ("voice_config.json", config.clone()),
             ],
             2,
@@ -989,9 +990,9 @@ mod tests {
 
         assert!(matches!(outcome, Finish::Done));
         let dir = root.join("test/repo");
-        assert_eq!(fs::read(dir.join("voice.pth")).unwrap(), weights);
+        assert_eq!(fs::read(dir.join("voice.onnx")).unwrap(), graph);
         assert_eq!(fs::read(dir.join("voice_config.json")).unwrap(), config);
-        assert!(!dir.join("voice.pth.part").exists());
+        assert!(!dir.join("voice.onnx.part").exists());
         assert_eq!(server.join().unwrap(), ["", ""]);
         let _ = fs::remove_dir_all(root);
     }
@@ -1253,8 +1254,8 @@ mod tests {
     }
 
     #[test]
-    fn a_short_config_or_romanizer_fails_instead_of_finishing() {
-        for name in ["voice_config.json", "romanizer.py"] {
+    fn a_short_config_or_graph_fails_instead_of_finishing() {
+        for name in ["voice_config.json", "voice.onnx"] {
             let model = test_model(vec![ModelFile {
                 name,
                 bytes: 10,
@@ -1460,6 +1461,36 @@ mod tests {
         let _ = fs::remove_dir_all(partial);
         let _ = fs::remove_dir_all(oversized);
         let _ = fs::remove_dir_all(complete);
+    }
+
+    #[test]
+    fn a_complete_copy_under_the_old_upstream_folder_scans_as_not_downloaded() {
+        let root = temp_root("old-upstream");
+        let model = &models::CATALOGUE[0];
+        let old = root.join(model.upstream);
+        fs::create_dir_all(&old).unwrap();
+        for (name, bytes) in [
+            ("Sanjaya_170000.pth", 997_726_134),
+            ("Sanjaya_config.json", 8_118),
+            ("romanizer.py", 2_877),
+        ] {
+            File::create(old.join(name))
+                .unwrap()
+                .set_len(bytes)
+                .unwrap();
+        }
+
+        assert_eq!(
+            scan(&root, model).state,
+            DownloadState::NotDownloaded,
+            "the catalogue no longer looks under the upstream repository"
+        );
+        assert_eq!(
+            fs::read_dir(&old).unwrap().count(),
+            3,
+            "the obsolete files stay for the cleanup ticket"
+        );
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -1803,7 +1834,7 @@ mod tests {
             stream.write_all(&[9; 8]).unwrap();
             drop(stream);
 
-            let (mut stream, _) = listener.accept().unwrap();
+            let (stream, _) = listener.accept().unwrap();
             let (_, range) = read_request(&stream);
             ranges.send(range.unwrap_or_default()).unwrap();
         });
