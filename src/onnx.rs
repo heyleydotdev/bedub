@@ -236,13 +236,14 @@ fn resolve(model: &Model, dir: &Path) -> Result<(PathBuf, String), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{ModelFile, Voice};
+    use crate::models::{ModelFile, Voice, CATALOGUE};
 
     static PROBE_MODEL: Model = Model {
         voice: Voice {
             name: "Probe",
             female: false,
         },
+        upstream: "heyleydotdev/bedub-test-probe",
         repo: "heyleydotdev/bedub-test-probe",
         revision: "0000000000000000000000000000000000000000",
         files: &[
@@ -313,27 +314,8 @@ mod tests {
     /// The sentence the shared Test voice uses for manual and end-to-end checks.
     const SHARED_SENTENCE: &str = "ආයුබෝවන්, ඔබට කොහොමද?";
 
-    /// Sanjaya's published session, the same asset the catalogue will pin in #99.
-    static SANJAYA: Model = Model {
-        voice: Voice {
-            name: "Sanjaya",
-            female: false,
-        },
-        repo: "heyleydotdev/bedub-sinhala-sanjaya",
-        revision: "d8f8d66b78a57213c610c7e5267bc0cce6791a0a",
-        files: &[
-            ModelFile {
-                name: "Sanjaya_170000.onnx",
-                bytes: 113_883_168,
-                sha256: Some("63de1348de6389fc1eedded7827f74e29fd24eee1c0583796e017233d6c31b81"),
-            },
-            ModelFile {
-                name: "Sanjaya_config.json",
-                bytes: 8_118,
-                sha256: None,
-            },
-        ],
-    };
+    /// Sanjaya's published session: the same asset the catalogue pins.
+    static SANJAYA: &Model = &CATALOGUE[0];
 
     /// The exported Sanjaya assets, or a clear failure when the developer cache is absent.
     fn sanjaya_cache() -> PathBuf {
@@ -381,7 +363,7 @@ mod tests {
     #[ignore = "needs a DirectML GPU and the exported Sanjaya session"]
     fn loads_sanjayas_published_session_on_a_developer_gpu() {
         OrtRunner::new()
-            .load(&SANJAYA, &sanjaya_cache())
+            .load(SANJAYA, &sanjaya_cache())
             .expect("Sanjaya's session loads on DirectML");
     }
 
@@ -390,7 +372,7 @@ mod tests {
     fn synthesises_the_shared_sentence_into_a_wav_on_a_developer_gpu() {
         let mut runner = OrtRunner::new();
         runner
-            .load(&SANJAYA, &sanjaya_cache())
+            .load(SANJAYA, &sanjaya_cache())
             .expect("Sanjaya's session loads on DirectML");
 
         let wav = runner
