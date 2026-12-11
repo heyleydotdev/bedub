@@ -30,12 +30,14 @@ Downloads go to `<app-data>/Bedub/models/<repository>/` (APPDATA on Windows,
 - A Downloaded Model's menu offers `Test voice` after `Model Info`. It is disabled while
   that Model's Synthesis job is queued, loading, generating or cancelling. It opens a dialog
   prefilled with the sample sentence; `Generate` synthesises the edited Sinhala text. The
-  status line reports `Waiting for another voice…`, `Loading the model…`, `Generating
-  audio…`, then `Done`, or `Cancelling…` / `Cancelled` after a cancel. The finished take
-  plays in the dialog: waveform, play/pause, seek slider and elapsed/total time. Generation
+  Text label's row carries the status on its right: `Waiting for another voice…`, `Loading
+  the model…`, `Generating audio…`, then `Done`, or `Cancelling…` / `Cancelled` after a
+  cancel. An idle dialog shows no status. The player is always visible but inactive until a
+  Take exists: waveform, play/pause, seek slider and elapsed/total time, with a flat
+  waveform and `0:00 / 0:00` while it has nothing to play. Generation
   writes a timestamped WAV under `<app-data>/Bedub/synthesis/<Voice>/` but does not open it;
-  `Open file` does. A failure stays inline with the cause in a Geist Mono box and the
-  previous take still plays; the Log gets one Error entry under the Synthesis source.
+  `Open file` does. A failure sits below the text field with the cause in a Geist Mono box
+  and the previous take still plays; the Log gets one Error entry under the Synthesis source.
   Real audio output is verified manually on a machine with an output device; automated tests
   never open a sound device.
 - While a Test voice job is queued, loading, generating or cancelling, Escape, the backdrop

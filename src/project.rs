@@ -30,8 +30,10 @@ where
     Ok(serde_json::from_value(value).unwrap_or_default())
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Sort {
+    #[default]
     Modified,
     Name,
 }

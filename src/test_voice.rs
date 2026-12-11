@@ -453,9 +453,10 @@ impl TestVoice {
         .detach();
     }
 
-    fn status(&self, cx: &App) -> AnyElement {
+    /// The phase's compact status, for the right of the Text label; `Ready` has none.
+    fn status(&self, cx: &App) -> Option<AnyElement> {
         let text = match &self.phase {
-            Phase::Ready => "Generate to hear this voice.",
+            Phase::Ready => return None,
             Phase::Queued => "Waiting for another voice\u{2026}",
             Phase::Loading => "Loading the model\u{2026}",
             Phase::Generating => "Generating audio\u{2026}",
@@ -486,38 +487,44 @@ impl TestVoice {
                     .size(px(STATUS_ICON_SIZE)),
             );
         }
-        row = row.child(Label::new(text).text_sm().text_color(color));
-
-        let mut status = div().flex().flex_col().gap_2().child(row);
-        if let Phase::Failed(cause) = &self.phase {
-            status = status.child(
-                div()
-                    .w_full()
-                    .rounded(cx.theme().radius)
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .bg(cx.theme().muted)
-                    .p_3()
-                    .child(
-                        Label::new(cause.clone())
-                            .text_sm()
-                            .font_family(STATUS_FONT)
-                            .text_color(cx.theme().foreground),
-                    ),
-            );
-        }
-        status.into_any_element()
+        Some(
+            row.child(Label::new(text).text_sm().text_color(color))
+                .into_any_element(),
+        )
     }
 
-    fn player(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(take) = &self.take else {
-            return div().into_any_element();
+    /// The failure cause, below the text field; only a Failed phase has one.
+    fn failure_cause(&self, cx: &App) -> Option<AnyElement> {
+        let Phase::Failed(cause) = &self.phase else {
+            return None;
         };
-        let busy = self.busy();
-        let progress = if take.duration.is_zero() {
+        Some(
+            div()
+                .w_full()
+                .rounded(cx.theme().radius)
+                .border_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().muted)
+                .p_3()
+                .child(
+                    Label::new(cause.clone())
+                        .text_sm()
+                        .font_family(STATUS_FONT)
+                        .text_color(cx.theme().foreground),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// Always drawn; without a Take, or while a job runs, it is inactive.
+    fn player(&self, cx: &mut Context<Self>) -> AnyElement {
+        let take = self.take.as_ref();
+        let inactive = self.busy() || take.is_none();
+        let duration = take.map_or(Duration::ZERO, |take| take.duration);
+        let progress = if duration.is_zero() {
             0.0
         } else {
-            (self.position.as_secs_f32() / take.duration.as_secs_f32()).clamp(0.0, 1.0)
+            (self.position.as_secs_f32() / duration.as_secs_f32()).clamp(0.0, 1.0)
         };
         let icon = if self.playing {
             IconName::Pause
@@ -527,8 +534,12 @@ impl TestVoice {
         let label = if self.playing { "Pause" } else { "Play" };
 
         let mut bars = div().flex().items_end().gap_0p5().h(px(28.)).w_full();
-        for (index, peak) in take.peaks.iter().enumerate() {
-            let played = (index as f32 + 0.5) / take.peaks.len().max(1) as f32 <= progress;
+        for index in 0..WAVEFORM_BARS {
+            let peak = take
+                .and_then(|take| take.peaks.get(index))
+                .copied()
+                .unwrap_or(0.0);
+            let played = take.is_some() && (index as f32 + 0.5) / WAVEFORM_BARS as f32 <= progress;
             bars = bars.child(
                 div()
                     .flex_1()
@@ -556,7 +567,7 @@ impl TestVoice {
                     .icon(icon)
                     .tooltip(label)
                     .accessibility_label(label)
-                    .disabled(busy)
+                    .disabled(inactive)
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_play(cx))),
             )
             .child(
@@ -575,7 +586,7 @@ impl TestVoice {
                             .child(
                                 div().flex_1().child(
                                     Slider::new(&self.slider)
-                                        .disabled(busy)
+                                        .disabled(inactive)
                                         .accessibility_label("Playback position"),
                                 ),
                             )
@@ -583,7 +594,7 @@ impl TestVoice {
                                 Label::new(format!(
                                     "{} / {}",
                                     time_label(self.position),
-                                    time_label(take.duration)
+                                    time_label(duration)
                                 ))
                                 .text_sm()
                                 .font_family(STATUS_FONT)
@@ -602,7 +613,7 @@ impl TestVoice {
             .bg(cx.theme().muted)
             .border_1()
             .border_color(cx.theme().border)
-            .when(busy, |this| this.opacity(0.5))
+            .when(inactive, |this| this.opacity(0.5))
             .child(row);
         if let Some(error) = &self.audio_error {
             player = player.child(
@@ -633,17 +644,21 @@ impl Render for TestVoice {
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .w_full()
+                    .h(px(20.))
                     .child(
                         Label::new("Text")
                             .text_sm()
                             .text_color(cx.theme().muted_foreground),
                     )
-                    .child(text),
+                    .when_some(self.status(cx), |this, status| this.child(status)),
             )
-            .child(self.status(cx))
-            .when(self.take.is_some(), |this| this.child(self.player(cx)))
+            .child(text)
+            .when_some(self.failure_cause(cx), |this, cause| this.child(cause))
+            .child(self.player(cx))
             .into_any_element()
     }
 }

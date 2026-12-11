@@ -9,6 +9,7 @@ mod onnx;
 mod project;
 mod romanizer;
 mod script;
+mod settings;
 mod synthesis;
 #[cfg(test)]
 mod test_fixtures;
@@ -65,7 +66,11 @@ fn main() {
                     ..TitleBar::window_options()
                 },
                 cx,
-                |window, cx| cx.new(|cx| BedubApp::new(window, cx)),
+                |window, cx| {
+                    let app = cx.new(|cx| BedubApp::new(window, cx));
+                    app.update(cx, |app, cx| app.start(cx));
+                    app
+                },
             )
             .expect("Failed to open window");
             cx.activate(true);

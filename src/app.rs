@@ -27,6 +27,7 @@ use gpui_kit::component::{
     scroll::Scrollbar,
     separator::Separator,
     sidebar::{Sidebar, SidebarMenu, SidebarMenuItem},
+    switch::Switch,
     tag::Tag,
     v_virtual_list, ActiveTheme as _, Disableable as _, GlobalState, Icon, Selectable as _,
     Sizable as _, TitleBar, VirtualListScrollHandle, WindowExt as _, TITLE_BAR_HEIGHT,
@@ -38,7 +39,7 @@ use crate::{
     logging::{self, Entry as LogEntry, Level as LogLevel, Source as LogSource},
     models,
     project::{app_data_dir, now_millis, untitled_name, visible_projects, Project, Sort, Store},
-    script,
+    script, settings,
     synthesis::{self, JobState, Synthesis},
     test_voice,
 };
@@ -180,11 +181,11 @@ impl SettingsSection {
 
     fn description(self) -> &'static str {
         match self {
-            Self::General => "Language, appearance and updates.",
-            Self::Editor => "How the Script editor behaves: line breaks, auto-save, zoom.",
+            Self::General => "How the Project Browser opens.",
+            Self::Editor => "How the Script editor saves.",
             Self::Models => "The Model catalogue: download and manage Models.",
-            Self::Downloads => "Where Models download to, and how many at once.",
-            Self::Advanced => "Data folder and reset.",
+            Self::Downloads => "Whether unfinished Model downloads resume at startup.",
+            Self::Advanced => "Where Bedub keeps its data.",
         }
     }
 
@@ -535,6 +536,29 @@ fn nav_button_style(cx: &App) -> ButtonCustomVariant {
         .active(cx.theme().secondary_active)
 }
 
+/// One settings row: the title and its explanation on the left, the control on the right.
+fn setting_row(title: &'static str, description: &'static str, control: AnyElement) -> Field {
+    Field::new()
+        .label_fn(move |_, cx| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    Label::new(title)
+                        .text_sm()
+                        .text_color(cx.theme().foreground),
+                )
+                .child(
+                    Label::new(description)
+                        .text_sm()
+                        .font_weight(BODY_WEIGHT)
+                        .text_color(cx.theme().muted_foreground),
+                )
+        })
+        .child(control)
+}
+
 pub struct BedubApp {
     store: Store,
     projects: Vec<Project>,
@@ -543,6 +567,9 @@ pub struct BedubApp {
     open: Option<Project>,
     settings_open: bool,
     settings_section: SettingsSection,
+    /// The app-wide settings the Settings page edits.
+    settings: settings::Settings,
+    settings_path: PathBuf,
     /// The Settings page root; Escape needs focus inside the page to reach it.
     settings_focus: FocusHandle,
     logs_open: bool,
@@ -596,6 +623,8 @@ pub struct BedubApp {
 impl BedubApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let store = Store::new();
+        let settings_path = settings::path();
+        let settings = settings::load(&settings_path);
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search\u{2026}"));
         let search_sub = cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
@@ -656,11 +685,13 @@ impl BedubApp {
         Self {
             projects: store.list(),
             store,
-            sort: Sort::Modified,
+            sort: settings.sort,
             search,
             open: None,
             settings_open: false,
             settings_section: SettingsSection::default(),
+            settings,
+            settings_path,
             settings_focus: cx.focus_handle(),
             logs_open: false,
             logs_focus: cx.focus_handle(),
@@ -696,6 +727,64 @@ impl BedubApp {
 
     fn reload(&mut self) {
         self.projects = self.store.list();
+    }
+
+    /// Startup work with side effects; the window calls this once the app exists,
+    /// while tests keep their fake downloads untouched.
+    pub fn start(&mut self, cx: &mut Context<Self>) {
+        if !self.settings.resume_downloads {
+            return;
+        }
+        let paused: Vec<usize> = self
+            .downloads
+            .snapshots()
+            .iter()
+            .enumerate()
+            .filter(|(_, download)| download.state == DownloadState::Paused)
+            .map(|(index, _)| index)
+            .collect();
+        if paused.is_empty() {
+            return;
+        }
+        for index in paused {
+            self.downloads.resume(index);
+        }
+        self.pump_downloads(cx);
+        cx.notify();
+    }
+
+    fn set_default_sort(&mut self, sort: Sort, cx: &mut Context<Self>) {
+        self.settings.sort = sort;
+        self.sort = sort;
+        self.persist_settings(cx);
+    }
+
+    fn set_auto_save(&mut self, auto_save: bool, cx: &mut Context<Self>) {
+        self.settings.auto_save = auto_save;
+        // Turning auto-save off also cancels a debounce already counting down.
+        if !auto_save {
+            self.save_generation += 1;
+        }
+        self.persist_settings(cx);
+    }
+
+    fn set_resume_downloads(&mut self, resume: bool, cx: &mut Context<Self>) {
+        self.settings.resume_downloads = resume;
+        self.persist_settings(cx);
+    }
+
+    /// Writes the settings on every change; a failed write keeps the value for
+    /// this run rather than blocking the UI.
+    fn persist_settings(&mut self, cx: &mut Context<Self>) {
+        if let Err(error) = settings::save(&self.settings, &self.settings_path) {
+            LogEntry::new(
+                LogLevel::Warn,
+                LogSource::App,
+                format!("Could not save settings: {error}"),
+            )
+            .write();
+        }
+        cx.notify();
     }
 
     fn menu_state(&self) -> MenuState {
@@ -1461,6 +1550,9 @@ impl BedubApp {
 
     /// Each keystroke supersedes the previous wait, so a save only runs once typing pauses.
     fn schedule_save(&mut self, cx: &mut Context<Self>) {
+        if !self.settings.auto_save {
+            return;
+        }
         self.save_generation += 1;
         let generation = self.save_generation;
         cx.spawn(async move |this, cx| {
@@ -1811,21 +1903,7 @@ impl BedubApp {
             let width = window.viewport_size().width.as_f32() - SETTINGS_SIDEBAR_WIDTH;
             self.model_grid(width, cx)
         } else {
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    Label::new(section.description())
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground),
-                )
-                .child(
-                    Label::new("Nothing to configure yet.")
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground),
-                )
-                .into_any_element()
+            self.settings_form(section, cx)
         };
 
         let header =
@@ -1862,6 +1940,135 @@ impl BedubApp {
                     ),
             )
             .into_any_element()
+    }
+
+    fn settings_form(&self, section: SettingsSection, cx: &mut Context<Self>) -> AnyElement {
+        let rows = match section {
+            SettingsSection::General => vec![self.default_sort_row(cx)],
+            SettingsSection::Editor => vec![self.auto_save_row(cx)],
+            SettingsSection::Downloads => vec![self.resume_downloads_row(cx)],
+            SettingsSection::Advanced => vec![self.data_folder_row(cx)],
+            SettingsSection::Models => Vec::new(),
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(
+                Label::new(section.description())
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .p_4()
+                    .rounded(cx.theme().radius)
+                    .bg(cx.theme().muted)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .child(Form::horizontal().label_width(px(360.)).children(rows)),
+            )
+            .into_any_element()
+    }
+
+    fn default_sort_row(&self, cx: &mut Context<Self>) -> Field {
+        let app = cx.entity();
+        let current = self.settings.sort;
+        let button = |id: &'static str, label: &'static str, sort: Sort| {
+            let app = app.clone();
+            Button::new(id)
+                .label(label)
+                .ghost()
+                .selected(current == sort)
+                .on_click(move |_, _, cx| {
+                    app.update(cx, |this, cx| this.set_default_sort(sort, cx));
+                })
+        };
+
+        setting_row(
+            "Default sort",
+            "The order the Project Browser opens in.",
+            ButtonGroup::new("settings-sort")
+                .bg(cx.theme().muted)
+                .rounded(cx.theme().radius)
+                .child(button(
+                    "settings-sort-modified",
+                    "Last modified",
+                    Sort::Modified,
+                ))
+                .child(button("settings-sort-name", "Name A\u{2013}Z", Sort::Name))
+                .into_any_element(),
+        )
+    }
+
+    fn auto_save_row(&self, cx: &mut Context<Self>) -> Field {
+        let app = cx.entity();
+        let checked = self.settings.auto_save;
+        setting_row(
+            "Auto-save",
+            "Save after typing pauses. Closing, navigation and exit always save.",
+            Switch::new("settings-auto-save")
+                .checked(checked)
+                .on_click(move |checked, _, cx| {
+                    let checked = *checked;
+                    app.update(cx, |this, cx| this.set_auto_save(checked, cx));
+                })
+                .into_any_element(),
+        )
+    }
+
+    fn resume_downloads_row(&self, cx: &mut Context<Self>) -> Field {
+        let app = cx.entity();
+        let checked = self.settings.resume_downloads;
+        setting_row(
+            "Resume at startup",
+            "Continue partial Model downloads when Bedub opens.",
+            Switch::new("settings-resume-downloads")
+                .checked(checked)
+                .on_click(move |checked, _, cx| {
+                    let checked = *checked;
+                    app.update(cx, |this, cx| this.set_resume_downloads(checked, cx));
+                })
+                .into_any_element(),
+        )
+    }
+
+    fn data_folder_row(&self, cx: &mut Context<Self>) -> Field {
+        setting_row(
+            "Data folder",
+            "Projects, Models, logs and finished audio live here.",
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .w_full()
+                .child(
+                    div().flex_1().min_w(px(0.)).child(
+                        Label::new(app_data_dir().display().to_string())
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .whitespace_nowrap()
+                            .overflow_hidden(),
+                    ),
+                )
+                .child(
+                    Button::new("settings-open-data")
+                        .label("Open folder")
+                        .on_click(|_, _, _| {
+                            if let Err(error) = logging::open_folder(&app_data_dir()) {
+                                LogEntry::new(
+                                    LogLevel::Warn,
+                                    LogSource::App,
+                                    format!("Could not open the data folder: {error}"),
+                                )
+                                .write();
+                            }
+                        }),
+                )
+                .into_any_element(),
+        )
     }
 
     fn settings_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -3268,7 +3475,7 @@ mod tests {
         downloads::{self, Download, DownloadState, Downloads},
         logging::{Entry as LogEntry, Level as LogLevel, Source as LogSource, FILE_NAME},
         models::{self, Model},
-        project::{now_millis, Project, Store},
+        project::{app_data_dir, now_millis, Project, Sort, Store},
         synthesis::{CancelToken, JobState, Runner, Synthesis, SHARED_SENTENCE},
     };
     use gpui_kit::base::input::InputContextMenuCapabilities;
@@ -4342,8 +4549,8 @@ mod tests {
                 );
             }
             assert!(
-                drawn(window, "Nothing to configure yet."),
-                "General shows the placeholder"
+                window.try_find("settings-sort-modified").is_some(),
+                "General shows its form"
             );
             assert!(
                 window.try_find("download-0").is_none(),
@@ -4398,6 +4605,65 @@ mod tests {
             );
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn settings_forms_persist_every_change(cx: &mut TestAppContext) {
+        let (window, app) = open_bedub(cx);
+        let dir = std::env::temp_dir().join(format!("bedub-settings-form-{}", now_millis()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        app.update(cx, |app, _| app.settings_path = path.clone());
+        open_settings_from_the_file_menu(cx, window, &app).await;
+
+        // General: choosing a default sort writes it and reorders the Browser.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("settings-sort-modified").is_some(),
+                "the form shows the current default"
+            );
+            window.click("settings-sort-name", cx);
+        })
+        .unwrap();
+        assert_eq!(cx.read(|cx| app.read(cx).settings.sort), Sort::Name);
+        assert_eq!(cx.read(|cx| app.read(cx).sort), Sort::Name);
+        assert_eq!(crate::settings::load(&path).sort, Sort::Name);
+
+        // Editor: the auto-save switch persists.
+        select_settings_section(cx, window, SettingsSection::Editor);
+        cx.update_window(window, |_, window, cx| {
+            window.click("settings-auto-save", cx);
+        })
+        .unwrap();
+        assert!(!cx.read(|cx| app.read(cx).settings.auto_save));
+        assert!(!crate::settings::load(&path).auto_save);
+
+        // Downloads: resume at startup persists.
+        select_settings_section(cx, window, SettingsSection::Downloads);
+        cx.update_window(window, |_, window, cx| {
+            window.click("settings-resume-downloads", cx);
+        })
+        .unwrap();
+        assert!(cx.read(|cx| app.read(cx).settings.resume_downloads));
+        assert!(crate::settings::load(&path).resume_downloads);
+
+        // Advanced: the data folder and its action.
+        select_settings_section(cx, window, SettingsSection::Advanced);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                drawn(window, &app_data_dir().display().to_string()),
+                "the form names the data folder"
+            );
+            assert!(
+                window.try_find("settings-open-data").is_some(),
+                "the folder can be opened"
+            );
+        })
+        .unwrap();
+
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[gpui_kit::test]
@@ -5744,9 +6010,16 @@ mod tests {
                 engine.lock().unwrap().is_empty(),
                 "opening the dialog does not generate"
             );
+            assert_eq!(
+                window
+                    .try_find("test-voice-play")
+                    .and_then(|button| button.disabled()),
+                Some(true),
+                "the player is visible but inactive before a take"
+            );
             assert!(
-                window.try_find("test-voice-play").is_none(),
-                "the player appears only once there is a take"
+                !drawn(window, "Generate to hear this voice."),
+                "the idle state has no status copy"
             );
             assert_ne!(
                 window
@@ -5807,14 +6080,22 @@ mod tests {
             fs::read_dir(&dir).is_ok_and(|mut entries| entries.next().is_some())
         })
         .await;
-        cx.wait_for(window, UI_TIMEOUT, |window, _| {
-            window.try_find("test-voice-play").is_some()
-        })
-        .await;
+        cx.wait_for(window, UI_TIMEOUT, |window, _| drawn(window, "Done"))
+            .await;
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             assert!(drawn(window, "Done"), "the status reports success");
+            let (label_top, label_left) = text_origin(window, "Text");
+            let (status_top, status_left) = text_origin(window, "Done");
+            assert!(
+                status_left > label_left,
+                "the status sits to the right of the Text label"
+            );
+            assert!(
+                (label_top - status_top).abs() < 2.0,
+                "the status shares the label's row"
+            );
             assert!(
                 window.try_find("test-voice-open-file").is_some(),
                 "the saved take can be opened outside the app"
@@ -5903,8 +6184,11 @@ mod tests {
                 fs::read_dir(&dir).is_ok_and(|mut entries| entries.next().is_some()),
                 "the take is written to disk"
             );
-            assert!(
-                window.try_find("test-voice-play").is_some(),
+            assert_ne!(
+                window
+                    .try_find("test-voice-play")
+                    .and_then(|button| button.disabled()),
+                Some(true),
                 "the take is playable"
             );
         })
@@ -6075,10 +6359,8 @@ mod tests {
             window.click("test-voice-generate", cx);
         })
         .unwrap();
-        cx.wait_for(window, UI_TIMEOUT, |window, _| {
-            window.try_find("test-voice-play").is_some()
-        })
-        .await;
+        cx.wait_for(window, UI_TIMEOUT, |window, _| drawn(window, "Done"))
+            .await;
 
         synth_gate.pause();
         cx.update_window(window, |_, window, cx| {
@@ -6159,16 +6441,17 @@ mod tests {
             window.click("test-voice-generate", cx);
         })
         .unwrap();
-        cx.wait_for(window, UI_TIMEOUT, |window, _| {
-            window.try_find("test-voice-play").is_some()
-        })
-        .await;
+        cx.wait_for(window, UI_TIMEOUT, |window, _| drawn(window, "Done"))
+            .await;
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
-            assert!(
-                window.try_find("test-voice-play").is_some(),
-                "Done shows the play button"
+            assert_ne!(
+                window
+                    .try_find("test-voice-play")
+                    .and_then(|button| button.disabled()),
+                Some(true),
+                "Done enables the play button"
             );
             assert!(
                 window.try_find_by_label("Playback position").is_some(),
