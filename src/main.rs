@@ -12,6 +12,7 @@ mod script;
 mod synthesis;
 #[cfg(test)]
 mod test_fixtures;
+mod test_voice;
 mod theme;
 mod wav;
 
@@ -40,6 +41,9 @@ fn main() {
                     .as_slice()
                     .into(),
                 include_bytes!("../assets/fonts/geist/GeistMono[wght].ttf")
+                    .as_slice()
+                    .into(),
+                include_bytes!("../assets/fonts/noto-sans-sinhala/NotoSansSinhala[wdth,wght].ttf")
                     .as_slice()
                     .into(),
             ];

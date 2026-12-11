@@ -28,14 +28,15 @@ log-mel spectrogram comparison plus listening. Exported files' sizes and SHA-256
 in the catalogue.
 
 The romanizer is ported to Rust and tested against the Python implementation. The engine is
-one dedicated worker thread owning at most one session, with jobs queued one at a time and
-cancellation only between jobs; switching Voice reloads the session. Synthesis requires
-DirectML; there is no CPU path in the product, and availability is probed at startup.
+one dedicated worker thread owning at most one session, with jobs queued one at a time;
+switching Voice reloads the session. Cancellation interrupts an in-flight load or inference
+where the runtime supports it (see `0004`). Synthesis requires DirectML; there is no CPU
+path in the product, and availability is probed at startup.
 
-The first consumer is Test voice in the Models section: it synthesises one fixed Sinhala
-sentence, writes a 16-bit PCM WAV at the model's sample rate under app data, and opens it
-with the default audio app. Failures surface in a "Synthesis failed" dialog and are logged
-under a Synthesis source.
+The first consumer is Test voice in the Models section: it synthesises arbitrary Sinhala
+text, writes a 16-bit PCM WAV at the model's sample rate under app data, and plays it in the
+app (see `0004`). Failures surface inline in the Test voice dialog and are logged under a
+Synthesis source.
 
 ## Considered Options
 
