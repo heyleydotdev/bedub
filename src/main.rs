@@ -9,9 +9,11 @@ mod onnx;
 mod project;
 mod romanizer;
 mod script;
+mod settings;
 mod synthesis;
 #[cfg(test)]
 mod test_fixtures;
+mod test_voice;
 mod theme;
 mod wav;
 
@@ -42,6 +44,9 @@ fn main() {
                 include_bytes!("../assets/fonts/geist/GeistMono[wght].ttf")
                     .as_slice()
                     .into(),
+                include_bytes!("../assets/fonts/noto-sans-sinhala/NotoSansSinhala[wdth,wght].ttf")
+                    .as_slice()
+                    .into(),
             ];
             cx.text_system()
                 .add_fonts(fonts)
@@ -61,7 +66,11 @@ fn main() {
                     ..TitleBar::window_options()
                 },
                 cx,
-                |window, cx| cx.new(|cx| BedubApp::new(window, cx)),
+                |window, cx| {
+                    let app = cx.new(|cx| BedubApp::new(window, cx));
+                    app.update(cx, |app, cx| app.start(cx));
+                    app
+                },
             )
             .expect("Failed to open window");
             cx.activate(true);

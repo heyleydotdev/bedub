@@ -65,14 +65,17 @@ Font family: `Geist`, set once in `src/main.rs`. Base size: `theme.font_size = 1
 `text_base` is 15px and `text_sm` 13.125px. `text_sm` is the smallest size except the
 Download status line below.
 
+`Noto Sans Sinhala` is loaded alongside Geist and used only where the user types or reads
+Sinhala speech text: the Test voice field. Geist has no Sinhala glyphs.
+
 Weights live in `src/app.rs`: `HEADING_WEIGHT = 530`, `BODY_WEIGHT = 440`. Never use 700.
 
 `Geist Mono` is loaded alongside Geist for the Download queue's progress percentage, so its
 digits stay tabular as they tick, for the cause text in the code box of the failed-download
-and Synthesis failed dialogs, and for the Logs page's datetime column, so its digits stay
-aligned row to row. Those are the only places Geist Mono may be used; every other label,
-including the byte readout beside the percentage and prose in the Models section, stays
-Geist.
+dialog and the Test voice failure box, for the Test voice player's elapsed and total times,
+and for the Logs page's datetime column, so its digits stay aligned row to row. Those are
+the only places Geist Mono may be used; every other label, including the byte readout beside
+the percentage and prose in the Models section, stays Geist.
 
 ### Heading Base
 
@@ -151,6 +154,10 @@ A `.primary()` button paints from the `button_primary` tokens, not from `primary
   the end edge.
 - A form dialog focuses its first field on open; the Edit Project Name is selected so
   typing replaces it.
+- A dialog reports its own failure inline; it never stacks another modal on itself.
+- While a dialog is running work it owns, every dismiss path (Escape, backdrop, header X)
+  is disabled. A `Cancel` action stays in the footer until the work stops; the dialog
+  unlocks only once the worker confirms.
 
 ## Reference
 

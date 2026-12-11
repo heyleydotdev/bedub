@@ -64,8 +64,12 @@ Running a Voice's Model over text to produce audio. Works offline once the Model
 _Avoid_: Inference, generation, render, run the model
 
 **Test voice**:
-The Models section action that synthesises one fixed sentence with a downloaded Model and opens the resulting audio, proving the Model runs.
+The Models section action that opens a dialog for synthesising arbitrary Sinhala text with a downloaded Model and playing the result in the dialog, proving the Model runs.
 _Avoid_: Preview, sample, test run
+
+**Take**:
+One finished Test voice generation: the audio the dialog's player holds. The dialog keeps only the latest Take; earlier WAVs remain on disk.
+_Avoid_: Result, render, job
 
 **Settings page**:
 The screen holding the app's settings, opened from File > Settings: a sidebar of Settings
@@ -98,7 +102,7 @@ The cause a failed Model download reports in a dialog opened from its card.
 _Avoid_: Log, failure page
 
 **Synthesis error**:
-The cause a failed Synthesis reports in a dialog opened from its Model card.
+The cause a failed Synthesis reports inline in the Test voice dialog.
 _Avoid_: Log, failure page
 
 **Cancel**:

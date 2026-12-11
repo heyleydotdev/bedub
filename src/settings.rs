@@ -1,0 +1,139 @@
+//! App-wide settings, stored beside the Project index under the app-data folder.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    logging::{Entry, Level, Source},
+    project::{self, Sort},
+};
+
+/// The settings the Settings page edits. Missing keys read as defaults, so an
+/// older file keeps working after a new setting appears.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// The Project Browser's order on launch; its own sort control is session-only.
+    pub sort: Sort,
+    /// Write the Script after typing pauses; explicit saves always run.
+    pub auto_save: bool,
+    /// Resume partial Model downloads found when the app starts.
+    pub resume_downloads: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            sort: Sort::Modified,
+            auto_save: true,
+            resume_downloads: false,
+        }
+    }
+}
+
+/// Where the settings file lives; tests get a throwaway path so they never read
+/// the developer's real settings.
+pub fn path() -> PathBuf {
+    #[cfg(test)]
+    {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        std::env::temp_dir().join(format!(
+            "bedub-test-settings-{}-{}.json",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
+    #[cfg(not(test))]
+    {
+        project::app_data_dir().join("settings.json")
+    }
+}
+
+/// Reads the file, or the defaults when it is missing or unreadable.
+pub fn load(path: &Path) -> Settings {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Settings::default(),
+        Err(error) => return warn_and_default(format!("Could not read settings: {error}")),
+    };
+    match serde_json::from_str(&text) {
+        Ok(settings) => settings,
+        Err(error) => warn_and_default(format!("Could not read settings: {error}")),
+    }
+}
+
+/// Writes the whole file, creating its folder; an error leaves the caller's value in memory.
+pub fn save(settings: &Settings, path: &Path) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(settings).map_err(|error| error.to_string())?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    fs::write(path, json).map_err(|error| error.to_string())
+}
+
+fn warn_and_default(message: String) -> Settings {
+    Entry::new(Level::Warn, Source::App, message).write();
+    Settings::default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "bedub-settings-unit-{label}-{}",
+            project::now_millis()
+        ))
+    }
+
+    #[test]
+    fn defaults_when_the_file_is_missing() {
+        assert_eq!(load(&temp("missing")), Settings::default());
+    }
+
+    #[test]
+    fn round_trips_every_field() {
+        let path = temp("round-trip");
+        let settings = Settings {
+            sort: Sort::Name,
+            auto_save: false,
+            resume_downloads: true,
+        };
+        save(&settings, &path).unwrap();
+        assert_eq!(load(&path), settings);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_corrupt_file_falls_back_to_defaults() {
+        let path = temp("corrupt");
+        fs::write(&path, "{not json").unwrap();
+        assert_eq!(load(&path), Settings::default());
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_failed_write_reports_an_error() {
+        let parent = temp("write-blocked");
+        fs::write(&parent, "not a folder").unwrap();
+        assert!(save(&Settings::default(), &parent.join("settings.json")).is_err());
+        let _ = fs::remove_file(parent);
+    }
+
+    #[test]
+    fn missing_keys_keep_their_defaults() {
+        let path = temp("partial");
+        fs::write(&path, r#"{"auto_save":false}"#).unwrap();
+        let settings = load(&path);
+        assert!(!settings.auto_save);
+        assert_eq!(settings.sort, Sort::Modified);
+        assert!(!settings.resume_downloads);
+        let _ = fs::remove_file(path);
+    }
+}

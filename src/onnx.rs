@@ -3,17 +3,21 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
 };
 
 use ort::{
     environment::Environment,
     ep,
-    session::{builder::SessionBuilder, Session},
+    session::{builder::SessionBuilder, RunOptions, Session},
     value::Tensor,
 };
 
-use crate::{model_config::ModelConfig, models::Model, synthesis::Runner};
+use crate::{
+    model_config::ModelConfig,
+    models::Model,
+    synthesis::{CancelToken, Runner},
+};
 
 /// A tiny identity graph that proves DirectML can create a session.
 const PROBE_GRAPH: &[u8] = include_bytes!("../tests/fixtures/synthesis/probe.onnx");
@@ -80,18 +84,23 @@ impl OrtRunner {
 }
 
 impl Runner for OrtRunner {
-    fn load(&mut self, model: &'static Model, dir: &Path) -> Result<(), String> {
+    fn load(
+        &mut self,
+        model: &'static Model,
+        dir: &Path,
+        cancel: &CancelToken,
+    ) -> Result<(), String> {
         let (graph, config) = resolve(model, dir)?;
         probe().clone()?;
         // A Voice switch drops the old session before the new one can fail.
         self.unload();
         let config = ModelConfig::from_json(&config)?;
-        let session = load_session(&graph)?;
+        let session = load_session(&graph, cancel)?;
         self.session = Some(Loaded { session, config });
         Ok(())
     }
 
-    fn synthesize(&mut self, text: &str) -> Result<Vec<u8>, String> {
+    fn synthesize(&mut self, text: &str, cancel: &CancelToken) -> Result<Vec<u8>, String> {
         let Some(loaded) = self.session.as_mut() else {
             return Err("Synthesis failed: no model is loaded".to_owned());
         };
@@ -117,17 +126,31 @@ impl Runner for OrtRunner {
             .collect();
         let ids: Vec<i64> = tokens.into_iter().map(i64::from).collect();
 
+        let run_options = Arc::new(RunOptions::new().map_err(synthesis_failure)?);
+        {
+            let options = Arc::clone(&run_options);
+            cancel.install_interrupt(move || {
+                let _ = options.terminate();
+            });
+        }
+        if cancel.is_cancelled() {
+            return Err("Synthesis cancelled".to_owned());
+        }
+
         let outputs = loaded
             .session
-            .run(ort::inputs![
-                "x" => Tensor::from_array(([1usize, text_len], ids)).map_err(synthesis_failure)?,
-                "x_lengths" => Tensor::from_array(([1usize], vec![text_len as i64])).map_err(synthesis_failure)?,
-                "sdp_noise" => Tensor::from_array(([1usize, SDP_NOISE_CHANNELS, text_len], sdp_noise)).map_err(synthesis_failure)?,
-                "z_noise" => Tensor::from_array(([1usize, Z_NOISE_CHANNELS, z_frames], z_noise)).map_err(synthesis_failure)?,
-                "noise_scale" => Tensor::from_array(((), vec![noise_scale])).map_err(synthesis_failure)?,
-                "noise_scale_dp" => Tensor::from_array(((), vec![noise_scale_dp])).map_err(synthesis_failure)?,
-                "length_scale" => Tensor::from_array(((), vec![length_scale])).map_err(synthesis_failure)?,
-            ])
+            .run_with_options(
+                ort::inputs![
+                    "x" => Tensor::from_array(([1usize, text_len], ids)).map_err(synthesis_failure)?,
+                    "x_lengths" => Tensor::from_array(([1usize], vec![text_len as i64])).map_err(synthesis_failure)?,
+                    "sdp_noise" => Tensor::from_array(([1usize, SDP_NOISE_CHANNELS, text_len], sdp_noise)).map_err(synthesis_failure)?,
+                    "z_noise" => Tensor::from_array(([1usize, Z_NOISE_CHANNELS, z_frames], z_noise)).map_err(synthesis_failure)?,
+                    "noise_scale" => Tensor::from_array(((), vec![noise_scale])).map_err(synthesis_failure)?,
+                    "noise_scale_dp" => Tensor::from_array(((), vec![noise_scale_dp])).map_err(synthesis_failure)?,
+                    "length_scale" => Tensor::from_array(((), vec![length_scale])).map_err(synthesis_failure)?,
+                ],
+                run_options.as_ref(),
+            )
             .map_err(synthesis_failure)?;
 
         let (shape, samples) = outputs["wav"]
@@ -198,8 +221,15 @@ fn directml_builder() -> Result<SessionBuilder, String> {
         .map_err(|error| directml_cause(&error))
 }
 
-fn load_session(graph: &Path) -> Result<Session, String> {
+fn load_session(graph: &Path, cancel: &CancelToken) -> Result<Session, String> {
     let mut builder = directml_builder()?;
+    let canceler = builder.canceler();
+    cancel.install_interrupt(move || {
+        let _ = canceler.cancel();
+    });
+    if cancel.is_cancelled() {
+        return Err("Model load cancelled".to_owned());
+    }
     builder
         .commit_from_file(graph)
         .map_err(|error| format!("Could not load {}: {error}", graph.display()))
@@ -280,7 +310,9 @@ mod tests {
         let config = include_str!("../tests/fixtures/text_frontend/Sanjaya_config.json");
 
         place(&dir, "Probe_config.json", config.as_bytes());
-        let cause = OrtRunner::new().load(&PROBE_MODEL, &dir).unwrap_err();
+        let cause = OrtRunner::new()
+            .load(&PROBE_MODEL, &dir, &CancelToken::idle())
+            .unwrap_err();
         assert!(cause.contains("Probe_100000.onnx"), "{cause}");
 
         place(
@@ -289,7 +321,9 @@ mod tests {
             include_bytes!("../tests/fixtures/synthesis/probe.onnx"),
         );
         fs::remove_file(dir.join("Probe_config.json")).unwrap();
-        let cause = OrtRunner::new().load(&PROBE_MODEL, &dir).unwrap_err();
+        let cause = OrtRunner::new()
+            .load(&PROBE_MODEL, &dir, &CancelToken::idle())
+            .unwrap_err();
         assert!(cause.contains("Probe_config.json"), "{cause}");
     }
 
@@ -307,7 +341,7 @@ mod tests {
             include_str!("../tests/fixtures/text_frontend/Sanjaya_config.json").as_bytes(),
         );
 
-        match OrtRunner::new().load(&PROBE_MODEL, &dir) {
+        match OrtRunner::new().load(&PROBE_MODEL, &dir, &CancelToken::idle()) {
             // A developer machine with a usable DirectML device loads the probe graph.
             Ok(()) => {}
             Err(cause) => assert!(cause.contains("DirectML"), "{cause}"),
@@ -336,7 +370,9 @@ mod tests {
 
     #[test]
     fn synthesising_without_a_loaded_model_reports_a_readable_cause() {
-        let cause = OrtRunner::new().synthesize(SHARED_SENTENCE).unwrap_err();
+        let cause = OrtRunner::new()
+            .synthesize(SHARED_SENTENCE, &CancelToken::idle())
+            .unwrap_err();
 
         assert!(cause.starts_with("Synthesis failed:"), "{cause}");
     }
@@ -363,7 +399,7 @@ mod tests {
     #[ignore = "needs a DirectML GPU and the exported Sanjaya session"]
     fn loads_sanjayas_published_session_on_a_developer_gpu() {
         OrtRunner::new()
-            .load(SANJAYA, &sanjaya_cache())
+            .load(SANJAYA, &sanjaya_cache(), &CancelToken::idle())
             .expect("Sanjaya's session loads on DirectML");
     }
 
@@ -372,11 +408,11 @@ mod tests {
     fn synthesises_the_shared_sentence_into_a_wav_on_a_developer_gpu() {
         let mut runner = OrtRunner::new();
         runner
-            .load(SANJAYA, &sanjaya_cache())
+            .load(SANJAYA, &sanjaya_cache(), &CancelToken::idle())
             .expect("Sanjaya's session loads on DirectML");
 
         let wav = runner
-            .synthesize(SHARED_SENTENCE)
+            .synthesize(SHARED_SENTENCE, &CancelToken::idle())
             .expect("Sanjaya synthesises the shared sentence");
 
         assert_eq!(&wav[0..4], b"RIFF", "the result is a WAV");

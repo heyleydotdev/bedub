@@ -8,7 +8,10 @@ use std::{
     collections::VecDeque,
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex, MutexGuard},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Condvar, Mutex, MutexGuard,
+    },
     thread::{self, JoinHandle},
 };
 
@@ -18,21 +21,89 @@ use crate::{
     project,
 };
 
-/// The one sentence Test voice submits; it exercises vowel signs, a comma and a question mark.
+/// The sentence the Test voice dialog starts with; it exercises vowel signs, a comma
+/// and a question mark.
 pub const SHARED_SENTENCE: &str = "ආයුබෝවන්, ඔබට කොහොමද?";
 
 /// The Synthesis worker drives this; `onnx.rs` is the real implementation and tests
 /// supply fakes.
 pub trait Runner: Send {
     /// Loads `model`'s files from `dir`, replacing any resident session.
-    fn load(&mut self, model: &'static Model, dir: &Path) -> Result<(), String>;
+    ///
+    /// Implementations install a [`CancelToken`] interrupt around any blocking native
+    /// call so Cancel can stop the load.
+    fn load(
+        &mut self,
+        model: &'static Model,
+        dir: &Path,
+        cancel: &CancelToken,
+    ) -> Result<(), String>;
     /// Synthesises `text` with the resident session; returns WAV bytes.
-    fn synthesize(&mut self, text: &str) -> Result<Vec<u8>, String>;
+    ///
+    /// Implementations install a [`CancelToken`] interrupt around the native run and
+    /// must treat a cancelled run as an error; the worker turns it into `Cancelled`.
+    fn synthesize(&mut self, text: &str, cancel: &CancelToken) -> Result<Vec<u8>, String>;
     /// Releases the resident session.
     fn unload(&mut self);
     /// Why this machine cannot run Models, if it cannot; `None` means ready.
     fn unavailable_reason(&self) -> Option<String> {
         None
+    }
+}
+
+/// A handle the UI uses to stop a job the worker currently owns.
+///
+/// The token also carries the native interrupt the runner installs, so cancelling is
+/// not just a flag the worker checks between stages: an in-flight load or inference
+/// is terminated where the runtime supports it.
+type Interrupt = Box<dyn Fn() + Send + 'static>;
+
+#[derive(Clone)]
+pub struct CancelToken {
+    cancelled: Arc<AtomicBool>,
+    interrupt: Arc<Mutex<Option<Interrupt>>>,
+}
+
+impl CancelToken {
+    fn new() -> Self {
+        Self {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            interrupt: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Whether Cancel was pressed.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// Installs the call that interrupts the current blocking native operation.
+    ///
+    /// Each stage replaces the previous interrupt; the worker creates one token per
+    /// job, so no stale interrupt survives into the next job.
+    pub fn install_interrupt(&self, interrupt: impl Fn() + Send + 'static) {
+        *self
+            .interrupt
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(Box::new(interrupt));
+    }
+
+    /// A token that is not cancelled and carries no interrupt.
+    #[cfg(test)]
+    pub fn idle() -> Self {
+        Self::new()
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        let interrupt = self
+            .interrupt
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(interrupt) = interrupt {
+            interrupt();
+        }
     }
 }
 
@@ -44,8 +115,12 @@ pub enum JobState {
     Idle,
     /// Waiting behind an earlier job.
     Queued,
+    /// The worker is booting the Model's session.
+    Loading,
     /// The worker is synthesising it now.
     Running,
+    /// Cancel was pressed; the worker is stopping the load or run.
+    Cancelling,
 }
 
 /// What the UI renders for one Model's Synthesis.
@@ -57,12 +132,24 @@ pub struct Snapshot {
     pub error: Option<String>,
 }
 
+/// How a finished job ended.
+#[derive(Clone, Debug)]
+pub enum Outcome {
+    /// The WAV bytes on success.
+    Audio(Vec<u8>),
+    /// The short cause on failure.
+    Failed(String),
+    /// Cancel stopped the job; no audio was produced.
+    Cancelled,
+}
+
 /// A finished job; `model` indexes the Model catalogue.
+#[derive(Clone, Debug)]
 pub struct Finished {
     /// The catalogue index of the Model that ran.
     pub model: usize,
-    /// The WAV bytes on success, or the short cause on failure.
-    pub result: Result<Vec<u8>, String>,
+    /// What the job produced.
+    pub outcome: Outcome,
 }
 
 /// The queue, snapshots and worker behind the UI's Synthesis handle.
@@ -82,12 +169,20 @@ struct State {
     finished: VecDeque<Finished>,
     /// Models whose session must be unloaded before the next job.
     releases: Vec<usize>,
-    running: Option<usize>,
+    running: Option<Running>,
     /// Why the runner reported it cannot run Models, set once at worker startup.
     unavailable: Option<String>,
     /// Whether the worker finished its startup probe.
     probed: bool,
     shutdown: bool,
+}
+
+struct Running {
+    model: usize,
+    /// Loading until the session is ready, then Running; Cancelling while the stop
+    /// is in flight is derived from the token.
+    stage: JobState,
+    cancel: CancelToken,
 }
 
 struct Job {
@@ -163,14 +258,26 @@ impl Synthesis {
         self.shared.ready.notify_one();
     }
 
-    /// Drops `model`'s queued jobs; a running job always finishes.
-    #[allow(dead_code)] // #100's Test voice UI cancels jobs.
+    /// Stops `model`'s queued jobs and, if one is running, cancels it.
+    ///
+    /// A running job reports `JobState::Cancelling` until the worker confirms the
+    /// native load or run has stopped; then it publishes `Outcome::Cancelled`.
     pub fn cancel(&self, model: usize) {
         let Some(snapshot) = self.model_index(model) else {
             return;
         };
+        let cancel = {
+            let mut state = lock(&self.shared);
+            state.jobs.retain(|job| job.model != snapshot);
+            state
+                .running
+                .as_ref()
+                .and_then(|running| (running.model == snapshot).then(|| running.cancel.clone()))
+        };
+        if let Some(cancel) = cancel {
+            cancel.cancel();
+        }
         let mut state = lock(&self.shared);
-        state.jobs.retain(|job| job.model != snapshot);
         state.settle(snapshot);
     }
 
@@ -189,7 +296,7 @@ impl Synthesis {
 
     /// Why this machine cannot run Models, if the startup probe found a reason; waits for
     /// the worker's one-time probe.
-    #[allow(dead_code)] // The Test voice UI (#100) shows it.
+    #[allow(dead_code)] // The startup probe tests read it.
     pub fn unavailable_reason(&self) -> Option<String> {
         let mut state = lock(&self.shared);
         while !state.probed {
@@ -219,12 +326,17 @@ impl Synthesis {
 
 impl Drop for Synthesis {
     fn drop(&mut self) {
-        // shortcut: Exit waits for a running job (and the startup probe) to finish, because
-        // the resident session must unload; revisit if exit ever stalls.
-        {
+        // shortcut: Exit cancels a running job and still waits for the native call to
+        // stop and the resident session to unload; revisit if exit ever stalls.
+        let cancel = {
             let mut state = lock(&self.shared);
             state.shutdown = true;
+            let cancel = state.running.as_ref().map(|running| running.cancel.clone());
             self.shared.ready.notify_all();
+            cancel
+        };
+        if let Some(cancel) = cancel {
+            cancel.cancel();
         }
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
@@ -235,12 +347,16 @@ impl Drop for Synthesis {
 impl State {
     /// Derives a Model's state from what is queued and running.
     fn settle(&mut self, model: usize) {
-        self.snapshots[model].state = if self.running == Some(model) {
-            JobState::Running
-        } else if self.jobs.iter().any(|job| job.model == model) {
-            JobState::Queued
-        } else {
-            JobState::Idle
+        self.snapshots[model].state = match self.running.as_ref() {
+            Some(running) if running.model == model => {
+                if running.cancel.is_cancelled() {
+                    JobState::Cancelling
+                } else {
+                    running.stage
+                }
+            }
+            _ if self.jobs.iter().any(|job| job.model == model) => JobState::Queued,
+            _ => JobState::Idle,
         };
     }
 }
@@ -293,9 +409,19 @@ fn work(shared: &Shared, runner: &mut dyn Runner, root: &Path, log: &LogSink) {
                 continue;
             }
             if let Some(job) = state.jobs.pop_front() {
-                state.running = Some(job.model);
+                let stage = if resident == Some(job.model) {
+                    JobState::Running
+                } else {
+                    JobState::Loading
+                };
+                let cancel = CancelToken::new();
+                state.running = Some(Running {
+                    model: job.model,
+                    stage,
+                    cancel: cancel.clone(),
+                });
                 state.settle(job.model);
-                break Some(job);
+                break Some((job, cancel));
             }
             state = shared
                 .ready
@@ -304,7 +430,7 @@ fn work(shared: &Shared, runner: &mut dyn Runner, root: &Path, log: &LogSink) {
         };
         drop(state);
 
-        let Some(job) = job else {
+        let Some((job, cancel)) = job else {
             // Shutting down: release the session before the thread ends.
             if resident.take().is_some() {
                 runner.unload();
@@ -312,19 +438,26 @@ fn work(shared: &Shared, runner: &mut dyn Runner, root: &Path, log: &LogSink) {
             return;
         };
 
-        let result = run_job(runner, &mut resident, root, &job);
-        if let Err(cause) = &result {
+        let outcome = match run_job(runner, &mut resident, root, &job, &cancel, shared) {
+            _ if cancel.is_cancelled() => Outcome::Cancelled,
+            Ok(bytes) => Outcome::Audio(bytes),
+            Err(cause) => Outcome::Failed(cause),
+        };
+        if let Outcome::Failed(cause) = &outcome {
             log(Entry::new(Level::Error, Source::Synthesis, cause.clone())
                 .model(models::CATALOGUE[job.model].repo));
         }
 
         let mut state = lock(shared);
         state.running = None;
-        state.snapshots[job.model].error = result.as_ref().err().cloned();
+        state.snapshots[job.model].error = match &outcome {
+            Outcome::Failed(cause) => Some(cause.clone()),
+            _ => None,
+        };
         state.settle(job.model);
         state.finished.push_back(Finished {
             model: job.model,
-            result,
+            outcome,
         });
     }
 }
@@ -335,16 +468,30 @@ fn run_job(
     resident: &mut Option<usize>,
     root: &Path,
     job: &Job,
+    cancel: &CancelToken,
+    shared: &Shared,
 ) -> Result<Vec<u8>, String> {
+    if cancel.is_cancelled() {
+        return Err("Cancelled".to_owned());
+    }
     if *resident != Some(job.model) {
         if resident.take().is_some() {
             runner.unload();
         }
         let model = &models::CATALOGUE[job.model];
-        runner.load(model, &root.join(model.repo))?;
+        runner.load(model, &root.join(model.repo), cancel)?;
+        // Cancelled during the load: the runner has no usable session to keep.
+        if cancel.is_cancelled() {
+            return Err("Cancelled".to_owned());
+        }
         *resident = Some(job.model);
+        let mut state = lock(shared);
+        if let Some(running) = state.running.as_mut() {
+            running.stage = JobState::Running;
+        }
+        state.settle(job.model);
     }
-    runner.synthesize(&job.text)
+    runner.synthesize(&job.text, cancel)
 }
 
 fn lock(shared: &Shared) -> MutexGuard<'_, State> {
@@ -415,27 +562,41 @@ mod tests {
     struct Fake {
         recorded: Arc<Mutex<Recorded>>,
         gate: Arc<Gate>,
+        load_gate: Arc<Gate>,
         load_cause: Option<&'static str>,
         synth_cause: Option<&'static str>,
         unavailable: Option<&'static str>,
     }
 
     impl Runner for Fake {
-        fn load(&mut self, model: &'static Model, dir: &Path) -> Result<(), String> {
+        fn load(
+            &mut self,
+            model: &'static Model,
+            dir: &Path,
+            cancel: &CancelToken,
+        ) -> Result<(), String> {
             let mut recorded = self.recorded.lock().unwrap();
             recorded.events.push(format!("load {}", model.repo));
             recorded.dirs.push(dir.to_owned());
+            drop(recorded);
+            self.load_gate.enter();
+            if cancel.is_cancelled() {
+                return Err("cancelled".to_owned());
+            }
             self.load_cause
                 .map_or(Ok(()), |cause| Err(cause.to_owned()))
         }
 
-        fn synthesize(&mut self, text: &str) -> Result<Vec<u8>, String> {
+        fn synthesize(&mut self, text: &str, cancel: &CancelToken) -> Result<Vec<u8>, String> {
             self.recorded
                 .lock()
                 .unwrap()
                 .events
                 .push(format!("synthesize {text}"));
             self.gate.enter();
+            if cancel.is_cancelled() {
+                return Err("cancelled".to_owned());
+            }
             self.synth_cause
                 .map_or(Ok(text.as_bytes().to_vec()), |cause| Err(cause.to_owned()))
         }
@@ -453,18 +614,67 @@ mod tests {
         }
     }
 
-    fn fake_synthesis(label: &str) -> (Synthesis, Arc<Mutex<Recorded>>, Arc<Gate>) {
+    /// A runner whose synthesize installs the Cancel interrupt that opens its gate,
+    /// so dropping the engine can prove it cancels before joining.
+    struct Interruptible {
+        recorded: Arc<Mutex<Recorded>>,
+        gate: Arc<Gate>,
+    }
+
+    impl Runner for Interruptible {
+        fn load(
+            &mut self,
+            model: &'static Model,
+            _dir: &Path,
+            _cancel: &CancelToken,
+        ) -> Result<(), String> {
+            self.recorded
+                .lock()
+                .unwrap()
+                .events
+                .push(format!("load {}", model.repo));
+            Ok(())
+        }
+
+        fn synthesize(&mut self, text: &str, cancel: &CancelToken) -> Result<Vec<u8>, String> {
+            self.recorded
+                .lock()
+                .unwrap()
+                .events
+                .push(format!("synthesize {text}"));
+            let gate = Arc::clone(&self.gate);
+            cancel.install_interrupt(move || gate.resume());
+            self.gate.enter();
+            if cancel.is_cancelled() {
+                Err("cancelled".to_owned())
+            } else {
+                Ok(text.as_bytes().to_vec())
+            }
+        }
+
+        fn unload(&mut self) {
+            self.recorded
+                .lock()
+                .unwrap()
+                .events
+                .push("unload".to_owned());
+        }
+    }
+
+    fn fake_synthesis(label: &str) -> (Synthesis, Arc<Mutex<Recorded>>, Arc<Gate>, Arc<Gate>) {
         let recorded = Arc::new(Mutex::new(Recorded::default()));
         let gate = Arc::new(Gate::default());
+        let load_gate = Arc::new(Gate::default());
         let runner = Box::new(Fake {
             recorded: Arc::clone(&recorded),
             gate: Arc::clone(&gate),
+            load_gate: Arc::clone(&load_gate),
             load_cause: None,
             synth_cause: None,
             unavailable: None,
         });
         let synthesis = Synthesis::with_runner(PathBuf::from(label), runner);
-        (synthesis, recorded, gate)
+        (synthesis, recorded, gate, load_gate)
     }
 
     fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
@@ -494,7 +704,7 @@ mod tests {
 
     #[test]
     fn jobs_run_in_submission_order_on_one_thread() {
-        let (synthesis, recorded, _gate) = fake_synthesis("order");
+        let (synthesis, recorded, _gate, _load_gate) = fake_synthesis("order");
         synthesis.submit(0, "one");
         synthesis.submit(0, "two");
         synthesis.submit(1, "three");
@@ -503,7 +713,10 @@ mod tests {
 
         let results: Vec<_> = finished
             .iter()
-            .map(|finished| (finished.model, finished.result.clone().unwrap()))
+            .map(|finished| match &finished.outcome {
+                Outcome::Audio(bytes) => (finished.model, bytes.clone()),
+                other => panic!("expected audio, got {other:?}"),
+            })
             .collect();
         assert_eq!(
             results,
@@ -528,7 +741,7 @@ mod tests {
 
     #[test]
     fn cancelling_a_queued_job_before_it_starts_never_reaches_the_runner() {
-        let (synthesis, recorded, gate) = fake_synthesis("cancel-queued");
+        let (synthesis, recorded, gate, _load_gate) = fake_synthesis("cancel-queued");
         gate.pause();
         synthesis.submit(0, "running");
         gate.wait_entered();
@@ -551,35 +764,185 @@ mod tests {
     }
 
     #[test]
-    fn cancelling_a_running_job_lets_it_finish_and_drops_the_next_for_that_model() {
-        let (synthesis, recorded, gate) = fake_synthesis("cancel-running");
+    fn cancelling_a_running_job_reports_cancelled_and_drops_its_next_job() {
+        let (synthesis, recorded, gate, _load_gate) = fake_synthesis("cancel-running");
         gate.pause();
         synthesis.submit(0, "running");
         gate.wait_entered();
         synthesis.submit(0, "next");
         synthesis.cancel(0);
+        assert_eq!(
+            synthesis.snapshots()[0].state,
+            JobState::Cancelling,
+            "Cancel is visible while the run is stopping"
+        );
         gate.resume();
 
         let finished = results(&synthesis, 1);
 
         assert_eq!(finished.len(), 1, "only the running job reports");
-        assert_eq!(
-            finished[0].result.as_deref().unwrap(),
-            b"running".as_slice()
-        );
+        assert!(matches!(finished[0].outcome, Outcome::Cancelled));
         assert_eq!(synthesis.snapshots()[0].state, JobState::Idle);
+        assert_eq!(
+            synthesis.snapshots()[0].error,
+            None,
+            "a cancel is not a failure"
+        );
         assert_eq!(
             events(&recorded),
             [
                 "load heyleydotdev/bedub-sinhala-sanjaya",
                 "synthesize running",
-            ]
+            ],
+            "the dropped job never runs"
+        );
+    }
+
+    #[test]
+    fn cancelling_while_the_model_loads_reports_cancelled_without_synthesising() {
+        let (synthesis, recorded, _gate, load_gate) = fake_synthesis("cancel-load");
+        load_gate.pause();
+        synthesis.submit(0, "text");
+        load_gate.wait_entered();
+        assert_eq!(synthesis.snapshots()[0].state, JobState::Loading);
+
+        synthesis.cancel(0);
+        assert_eq!(synthesis.snapshots()[0].state, JobState::Cancelling);
+        load_gate.resume();
+
+        let finished = results(&synthesis, 1);
+
+        assert!(matches!(finished[0].outcome, Outcome::Cancelled));
+        assert_eq!(synthesis.snapshots()[0].state, JobState::Idle);
+        assert!(
+            !events(&recorded)
+                .iter()
+                .any(|event| event.starts_with("synthesize")),
+            "a cancelled load never reaches synthesis"
+        );
+    }
+
+    #[test]
+    fn a_cancel_writes_no_error_log_entry() {
+        let recorded = Arc::new(Mutex::new(Recorded::default()));
+        let gate = Arc::new(Gate::default());
+        gate.pause();
+        let entries = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&entries);
+        let synthesis = Synthesis::with_runner_and_log(
+            PathBuf::from("cancel-log"),
+            Box::new(Fake {
+                recorded,
+                gate: Arc::clone(&gate),
+                load_gate: Arc::new(Gate::default()),
+                load_cause: None,
+                synth_cause: None,
+                unavailable: None,
+            }),
+            move |entry| log.lock().unwrap().push(entry),
+        );
+        synthesis.submit(0, "text");
+        gate.wait_entered();
+        synthesis.cancel(0);
+        gate.resume();
+
+        let finished = results(&synthesis, 1);
+
+        assert!(matches!(finished[0].outcome, Outcome::Cancelled));
+        assert!(
+            entries.lock().unwrap().is_empty(),
+            "a cancel is not a failure and writes no Log entry"
+        );
+    }
+
+    #[test]
+    fn a_cancelled_load_leaves_no_resident_session() {
+        let (synthesis, recorded, _gate, load_gate) = fake_synthesis("cancel-resident-load");
+        load_gate.pause();
+        synthesis.submit(0, "first");
+        load_gate.wait_entered();
+        synthesis.cancel(0);
+        load_gate.resume();
+        let finished = results(&synthesis, 1);
+        assert!(matches!(finished[0].outcome, Outcome::Cancelled));
+
+        synthesis.submit(0, "second");
+        let finished = results(&synthesis, 1);
+
+        assert!(matches!(finished[0].outcome, Outcome::Audio(_)));
+        assert_eq!(
+            events(&recorded)
+                .into_iter()
+                .filter(|event| event.starts_with("load "))
+                .count(),
+            2,
+            "a later job for the same Model loads again"
+        );
+    }
+
+    #[test]
+    fn a_cancelled_run_keeps_the_resident_session() {
+        let (synthesis, recorded, gate, _load_gate) = fake_synthesis("cancel-resident-run");
+        gate.pause();
+        synthesis.submit(0, "warm");
+        gate.wait_entered();
+        gate.resume();
+        results(&synthesis, 1);
+
+        gate.pause();
+        synthesis.submit(0, "running");
+        gate.wait_entered();
+        synthesis.cancel(0);
+        gate.resume();
+        let finished = results(&synthesis, 1);
+        assert!(matches!(finished[0].outcome, Outcome::Cancelled));
+
+        synthesis.submit(0, "after");
+        let finished = results(&synthesis, 1);
+
+        assert!(matches!(finished[0].outcome, Outcome::Audio(_)));
+        assert_eq!(
+            events(&recorded)
+                .into_iter()
+                .filter(|event| event.starts_with("load "))
+                .count(),
+            1,
+            "a cancelled run keeps the resident session"
+        );
+    }
+
+    #[test]
+    fn dropping_the_engine_mid_run_cancels_the_job_before_the_worker_joins() {
+        let recorded = Arc::new(Mutex::new(Recorded::default()));
+        let gate = Arc::new(Gate::default());
+        gate.pause();
+        let synthesis = Synthesis::with_runner(
+            PathBuf::from("drop-running"),
+            Box::new(Interruptible {
+                recorded: Arc::clone(&recorded),
+                gate: Arc::clone(&gate),
+            }),
+        );
+        synthesis.submit(0, "running");
+        gate.wait_entered();
+
+        let dropped = thread::spawn(move || drop(synthesis));
+        dropped.join().expect("the worker joins after cancellation");
+
+        assert_eq!(
+            events(&recorded),
+            [
+                "load heyleydotdev/bedub-sinhala-sanjaya",
+                "synthesize running",
+                "unload",
+            ],
+            "the interrupt releases the run and the worker unloads before returning"
         );
     }
 
     #[test]
     fn a_resident_model_is_reused_and_another_unloads_it_first() {
-        let (synthesis, recorded, _gate) = fake_synthesis("session");
+        let (synthesis, recorded, _gate, _load_gate) = fake_synthesis("session");
         synthesis.submit(0, "a");
         results(&synthesis, 1);
         synthesis.submit(0, "b");
@@ -612,7 +975,7 @@ mod tests {
 
     #[test]
     fn release_unloads_the_resident_model() {
-        let (synthesis, recorded, _gate) = fake_synthesis("release");
+        let (synthesis, recorded, _gate, _load_gate) = fake_synthesis("release");
         synthesis.submit(0, "a");
         results(&synthesis, 1);
 
@@ -626,7 +989,7 @@ mod tests {
 
     #[test]
     fn release_drops_queued_jobs_before_they_reach_the_runner() {
-        let (synthesis, recorded, gate) = fake_synthesis("release-queued");
+        let (synthesis, recorded, gate, _load_gate) = fake_synthesis("release-queued");
         gate.pause();
         synthesis.submit(0, "resident");
         gate.wait_entered();
@@ -659,6 +1022,7 @@ mod tests {
         let runner = Box::new(Fake {
             recorded: Arc::new(Mutex::new(Recorded::default())),
             gate: Arc::new(Gate::default()),
+            load_gate: Arc::new(Gate::default()),
             load_cause: None,
             synth_cause: None,
             unavailable,
@@ -697,7 +1061,7 @@ mod tests {
 
     #[test]
     fn dropping_the_engine_unloads_the_resident_model() {
-        let (synthesis, recorded, _gate) = fake_synthesis("drop");
+        let (synthesis, recorded, _gate, _load_gate) = fake_synthesis("drop");
         synthesis.submit(0, "a");
         results(&synthesis, 1);
 
@@ -722,6 +1086,7 @@ mod tests {
             let runner = Box::new(Fake {
                 recorded,
                 gate: Arc::new(Gate::default()),
+                load_gate: Arc::new(Gate::default()),
                 load_cause,
                 synth_cause,
                 unavailable: None,
@@ -736,9 +1101,8 @@ mod tests {
             synthesis.submit(0, "text");
             let finished = results(&synthesis, 1);
 
-            assert_eq!(
-                finished[0].result.as_ref().err().map(String::as_str),
-                Some(cause),
+            assert!(
+                matches!(&finished[0].outcome, Outcome::Failed(message) if message == cause),
                 "the Finished job carries the short cause"
             );
             assert_eq!(synthesis.snapshots()[0].state, JobState::Idle);

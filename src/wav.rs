@@ -1,6 +1,9 @@
 //! Writes a mono 16-bit PCM WAV from a buffer of float samples.
 
-use std::io::{self, Write};
+use std::{
+    io::{self, Write},
+    time::Duration,
+};
 
 const PCM_FORMAT: u16 = 1;
 const FMT_CHUNK_LEN: u32 = 16;
@@ -38,6 +41,53 @@ pub fn write_wav(writer: &mut impl Write, samples: &[f32], sample_rate: u32) -> 
         writer.write_all(&value.to_le_bytes())?;
     }
     Ok(())
+}
+
+/// What the player needs from a written take: its length and a shape for the waveform.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Analysis {
+    pub duration: Duration,
+    /// `buckets` peak amplitudes in 0.0..=1.0, scaled so the loudest is 1.
+    pub peaks: Vec<f32>,
+}
+
+/// Reads the mono 16-bit PCM WAV that [`write_wav`] produces.
+///
+/// Returns `None` when the bytes are not a WAV this app wrote; the player then shows
+/// the take as unreadable instead of guessing.
+pub fn analyse(wav: &[u8], buckets: usize) -> Option<Analysis> {
+    if wav.len() < HEADER_LEN as usize || &wav[0..4] != b"RIFF" || &wav[8..12] != b"WAVE" {
+        return None;
+    }
+    let sample_rate = u32::from_le_bytes(wav.get(24..28)?.try_into().ok()?);
+    let data_len = u32::from_le_bytes(wav.get(40..44)?.try_into().ok()?) as usize;
+    if sample_rate == 0 {
+        return None;
+    }
+    let data = wav.get(HEADER_LEN as usize..HEADER_LEN as usize + data_len)?;
+    let samples = data.len() / BYTES_PER_SAMPLE as usize;
+    let duration = Duration::from_secs_f64(samples as f64 / sample_rate as f64);
+    let buckets = buckets.max(1);
+    let mut peaks = Vec::with_capacity(buckets);
+    for bucket in 0..buckets {
+        let start = bucket * samples / buckets;
+        let end = (bucket + 1) * samples / buckets;
+        let peak = data[start * BYTES_PER_SAMPLE as usize..end * BYTES_PER_SAMPLE as usize]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| i16::from_le_bytes(*pair).unsigned_abs())
+            .max()
+            .unwrap_or(0);
+        peaks.push(peak as f32 / i16::MAX as f32);
+    }
+    let loudest = peaks.iter().copied().fold(0.0, f32::max);
+    if loudest > 0.0 {
+        for peak in &mut peaks {
+            *peak /= loudest;
+        }
+    }
+    Some(Analysis { duration, peaks })
 }
 
 #[cfg(test)]
@@ -99,9 +149,53 @@ mod tests {
         let wav = written(&[-1.0, -0.5, 0.0, 0.5, 1.0]);
 
         let written: Vec<i16> = wav[HEADER_LEN as usize..]
-            .chunks_exact(2)
-            .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| i16::from_le_bytes(*pair))
             .collect();
         assert_eq!(written, [-32767, -16384, 0, 16384, 32767]);
+    }
+
+    #[test]
+    fn analysis_reports_the_duration_and_normalised_bucket_peaks() {
+        let wav = written(&[0.0, 1.0, 0.0, 0.0, 0.0, 0.5]);
+
+        let analysis = analyse(&wav, 3).unwrap();
+
+        assert_eq!(analysis.duration, Duration::from_micros(250));
+        assert_eq!(analysis.peaks.len(), 3);
+        assert_eq!(analysis.peaks[0], 1.0);
+        assert_eq!(analysis.peaks[1], 0.0);
+        assert!((analysis.peaks[2] - 0.5).abs() < 0.001);
+    }
+
+    #[test]
+    fn silence_keeps_zero_peaks_and_any_bucket_count() {
+        let wav = written(&[0.0; 10]);
+
+        let analysis = analyse(&wav, 4).unwrap();
+
+        assert_eq!(analysis.peaks, [0.0, 0.0, 0.0, 0.0]);
+        assert!(analysis.duration > Duration::ZERO);
+    }
+
+    #[test]
+    fn malformed_or_truncated_bytes_are_rejected() {
+        assert!(analyse(b"", 4).is_none());
+        assert!(analyse(b"not a wav", 4).is_none());
+        let mut wav = written(&[0.0; 8]);
+        wav.truncate(50);
+        assert!(analyse(&wav, 4).is_none());
+    }
+
+    #[test]
+    fn the_written_data_length_bounds_the_samples_read() {
+        let mut wav = written(&[1.0, 0.0, 0.5, 0.0, 0.0, 0.0]);
+        wav.extend_from_slice(&[1, 2, 3, 4]);
+
+        let analysis = analyse(&wav, 2).unwrap();
+
+        assert_eq!(analysis.duration, Duration::from_micros(250));
     }
 }

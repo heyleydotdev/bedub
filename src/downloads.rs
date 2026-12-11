@@ -166,6 +166,21 @@ impl Downloads {
         log(Level::Info, index, "Resumed download");
     }
 
+    /// Resumes every paused Model; returns whether anything started.
+    pub fn resume_paused(&mut self) -> bool {
+        let paused: Vec<usize> = self
+            .snapshots
+            .iter()
+            .enumerate()
+            .filter(|(_, download)| download.state == DownloadState::Paused)
+            .map(|(index, _)| index)
+            .collect();
+        for &index in &paused {
+            self.resume(index);
+        }
+        !paused.is_empty()
+    }
+
     /// Continues a failed Model from the bytes already on disk.
     pub fn retry(&mut self, index: usize) {
         if self.snapshots.get(index).map(|download| download.state) == Some(DownloadState::Failed) {
