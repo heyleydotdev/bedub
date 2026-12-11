@@ -36,6 +36,8 @@ Downloads go to `<app-data>/Bedub/models/<repository>/` (APPDATA on Windows,
   writes a timestamped WAV under `<app-data>/Bedub/synthesis/<Voice>/` but does not open it;
   `Open file` does. A failure stays inline with the cause in a Geist Mono box and the
   previous take still plays; the Log gets one Error entry under the Synthesis source.
+  Real audio output is verified manually on a machine with an output device; automated tests
+  never open a sound device.
 - While a Test voice job is queued, loading, generating or cancelling, `Close`, Escape, the
   backdrop and the dialog's header X do nothing. `Cancel` asks the worker to stop the load or
   inference; Close unlocks only after the worker confirms `Cancelled`, and a cancelled job

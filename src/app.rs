@@ -82,7 +82,7 @@ const MENU_WIDTH: f32 = 200.;
 /// Geist Mono also keeps the player's times and cause boxes aligned. Loaded in `main.rs`.
 pub(crate) const STATUS_FONT: &str = "Geist Mono";
 /// Heading text: 15px at the theme's base size, a touch over normal.
-pub(crate) const HEADING_WEIGHT: FontWeight = FontWeight(530.);
+const HEADING_WEIGHT: FontWeight = FontWeight(530.);
 /// Everything that is not a heading; inherited from each view root.
 pub(crate) const BODY_WEIGHT: FontWeight = FontWeight(440.);
 /// How long typing must pause before the Script is written.
@@ -3478,6 +3478,83 @@ mod tests {
         fn unload(&mut self) {}
     }
 
+    /// A runner whose load and synthesize wait on separate gates, so a window test
+    /// can observe every staged status before the job moves on.
+    struct StagedEngine {
+        calls: Arc<Mutex<Vec<String>>>,
+        load_gate: Arc<Gate>,
+        synth_gate: Arc<Gate>,
+    }
+
+    impl Runner for StagedEngine {
+        fn load(
+            &mut self,
+            model: &'static Model,
+            _dir: &Path,
+            cancel: &CancelToken,
+        ) -> Result<(), String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("load {}", model.repo));
+            self.load_gate.enter();
+            match cancel.is_cancelled() {
+                true => Err("cancelled".to_owned()),
+                false => Ok(()),
+            }
+        }
+
+        fn synthesize(&mut self, text: &str, cancel: &CancelToken) -> Result<Vec<u8>, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("synthesize {text}"));
+            self.synth_gate.enter();
+            if cancel.is_cancelled() {
+                return Err("cancelled".to_owned());
+            }
+            let mut wav = Vec::new();
+            crate::wav::write_wav(&mut wav, &[0.0, 0.5, -0.5, 0.0], 24_000)
+                .map_err(|error| error.to_string())?;
+            Ok(wav)
+        }
+
+        fn unload(&mut self) {
+            self.calls.lock().unwrap().push("unload".to_owned());
+        }
+    }
+
+    /// A runner that succeeds once so a take exists, then fails the next job.
+    struct SuccessThenFailEngine {
+        calls: Arc<Mutex<Vec<String>>>,
+        succeeded: bool,
+    }
+
+    impl Runner for SuccessThenFailEngine {
+        fn load(
+            &mut self,
+            _model: &'static Model,
+            _dir: &Path,
+            _cancel: &CancelToken,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn synthesize(&mut self, text: &str, _cancel: &CancelToken) -> Result<Vec<u8>, String> {
+            self.calls.lock().unwrap().push(text.to_owned());
+            if self.succeeded {
+                return Err("Synthesis failed: injected".to_owned());
+            }
+            self.succeeded = true;
+            let mut wav = Vec::new();
+            crate::wav::write_wav(&mut wav, &[0.0, 0.5, -0.5, 0.0], 24_000)
+                .map_err(|error| error.to_string())?;
+            Ok(wav)
+        }
+
+        fn unload(&mut self) {}
+    }
+
     fn open_bedub(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<BedubApp>) {
         let (window, app, _engine) = open_bedub_with_engine(cx);
         (window, app)
@@ -5592,11 +5669,7 @@ mod tests {
 
         // Store every file at its expected size so the first Model reads as Downloaded.
         let root = std::env::temp_dir().join(format!("bedub-test-voice-{}", now_millis()));
-        downloads::store_complete_model(&root, &models::CATALOGUE[0]);
-        app.update(cx, |app, _| {
-            app.downloads = Downloads::at(root.clone(), "http://127.0.0.1:1");
-            app.synthesis_dir = root.join("synthesis");
-        });
+        store_test_voice_model(&app, &root, cx);
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
@@ -5785,6 +5858,460 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    async fn test_voice_generates_the_trimmed_custom_text(cx: &mut TestAppContext) {
+        let (window, app, engine) = open_bedub_with_engine(cx);
+        open_settings_from_the_file_menu(cx, window, &app).await;
+        select_settings_section(cx, window, SettingsSection::Models);
+
+        let root = std::env::temp_dir().join(format!("bedub-test-custom-{}", now_millis()));
+        let cleanup = root.clone();
+        let voice = models::CATALOGUE[0].voice.name;
+        let dir = root.join("synthesis").join(voice);
+        store_test_voice_model(&app, &root, cx);
+        open_test_voice(window, cx);
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            window
+                .try_find_by_label("Test voice \u{2014} Sanjaya")
+                .is_some()
+        })
+        .await;
+
+        cx.update_window(window, |_, window, cx| {
+            let view = app
+                .read(cx)
+                .test_voice
+                .as_ref()
+                .expect("the dialog is open")
+                .1
+                .clone();
+            view.update(cx, |view, cx| view.set_text("  මගේ පාඩම  ", window, cx));
+            window.render_frame(cx);
+            assert_ne!(
+                window
+                    .try_find("test-voice-generate")
+                    .and_then(|button| button.disabled()),
+                Some(true),
+                "trimmed custom text can be generated"
+            );
+            window.click("test-voice-generate", cx);
+        })
+        .unwrap();
+
+        cx.wait_for(window, UI_TIMEOUT, |_, _| {
+            engine
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| event == "synthesize මගේ පාඩම")
+        })
+        .await;
+        cx.wait_for(window, UI_TIMEOUT, |window, _| drawn(window, "Done"))
+            .await;
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                fs::read_dir(&dir).is_ok_and(|mut entries| entries.next().is_some()),
+                "the take is written to disk"
+            );
+            assert!(
+                window.try_find("test-voice-play").is_some(),
+                "the take is playable"
+            );
+        })
+        .unwrap();
+        let _ = fs::remove_dir_all(cleanup);
+    }
+
+    #[gpui_kit::test]
+    async fn test_voice_generate_requires_non_whitespace_text(cx: &mut TestAppContext) {
+        let (window, app) = open_bedub(cx);
+        open_settings_from_the_file_menu(cx, window, &app).await;
+        select_settings_section(cx, window, SettingsSection::Models);
+
+        let root = std::env::temp_dir().join(format!("bedub-test-empty-{}", now_millis()));
+        let cleanup = root.clone();
+        store_test_voice_model(&app, &root, cx);
+        open_test_voice(window, cx);
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            window
+                .try_find_by_label("Test voice \u{2014} Sanjaya")
+                .is_some()
+        })
+        .await;
+
+        cx.update_window(window, |_, window, cx| {
+            let view = app
+                .read(cx)
+                .test_voice
+                .as_ref()
+                .expect("the dialog is open")
+                .1
+                .clone();
+            view.update(cx, |view, cx| view.set_text("   \n", window, cx));
+            window.render_frame(cx);
+            assert_eq!(
+                window
+                    .try_find("test-voice-generate")
+                    .and_then(|button| button.disabled()),
+                Some(true),
+                "whitespace cannot be generated"
+            );
+            view.update(cx, |view, cx| view.set_text("පාඩම", window, cx));
+            window.render_frame(cx);
+            assert_ne!(
+                window
+                    .try_find("test-voice-generate")
+                    .and_then(|button| button.disabled()),
+                Some(true),
+                "text enables Generate"
+            );
+        })
+        .unwrap();
+        let _ = fs::remove_dir_all(cleanup);
+    }
+
+    #[gpui_kit::test]
+    async fn test_voice_reports_staged_status_behind_another_voice(cx: &mut TestAppContext) {
+        let (window, app, _engine) = open_bedub_with_engine(cx);
+        open_settings_from_the_file_menu(cx, window, &app).await;
+        select_settings_section(cx, window, SettingsSection::Models);
+
+        let root = std::env::temp_dir().join(format!("bedub-test-staged-{}", now_millis()));
+        let cleanup = root.clone();
+        store_test_voice_model(&app, &root, cx);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let load_gate = Arc::new(Gate::default());
+        let synth_gate = Arc::new(Gate::default());
+        let _resume_load = ResumeOnDrop(Arc::clone(&load_gate));
+        let _resume_synth = ResumeOnDrop(Arc::clone(&synth_gate));
+        synth_gate.pause();
+        {
+            let calls = Arc::clone(&calls);
+            let load_gate = Arc::clone(&load_gate);
+            let synth_gate = Arc::clone(&synth_gate);
+            app.update(cx, move |app, _| {
+                app.synthesis = Synthesis::with_runner(
+                    PathBuf::from("synthesis"),
+                    Box::new(StagedEngine {
+                        calls,
+                        load_gate,
+                        synth_gate,
+                    }),
+                );
+            });
+        }
+        // Another Model holds the shared worker while the dialog queues behind it.
+        app.update(cx, |app, _| app.synthesis.submit(1, "other"));
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| {
+            app.read(cx).synthesis.snapshots()[1].state == JobState::Running
+        })
+        .await;
+
+        open_test_voice(window, cx);
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            window
+                .try_find_by_label("Test voice \u{2014} Sanjaya")
+                .is_some()
+        })
+        .await;
+        cx.update_window(window, |_, window, cx| {
+            window.click("test-voice-generate", cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            drawn(window, "Waiting for another voice\u{2026}")
+        })
+        .await;
+
+        load_gate.pause();
+        synth_gate.resume();
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            drawn(window, "Loading the model\u{2026}")
+        })
+        .await;
+
+        load_gate.resume();
+        cx.wait_for(window, UI_TIMEOUT, |window, _| drawn(window, "Done"))
+            .await;
+        assert!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| event == "synthesize other"),
+            "the other voice ran first"
+        );
+        let _ = fs::remove_dir_all(cleanup);
+    }
+
+    #[gpui_kit::test]
+    async fn test_voice_disables_its_controls_while_a_job_runs(cx: &mut TestAppContext) {
+        let (window, app, _engine) = open_bedub_with_engine(cx);
+        open_settings_from_the_file_menu(cx, window, &app).await;
+        select_settings_section(cx, window, SettingsSection::Models);
+
+        let root = std::env::temp_dir().join(format!("bedub-test-busy-{}", now_millis()));
+        let cleanup = root.clone();
+        store_test_voice_model(&app, &root, cx);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let load_gate = Arc::new(Gate::default());
+        let synth_gate = Arc::new(Gate::default());
+        let _resume_load = ResumeOnDrop(Arc::clone(&load_gate));
+        let _resume_synth = ResumeOnDrop(Arc::clone(&synth_gate));
+        {
+            let calls = Arc::clone(&calls);
+            let load_gate = Arc::clone(&load_gate);
+            let synth_gate = Arc::clone(&synth_gate);
+            app.update(cx, move |app, _| {
+                app.synthesis = Synthesis::with_runner(
+                    PathBuf::from("synthesis"),
+                    Box::new(StagedEngine {
+                        calls,
+                        load_gate,
+                        synth_gate,
+                    }),
+                );
+            });
+        }
+        open_test_voice(window, cx);
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            window
+                .try_find_by_label("Test voice \u{2014} Sanjaya")
+                .is_some()
+        })
+        .await;
+
+        cx.update_window(window, |_, window, cx| {
+            window.click("test-voice-generate", cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            window.try_find("test-voice-play").is_some()
+        })
+        .await;
+
+        synth_gate.pause();
+        cx.update_window(window, |_, window, cx| {
+            window.click("test-voice-generate", cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| {
+            app.read(cx).synthesis.snapshots()[0].state == JobState::Running
+        })
+        .await;
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let view = app
+                .read(cx)
+                .test_voice
+                .as_ref()
+                .expect("the dialog is open")
+                .1
+                .clone();
+            assert!(
+                view.read(cx).text_disabled(cx),
+                "the text field is disabled while a job runs"
+            );
+            assert_eq!(
+                window
+                    .try_find("test-voice-play")
+                    .and_then(|button| button.disabled()),
+                Some(true),
+                "the player is disabled while a job runs"
+            );
+            assert_eq!(
+                window
+                    .try_find("test-voice-open-file")
+                    .and_then(|button| button.disabled()),
+                Some(true),
+                "Open file is disabled while a job runs"
+            );
+            assert_eq!(
+                window
+                    .try_find("test-voice-close")
+                    .and_then(|button| button.disabled()),
+                Some(true),
+                "Close is disabled while a job runs"
+            );
+        })
+        .unwrap();
+
+        synth_gate.resume();
+        cx.wait_for(window, UI_TIMEOUT, |window, _| drawn(window, "Done"))
+            .await;
+        let _ = fs::remove_dir_all(cleanup);
+    }
+
+    #[gpui_kit::test]
+    async fn test_voice_keeps_the_player_and_take_after_a_failed_regeneration(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, app, _engine) = open_bedub_with_engine(cx);
+        open_settings_from_the_file_menu(cx, window, &app).await;
+        select_settings_section(cx, window, SettingsSection::Models);
+
+        let root = std::env::temp_dir().join(format!("bedub-test-keep-{}", now_millis()));
+        let cleanup = root.clone();
+        store_test_voice_model(&app, &root, cx);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        app.update(cx, move |app, _| {
+            app.synthesis = Synthesis::with_runner(
+                PathBuf::from("synthesis"),
+                Box::new(SuccessThenFailEngine {
+                    calls,
+                    succeeded: false,
+                }),
+            );
+        });
+        open_test_voice(window, cx);
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            window
+                .try_find_by_label("Test voice \u{2014} Sanjaya")
+                .is_some()
+        })
+        .await;
+
+        cx.update_window(window, |_, window, cx| {
+            window.click("test-voice-generate", cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            window.try_find("test-voice-play").is_some()
+        })
+        .await;
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("test-voice-play").is_some(),
+                "Done shows the play button"
+            );
+            assert!(
+                window.try_find_by_label("Playback position").is_some(),
+                "Done shows the seek slider"
+            );
+            assert!(
+                drawn(window, "0:00 / 0:00"),
+                "Done shows the elapsed and total time"
+            );
+            window.click("test-voice-generate", cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            drawn(window, "Synthesis failed: injected")
+        })
+        .await;
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(drawn(window, "Failed"), "the status reports failure");
+            assert!(
+                window.try_find("test-voice-play").is_some(),
+                "a failed regeneration keeps the player"
+            );
+            assert!(
+                window.try_find("test-voice-open-file").is_some(),
+                "the previous take is still there"
+            );
+        })
+        .unwrap();
+        let _ = fs::remove_dir_all(cleanup);
+    }
+
+    #[gpui_kit::test]
+    async fn test_voice_blocks_the_backdrop_and_header_close_while_busy(cx: &mut TestAppContext) {
+        let (window, app) = open_bedub(cx);
+        open_settings_from_the_file_menu(cx, window, &app).await;
+        select_settings_section(cx, window, SettingsSection::Models);
+
+        let root = std::env::temp_dir().join(format!("bedub-test-dismiss-{}", now_millis()));
+        let cleanup = root.clone();
+        store_test_voice_model(&app, &root, cx);
+        let gate = Arc::new(Gate::default());
+        let _resume_on_drop = ResumeOnDrop(Arc::clone(&gate));
+        gate.pause();
+        {
+            let gate = Arc::clone(&gate);
+            app.update(cx, move |app, _| {
+                app.synthesis = Synthesis::with_runner(
+                    PathBuf::from("synthesis"),
+                    Box::new(GatedEngine {
+                        gate,
+                        cause: "Synthesis failed: injected",
+                    }),
+                );
+            });
+        }
+        open_test_voice(window, cx);
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            window
+                .try_find_by_label("Test voice \u{2014} Sanjaya")
+                .is_some()
+        })
+        .await;
+
+        cx.update_window(window, |_, window, cx| {
+            window.click("test-voice-generate", cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            drawn(window, "Generating audio\u{2026}")
+        })
+        .await;
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            // The kit's dialog X shares its id with the window controls, so click its
+            // centre through the uniquely named surface instead.
+            let surface = window.find("surface").bounds();
+            let close = window
+                .find_all("close")
+                .into_iter()
+                .find(|element| {
+                    element
+                        .path()
+                        .iter()
+                        .any(|id| format!("{id:?}").contains("dialog-close"))
+                })
+                .expect("the dialog has a header close button");
+            let center = close.bounds().center();
+            let offset = point(center.x - surface.origin.x, center.y - surface.origin.y);
+            window.click_at("surface", offset, cx);
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find_by_label("Test voice \u{2014} Sanjaya")
+                    .is_some(),
+                "the header X cannot dismiss a busy dialog"
+            );
+            window.click_at("dialog", point(px(8.), px(100.)), cx);
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find_by_label("Test voice \u{2014} Sanjaya")
+                    .is_some(),
+                "the backdrop cannot dismiss a busy dialog"
+            );
+            assert_eq!(
+                window
+                    .try_find("test-voice-close")
+                    .and_then(|button| button.disabled()),
+                Some(true),
+                "Close stays blocked alongside the dismiss paths"
+            );
+        })
+        .unwrap();
+
+        gate.resume();
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            drawn(window, "Synthesis failed: injected")
+        })
+        .await;
+        let _ = fs::remove_dir_all(cleanup);
+    }
+
+    #[gpui_kit::test]
     async fn a_failed_generation_stays_inline_and_can_retry(cx: &mut TestAppContext) {
         let (window, app) = open_bedub(cx);
         open_settings_from_the_file_menu(cx, window, &app).await;
@@ -5795,12 +6322,15 @@ mod tests {
         store_test_voice_model(&app, &root, cx);
         let cause = "Synthesis failed: injected";
         let calls = Arc::new(Mutex::new(Vec::new()));
+        let entries = Arc::new(Mutex::new(Vec::new()));
         {
             let calls = Arc::clone(&calls);
+            let entries = Arc::clone(&entries);
             app.update(cx, move |app, _| {
-                app.synthesis = Synthesis::with_runner(
+                app.synthesis = Synthesis::with_runner_and_log(
                     PathBuf::from("synthesis"),
                     Box::new(FailingEngine { cause, calls }),
+                    move |entry| entries.lock().unwrap().push(entry),
                 );
             });
         }
@@ -5833,6 +6363,16 @@ mod tests {
                 Some(true),
                 "a failed job unlocks Close"
             );
+            let entries = entries.lock().unwrap();
+            assert_eq!(entries.len(), 1, "the failure is logged exactly once");
+            assert_eq!(entries[0].level, LogLevel::Error);
+            assert_eq!(entries[0].source, LogSource::Synthesis);
+            assert_eq!(
+                entries[0].model.as_deref(),
+                Some(models::CATALOGUE[0].repo),
+                "the entry names the Model"
+            );
+            drop(entries);
             window.click("test-voice-generate", cx);
         })
         .unwrap();

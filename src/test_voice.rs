@@ -22,8 +22,6 @@ use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player};
 
 use crate::{
     app::{dialog_footer, BedubApp, BODY_WEIGHT, DIALOG_PADDING, STATUS_FONT},
-    logging::{Entry as LogEntry, Level as LogLevel, Source as LogSource},
-    models,
     synthesis::{self, JobState},
     wav,
 };
@@ -34,6 +32,12 @@ const SINHALA_FONT: &str = "Noto Sans Sinhala";
 const WAVEFORM_BARS: usize = 56;
 /// How often the player samples its own playhead.
 const PLAYER_TICK: Duration = Duration::from_millis(50);
+/// The status line's leading icon; the same size for progress and success.
+const STATUS_ICON_SIZE: f32 = 14.;
+/// A quiet waveform bar's height, in px.
+const WAVEFORM_BAR_MIN_HEIGHT: f32 = 3.;
+/// How much a full-peak sample adds to a waveform bar, in px.
+const WAVEFORM_BAR_GAIN: f32 = 25.;
 
 /// The Test voice dialog body.
 pub struct TestVoice {
@@ -67,6 +71,16 @@ enum Phase {
     Done,
     Cancelled,
     Failed(String),
+}
+
+impl Phase {
+    /// Whether the worker still owns a job for this dialog.
+    fn is_active(&self) -> bool {
+        matches!(
+            self,
+            Phase::Queued | Phase::Loading | Phase::Generating | Phase::Cancelling
+        )
+    }
 }
 
 struct Take {
@@ -134,12 +148,23 @@ impl TestVoice {
         self.text.read(cx).value().to_string()
     }
 
+    /// Replaces the text field's contents, for the app's window tests.
+    #[cfg(test)]
+    pub fn set_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.text
+            .update(cx, |state, cx| state.set_value(text, window, cx));
+        cx.notify();
+    }
+
+    /// Whether the rendered text field is disabled, for the app's window tests.
+    #[cfg(test)]
+    pub fn text_disabled(&self, cx: &App) -> bool {
+        self.text.read(cx).presentation().is_disabled()
+    }
+
     /// The footer reads this to keep every control in step with the job.
     pub fn busy(&self) -> bool {
-        matches!(
-            self.phase,
-            Phase::Queued | Phase::Loading | Phase::Generating | Phase::Cancelling
-        )
+        self.phase.is_active()
     }
 
     pub(crate) fn cancelling(&self) -> bool {
@@ -189,11 +214,7 @@ impl TestVoice {
             JobState::Running => Some(Phase::Generating),
             JobState::Cancelling => Some(Phase::Cancelling),
             // The worker went idle without an outcome: the queued job was cancelled.
-            JobState::Idle => matches!(
-                self.phase,
-                Phase::Queued | Phase::Loading | Phase::Generating | Phase::Cancelling
-            )
-            .then_some(Phase::Cancelled),
+            JobState::Idle => self.phase.is_active().then_some(Phase::Cancelled),
         };
         if let Some(next) = next {
             self.phase = next;
@@ -221,7 +242,6 @@ impl TestVoice {
                 self.phase = Phase::Done;
             }
             None => {
-                self.take = None;
                 self.phase = Phase::Failed("The generated audio could not be read.".to_owned());
             }
         }
@@ -274,11 +294,7 @@ impl TestVoice {
         match app.update(cx, |app, _| app.open_test_voice_file(&path)) {
             Ok(()) => self.audio_error = None,
             Err(error) => {
-                let cause = format!("Could not open the audio file: {error}");
-                LogEntry::new(LogLevel::Error, LogSource::Synthesis, cause.clone())
-                    .model(models::CATALOGUE[self.model].repo)
-                    .write();
-                self.audio_error = Some(cause);
+                self.audio_error = Some(format!("Could not open the audio file: {error}"));
             }
         }
         cx.notify();
@@ -448,10 +464,7 @@ impl TestVoice {
             Phase::Cancelled => "Cancelled",
             Phase::Failed(_) => "Failed",
         };
-        let loading = matches!(
-            self.phase,
-            Phase::Queued | Phase::Loading | Phase::Generating | Phase::Cancelling
-        );
+        let loading = self.phase.is_active();
         let color = match &self.phase {
             Phase::Failed(_) => cx.theme().danger,
             Phase::Done => cx.theme().foreground,
@@ -463,14 +476,14 @@ impl TestVoice {
             row = row.child(
                 ProgressCircle::new("test-voice-progress")
                     .loading(true)
-                    .size(px(14.))
+                    .size(px(STATUS_ICON_SIZE))
                     .color(cx.theme().muted_foreground),
             );
         } else if matches!(self.phase, Phase::Done) {
             row = row.child(
                 Icon::new(IconName::CircleCheck)
                     .text_color(color)
-                    .size(px(14.)),
+                    .size(px(STATUS_ICON_SIZE)),
             );
         }
         row = row.child(Label::new(text).text_sm().text_color(color));
@@ -520,7 +533,9 @@ impl TestVoice {
                 div()
                     .flex_1()
                     .min_w(px(1.))
-                    .h(px(3.0 + peak.clamp(0.0, 1.0) * 25.0))
+                    .h(px(
+                        WAVEFORM_BAR_MIN_HEIGHT + peak.clamp(0.0, 1.0) * WAVEFORM_BAR_GAIN
+                    ))
                     .rounded(px(1.))
                     .bg(if played {
                         cx.theme().foreground
@@ -567,8 +582,8 @@ impl TestVoice {
                             .child(
                                 Label::new(format!(
                                     "{} / {}",
-                                    clock(self.position),
-                                    clock(take.duration)
+                                    time_label(self.position),
+                                    time_label(take.duration)
                                 ))
                                 .text_sm()
                                 .font_family(STATUS_FONT)
@@ -710,7 +725,7 @@ impl Render for TestVoiceActions {
     }
 }
 
-fn clock(duration: Duration) -> String {
+fn time_label(duration: Duration) -> String {
     let seconds = duration.as_secs();
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }

@@ -72,7 +72,7 @@ pub fn analyse(wav: &[u8], buckets: usize) -> Option<Analysis> {
     for bucket in 0..buckets {
         let start = bucket * samples / buckets;
         let end = (bucket + 1) * samples / buckets;
-        let peak = data[start * 2..end * 2]
+        let peak = data[start * BYTES_PER_SAMPLE as usize..end * BYTES_PER_SAMPLE as usize]
             .as_chunks::<2>()
             .0
             .iter()
@@ -163,10 +163,7 @@ mod tests {
 
         let analysis = analyse(&wav, 3).unwrap();
 
-        assert_eq!(
-            analysis.duration,
-            Duration::from_secs_f64(6.0 / SAMPLE_RATE as f64)
-        );
+        assert_eq!(analysis.duration, Duration::from_micros(250));
         assert_eq!(analysis.peaks.len(), 3);
         assert_eq!(analysis.peaks[0], 1.0);
         assert_eq!(analysis.peaks[1], 0.0);
@@ -194,14 +191,11 @@ mod tests {
 
     #[test]
     fn the_written_data_length_bounds_the_samples_read() {
-        let mut wav = written(&[1.0, 0.0]);
+        let mut wav = written(&[1.0, 0.0, 0.5, 0.0, 0.0, 0.0]);
         wav.extend_from_slice(&[1, 2, 3, 4]);
 
         let analysis = analyse(&wav, 2).unwrap();
 
-        assert_eq!(
-            analysis.duration,
-            Duration::from_secs_f64(2.0 / SAMPLE_RATE as f64)
-        );
+        assert_eq!(analysis.duration, Duration::from_micros(250));
     }
 }

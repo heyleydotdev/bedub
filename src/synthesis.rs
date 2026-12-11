@@ -614,6 +614,53 @@ mod tests {
         }
     }
 
+    /// A runner whose synthesize installs the Cancel interrupt that opens its gate,
+    /// so dropping the engine can prove it cancels before joining.
+    struct Interruptible {
+        recorded: Arc<Mutex<Recorded>>,
+        gate: Arc<Gate>,
+    }
+
+    impl Runner for Interruptible {
+        fn load(
+            &mut self,
+            model: &'static Model,
+            _dir: &Path,
+            _cancel: &CancelToken,
+        ) -> Result<(), String> {
+            self.recorded
+                .lock()
+                .unwrap()
+                .events
+                .push(format!("load {}", model.repo));
+            Ok(())
+        }
+
+        fn synthesize(&mut self, text: &str, cancel: &CancelToken) -> Result<Vec<u8>, String> {
+            self.recorded
+                .lock()
+                .unwrap()
+                .events
+                .push(format!("synthesize {text}"));
+            let gate = Arc::clone(&self.gate);
+            cancel.install_interrupt(move || gate.resume());
+            self.gate.enter();
+            if cancel.is_cancelled() {
+                Err("cancelled".to_owned())
+            } else {
+                Ok(text.as_bytes().to_vec())
+            }
+        }
+
+        fn unload(&mut self) {
+            self.recorded
+                .lock()
+                .unwrap()
+                .events
+                .push("unload".to_owned());
+        }
+    }
+
     fn fake_synthesis(label: &str) -> (Synthesis, Arc<Mutex<Recorded>>, Arc<Gate>, Arc<Gate>) {
         let recorded = Arc::new(Mutex::new(Recorded::default()));
         let gate = Arc::new(Gate::default());
@@ -772,6 +819,124 @@ mod tests {
                 .iter()
                 .any(|event| event.starts_with("synthesize")),
             "a cancelled load never reaches synthesis"
+        );
+    }
+
+    #[test]
+    fn a_cancel_writes_no_error_log_entry() {
+        let recorded = Arc::new(Mutex::new(Recorded::default()));
+        let gate = Arc::new(Gate::default());
+        gate.pause();
+        let entries = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&entries);
+        let synthesis = Synthesis::with_runner_and_log(
+            PathBuf::from("cancel-log"),
+            Box::new(Fake {
+                recorded,
+                gate: Arc::clone(&gate),
+                load_gate: Arc::new(Gate::default()),
+                load_cause: None,
+                synth_cause: None,
+                unavailable: None,
+            }),
+            move |entry| log.lock().unwrap().push(entry),
+        );
+        synthesis.submit(0, "text");
+        gate.wait_entered();
+        synthesis.cancel(0);
+        gate.resume();
+
+        let finished = results(&synthesis, 1);
+
+        assert!(matches!(finished[0].outcome, Outcome::Cancelled));
+        assert!(
+            entries.lock().unwrap().is_empty(),
+            "a cancel is not a failure and writes no Log entry"
+        );
+    }
+
+    #[test]
+    fn a_cancelled_load_leaves_no_resident_session() {
+        let (synthesis, recorded, _gate, load_gate) = fake_synthesis("cancel-resident-load");
+        load_gate.pause();
+        synthesis.submit(0, "first");
+        load_gate.wait_entered();
+        synthesis.cancel(0);
+        load_gate.resume();
+        let finished = results(&synthesis, 1);
+        assert!(matches!(finished[0].outcome, Outcome::Cancelled));
+
+        synthesis.submit(0, "second");
+        let finished = results(&synthesis, 1);
+
+        assert!(matches!(finished[0].outcome, Outcome::Audio(_)));
+        assert_eq!(
+            events(&recorded)
+                .into_iter()
+                .filter(|event| event.starts_with("load "))
+                .count(),
+            2,
+            "a later job for the same Model loads again"
+        );
+    }
+
+    #[test]
+    fn a_cancelled_run_keeps_the_resident_session() {
+        let (synthesis, recorded, gate, _load_gate) = fake_synthesis("cancel-resident-run");
+        gate.pause();
+        synthesis.submit(0, "warm");
+        gate.wait_entered();
+        gate.resume();
+        results(&synthesis, 1);
+
+        gate.pause();
+        synthesis.submit(0, "running");
+        gate.wait_entered();
+        synthesis.cancel(0);
+        gate.resume();
+        let finished = results(&synthesis, 1);
+        assert!(matches!(finished[0].outcome, Outcome::Cancelled));
+
+        synthesis.submit(0, "after");
+        let finished = results(&synthesis, 1);
+
+        assert!(matches!(finished[0].outcome, Outcome::Audio(_)));
+        assert_eq!(
+            events(&recorded)
+                .into_iter()
+                .filter(|event| event.starts_with("load "))
+                .count(),
+            1,
+            "a cancelled run keeps the resident session"
+        );
+    }
+
+    #[test]
+    fn dropping_the_engine_mid_run_cancels_the_job_before_the_worker_joins() {
+        let recorded = Arc::new(Mutex::new(Recorded::default()));
+        let gate = Arc::new(Gate::default());
+        gate.pause();
+        let synthesis = Synthesis::with_runner(
+            PathBuf::from("drop-running"),
+            Box::new(Interruptible {
+                recorded: Arc::clone(&recorded),
+                gate: Arc::clone(&gate),
+            }),
+        );
+        synthesis.submit(0, "running");
+        gate.wait_entered();
+
+        let dropped = thread::spawn(move || drop(synthesis));
+        dropped.join().expect("the worker joins after cancellation");
+
+        assert_eq!(
+            events(&recorded),
+            [
+                "load heyleydotdev/bedub-sinhala-sanjaya",
+                "synthesize running",
+                "unload",
+            ],
+            "the interrupt releases the run and the worker unloads before returning"
         );
     }
 
