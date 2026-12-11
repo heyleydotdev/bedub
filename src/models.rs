@@ -13,13 +13,16 @@ pub struct ModelFile {
     pub name: &'static str,
     /// The file's exact length, in bytes.
     pub bytes: u64,
-    /// The SHA-256 the file must have; weights carry one, small files only a size.
+    /// The SHA-256 the file must have; every catalogue file carries one.
     pub sha256: Option<&'static str>,
 }
 
-/// One downloadable Model: a Hugging Face repository of a single Sinhala Voice.
+/// One downloadable Model: the exported ONNX assets of a single Sinhala Voice.
 pub struct Model {
     pub voice: Voice,
+    /// The original repository the Voice came from, kept as provenance.
+    pub upstream: &'static str,
+    /// The assets repository, whose commit pins the files' sizes and hashes.
     pub repo: &'static str,
     /// The commit the files come from, so their sizes and hashes cannot drift.
     pub revision: &'static str,
@@ -33,8 +36,6 @@ impl Model {
         self.files.iter().map(|file| file.bytes).sum()
     }
 }
-
-const ROMANIZER_BYTES: u64 = 2_877;
 
 /// The language every Model in the catalogue speaks.
 pub const LANGUAGE: &str = "Sinhala";
@@ -50,23 +51,19 @@ pub static CATALOGUE: [Model; 4] = [
             name: "Sanjaya",
             female: false,
         },
-        repo: "dialoglk/SinhalaVITS-TTS-M1",
-        revision: "033d0ed3a3783a782cbc6c2b06ddb794b159f11b",
+        upstream: "dialoglk/SinhalaVITS-TTS-M1",
+        repo: "heyleydotdev/bedub-sinhala-sanjaya",
+        revision: "d8f8d66b78a57213c610c7e5267bc0cce6791a0a",
         files: &[
             ModelFile {
-                name: "Sanjaya_170000.pth",
-                bytes: 997_726_134,
-                sha256: Some("9a4231b18977eeb92f2381db10aa97b1ee2c335ec54f90a600162ebe3d41ce01"),
+                name: "Sanjaya_170000.onnx",
+                bytes: 113_883_168,
+                sha256: Some("63de1348de6389fc1eedded7827f74e29fd24eee1c0583796e017233d6c31b81"),
             },
             ModelFile {
                 name: "Sanjaya_config.json",
                 bytes: 8_118,
-                sha256: None,
-            },
-            ModelFile {
-                name: "romanizer.py",
-                bytes: ROMANIZER_BYTES,
-                sha256: None,
+                sha256: Some("7dfb7d75e64a530f1c9a0574df1bc303fecb4406f36d09239ebe1648c5b47eff"),
             },
         ],
     },
@@ -75,23 +72,19 @@ pub static CATALOGUE: [Model; 4] = [
             name: "Roshan",
             female: false,
         },
-        repo: "dialoglk/SinhalaVITS-TTS-M2",
-        revision: "910605269fd5ab31177129458655d3c5a36b8529",
+        upstream: "dialoglk/SinhalaVITS-TTS-M2",
+        repo: "heyleydotdev/bedub-sinhala-roshan",
+        revision: "a3d834827a97a89540d6ae6407007abccfd4c51a",
         files: &[
             ModelFile {
-                name: "Roshan_270000.pth",
-                bytes: 997_726_134,
-                sha256: Some("c265dcf0b4659317a12c39fcb64c6d012cc40f6d4ee1dbbb4bf42f022b195040"),
+                name: "Roshan_270000.onnx",
+                bytes: 113_883_168,
+                sha256: Some("006361c31ec1dc29ff6d87daa79a938453ec369ff9fd152b77ba3fae3166e329"),
             },
             ModelFile {
                 name: "Roshan_config.json",
                 bytes: 8_114,
-                sha256: None,
-            },
-            ModelFile {
-                name: "romanizer.py",
-                bytes: ROMANIZER_BYTES,
-                sha256: None,
+                sha256: Some("65bce96db0e176577106d99041716ffba752ef67a3bb6bb2343282545e3e8e5d"),
             },
         ],
     },
@@ -100,23 +93,19 @@ pub static CATALOGUE: [Model; 4] = [
             name: "Nipunika",
             female: true,
         },
-        repo: "dialoglk/SinhalaVITS-TTS-F1",
-        revision: "0a695a76ebcdb8b0cfb73e49b37814e67d1e893c",
+        upstream: "dialoglk/SinhalaVITS-TTS-F1",
+        repo: "heyleydotdev/bedub-sinhala-nipunika",
+        revision: "2803b2b433d67a0d1f21d2a04a1bb52cad95a2d7",
         files: &[
             ModelFile {
-                name: "Nipunika_210000.pth",
-                bytes: 997_726_134,
-                sha256: Some("778101ca4560c43f149a07ae09b519cb581cf76a096e6d5fbfd9e1d1157d6c20"),
+                name: "Nipunika_210000.onnx",
+                bytes: 113_883_168,
+                sha256: Some("b54ba0de165ed9c5f27f6acf32811c9a75ef92144e49b9ed0d4fdc3e89e50d22"),
             },
             ModelFile {
                 name: "Nipunika_config.json",
                 bytes: 7_976,
-                sha256: None,
-            },
-            ModelFile {
-                name: "romanizer.py",
-                bytes: ROMANIZER_BYTES,
-                sha256: None,
+                sha256: Some("ab9ab83917496acc7603cce196c1546a1392584ca5424c4eb1687f5c02713745"),
             },
         ],
     },
@@ -125,23 +114,19 @@ pub static CATALOGUE: [Model; 4] = [
             name: "Sanuki",
             female: true,
         },
-        repo: "dialoglk/SinhalaVITS-TTS-F2",
-        revision: "db11f510c2459ebe9e3f92c04daed7a8fa3af4c8",
+        upstream: "dialoglk/SinhalaVITS-TTS-F2",
+        repo: "heyleydotdev/bedub-sinhala-sanuki",
+        revision: "1922eeca0fdf8249f7ac0d4a4b2cd5ce552fab44",
         files: &[
             ModelFile {
-                name: "Sanuki_190000.pth",
-                bytes: 997_726_134,
-                sha256: Some("f980fda44d2b264f6a4ec14069fa6dfc91a51b4979fbcbebb557d22b72e7b19a"),
+                name: "Sanuki_190000.onnx",
+                bytes: 113_883_168,
+                sha256: Some("a5943700826679d66db6f368c0adf5cf937318ae8b0d95110919a0d8d52ab13d"),
             },
             ModelFile {
                 name: "Sanuki_config.json",
                 bytes: 7_966,
-                sha256: None,
-            },
-            ModelFile {
-                name: "romanizer.py",
-                bytes: ROMANIZER_BYTES,
-                sha256: None,
+                sha256: Some("5174ff972a15829ae86b4cadff92a93e3781dd11079904a7a75b88195042bcee"),
             },
         ],
     },
@@ -162,47 +147,80 @@ mod tests {
     use super::*;
 
     #[test]
-    fn catalogue_lists_the_sinhala_voices_in_catalogue_order() {
+    fn catalogue_lists_the_sinhala_voices_with_their_assets_repositories() {
         let entries: Vec<_> = CATALOGUE
             .iter()
-            .map(|model| (model.voice.name, model.repo))
+            .map(|model| (model.voice.name, model.repo, model.upstream, model.revision))
             .collect();
 
         assert_eq!(
             entries,
             [
-                ("Sanjaya", "dialoglk/SinhalaVITS-TTS-M1"),
-                ("Roshan", "dialoglk/SinhalaVITS-TTS-M2"),
-                ("Nipunika", "dialoglk/SinhalaVITS-TTS-F1"),
-                ("Sanuki", "dialoglk/SinhalaVITS-TTS-F2"),
+                (
+                    "Sanjaya",
+                    "heyleydotdev/bedub-sinhala-sanjaya",
+                    "dialoglk/SinhalaVITS-TTS-M1",
+                    "d8f8d66b78a57213c610c7e5267bc0cce6791a0a",
+                ),
+                (
+                    "Roshan",
+                    "heyleydotdev/bedub-sinhala-roshan",
+                    "dialoglk/SinhalaVITS-TTS-M2",
+                    "a3d834827a97a89540d6ae6407007abccfd4c51a",
+                ),
+                (
+                    "Nipunika",
+                    "heyleydotdev/bedub-sinhala-nipunika",
+                    "dialoglk/SinhalaVITS-TTS-F1",
+                    "2803b2b433d67a0d1f21d2a04a1bb52cad95a2d7",
+                ),
+                (
+                    "Sanuki",
+                    "heyleydotdev/bedub-sinhala-sanuki",
+                    "dialoglk/SinhalaVITS-TTS-F2",
+                    "1922eeca0fdf8249f7ac0d4a4b2cd5ce552fab44",
+                ),
             ]
         );
     }
 
     #[test]
-    fn every_model_downloads_its_weights_config_and_the_romanizer() {
+    fn every_model_downloads_only_its_onnx_graph_and_config() {
         for model in &CATALOGUE {
-            let weights = &model.files[0];
-            assert!(weights.name.ends_with(".pth"), "{}", model.repo);
+            assert_eq!(model.files.len(), 2, "{}", model.voice.name);
+            let graph = &model.files[0];
+            assert!(graph.name.ends_with(".onnx"), "{}", graph.name);
             assert!(
-                weights.sha256.is_some(),
-                "{} weights carry a checksum",
-                model.repo
+                graph.sha256.is_some(),
+                "{} graph carries a checksum",
+                graph.name
             );
+            let config = &model.files[1];
+            assert!(config.name.ends_with("_config.json"), "{}", config.name);
             assert!(
-                model.files[1].name.ends_with("_config.json"),
-                "{}",
-                model.repo
+                config.sha256.is_some(),
+                "{} config carries a checksum",
+                config.name
             );
-            assert_eq!(model.files[2].name, "romanizer.py", "{}", model.repo);
+            assert!(model.files.iter().all(|file| file.name != "romanizer.py"));
         }
     }
 
     #[test]
-    fn a_models_size_is_the_sum_of_its_files() {
-        let model = &CATALOGUE[0];
+    fn a_models_size_is_the_sum_of_its_graph_and_config() {
+        let sizes = [
+            ("Sanjaya", 113_883_168, 8_118),
+            ("Roshan", 113_883_168, 8_114),
+            ("Nipunika", 113_883_168, 7_976),
+            ("Sanuki", 113_883_168, 7_966),
+        ];
 
-        assert_eq!(model.bytes(), 997_737_129);
+        for (model, (voice, graph, config)) in CATALOGUE.iter().zip(sizes) {
+            assert_eq!(model.voice.name, voice);
+            assert_eq!(model.files[0].bytes, graph, "{voice}");
+            assert_eq!(model.files[1].bytes, config, "{voice}");
+            assert_eq!(model.bytes(), graph + config, "{voice}");
+        }
     }
 
     #[test]

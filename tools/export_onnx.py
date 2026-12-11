@@ -1,15 +1,20 @@
-"""Export the Sanjaya VITS voice to ONNX and check parity against Coqui.
+"""Export a Sinhala VITS voice to ONNX and check parity against Coqui.
 
-Developer-only; CI never runs this. Everything defaulted to the pinned upstream
-checkpoint and this machine's cache, so the short command is:
+Developer-only; CI never runs this. Everything defaults to the selected voice's
+pinned upstream checkpoint and this machine's cache, so the short command is:
 
-    python tools/export_onnx.py
+    python tools/export_onnx.py            # Sanjaya
+    python tools/export_onnx.py --voice roshan
 
-It loads ``dialoglk/SinhalaVITS-TTS-M1`` at revision
-``033d0ed3a3783a782cbc6c2b06ddb794b159f11b`` (downloading the checkpoint and config
+``--voice`` picks a row of ``VOICES`` (sanjaya by default). It loads the voice's
+upstream repository at its pinned revision (downloading the checkpoint and config
 into ``$BEDUB_ONNX_CACHE`` when missing), wraps ``Vits.inference`` with both random
-draws as graph inputs, exports ``Sanjaya_170000.onnx`` (opset 17, fp32, dynamic
+draws as graph inputs, exports ``<Voice>_<step>.onnx`` (opset 17, fp32, dynamic
 axes), and compares stock Coqui, the wrapper and ONNX Runtime on the same noise.
+
+Sanjaya's fixed noise lives in ``tools/parity_noise.npz`` so its published asset
+stays reproducible; every other voice captures its noise into
+``$BEDUB_ONNX_CACHE/parity_noise_<voice>.npz`` at seed 1234.
 
 Graph inputs (all required):
 
@@ -42,25 +47,71 @@ import hashlib
 import json
 import os
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 
-UPSTREAM_REPO = "dialoglk/SinhalaVITS-TTS-M1"
-UPSTREAM_REVISION = "033d0ed3a3783a782cbc6c2b06ddb794b159f11b"
-CHECKPOINT_NAME = "Sanjaya_170000.pth"
-CONFIG_NAME = "Sanjaya_config.json"
+
+@dataclass(frozen=True)
+class Voice:
+    """One upstream voice: where it comes from and the default output names."""
+
+    repo: str
+    revision: str
+    checkpoint: str
+    config: str
+    onnx: str
+    evidence: str
+
+
+VOICES = {
+    "sanjaya": Voice(
+        "dialoglk/SinhalaVITS-TTS-M1",
+        "033d0ed3a3783a782cbc6c2b06ddb794b159f11b",
+        "Sanjaya_170000.pth",
+        "Sanjaya_config.json",
+        "Sanjaya_170000.onnx",
+        "evidence.md",
+    ),
+    "roshan": Voice(
+        "dialoglk/SinhalaVITS-TTS-M2",
+        "910605269fd5ab31177129458655d3c5a36b8529",
+        "Roshan_270000.pth",
+        "Roshan_config.json",
+        "Roshan_270000.onnx",
+        "evidence_roshan.md",
+    ),
+    "nipunika": Voice(
+        "dialoglk/SinhalaVITS-TTS-F1",
+        "0a695a76ebcdb8b0cfb73e49b37814e67d1e893c",
+        "Nipunika_210000.pth",
+        "Nipunika_config.json",
+        "Nipunika_210000.onnx",
+        "evidence_nipunika.md",
+    ),
+    "sanuki": Voice(
+        "dialoglk/SinhalaVITS-TTS-F2",
+        "db11f510c2459ebe9e3f92c04daed7a8fa3af4c8",
+        "Sanuki_190000.pth",
+        "Sanuki_config.json",
+        "Sanuki_190000.onnx",
+        "evidence_sanuki.md",
+    ),
+}
+DEFAULT_VOICE = "sanjaya"
 TEST_TEXT = "hāyi kohomada oyālaṭa?"  # from the model config's test_sentences
 TOOLS_DIR = Path(__file__).resolve().parent
-NOISE_FILE = TOOLS_DIR / "parity_noise.npz"
 CACHE_DIR = Path(
     os.environ.get("BEDUB_ONNX_CACHE", Path(os.environ.get("TEMP", "/tmp")) / "opencode" / "bedub-onnx")
 )
-DEFAULT_CHECKPOINT = CACHE_DIR / "model" / CHECKPOINT_NAME
-DEFAULT_CONFIG = CACHE_DIR / "model" / CONFIG_NAME
-DEFAULT_ONNX = CACHE_DIR / "model" / "Sanjaya_170000.onnx"
-LISTEN_DIR = CACHE_DIR / "listen"
-EVIDENCE_FILE = CACHE_DIR / "evidence.md"
+
+
+def default_noise(voice: str) -> Path:
+    # Sanjaya's vectors are committed, so re-exports use the same noise.
+    if voice == "sanjaya":
+        return TOOLS_DIR / "parity_noise.npz"
+    return CACHE_DIR / f"parity_noise_{voice}.npz"
 
 
 # ---------------------------------------------------------------------------
@@ -454,36 +505,37 @@ def sha256(path: Path) -> str:
 # ---------------------------------------------------------------------------
 
 
-def fetch_upstream(dest: Path, name: str) -> Path:
+def fetch_upstream(dest: Path, name: str, voice: Voice) -> Path:
     from huggingface_hub import hf_hub_download
 
     return Path(
         hf_hub_download(
-            repo_id=UPSTREAM_REPO,
+            repo_id=voice.repo,
             filename=name,
-            revision=UPSTREAM_REVISION,
+            revision=voice.revision,
             local_dir=str(dest.parent),
         )
     )
 
 
-def resolve(path: Path, name: str) -> Path:
+def resolve(path: Path, name: str, voice: Voice) -> Path:
     if path.exists():
         return path
-    print(f"{name} not found at {path}; downloading {UPSTREAM_REPO}@{UPSTREAM_REVISION}")
-    return fetch_upstream(path, name)
+    print(f"{name} not found at {path}; downloading {voice.repo}@{voice.revision}")
+    return fetch_upstream(path, name, voice)
 
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--checkpoint", type=Path, default=DEFAULT_CHECKPOINT)
-    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
-    parser.add_argument("--out", type=Path, default=DEFAULT_ONNX)
+    parser.add_argument("--voice", choices=sorted(VOICES), default=DEFAULT_VOICE)
+    parser.add_argument("--checkpoint", type=Path, help="default: $BEDUB_ONNX_CACHE/model/<checkpoint>")
+    parser.add_argument("--config", type=Path, help="default: $BEDUB_ONNX_CACHE/model/<config>")
+    parser.add_argument("--out", type=Path, help="default: $BEDUB_ONNX_CACHE/model/<voice>.onnx")
     parser.add_argument("--text", default=TEST_TEXT)
-    parser.add_argument("--noise", type=Path, default=NOISE_FILE, help="fixed noise vectors")
+    parser.add_argument("--noise", type=Path, help="fixed noise vectors; defaults per voice")
     parser.add_argument("--seed", type=int, default=1234, help="seed used when capturing noise")
-    parser.add_argument("--listen-dir", type=Path, default=LISTEN_DIR)
-    parser.add_argument("--evidence", type=Path, default=EVIDENCE_FILE)
+    parser.add_argument("--listen-dir", type=Path, default=CACHE_DIR / "listen")
+    parser.add_argument("--evidence", type=Path, help="default: $BEDUB_ONNX_CACHE/<voice evidence>")
     parser.add_argument("--skip-dml", action="store_true")
     parser.add_argument("--min-correlation", type=float, default=0.99)
     return parser.parse_args(argv)
@@ -491,9 +543,17 @@ def parse_args(argv=None):
 
 def main(argv=None) -> int:
     args = parse_args(argv)
+    voice = VOICES[args.voice]
+    name = args.voice.capitalize()
+    model_dir = CACHE_DIR / "model"
+    args.checkpoint = args.checkpoint or model_dir / voice.checkpoint
+    args.config = args.config or model_dir / voice.config
+    args.out = args.out or model_dir / voice.onnx
+    args.noise = args.noise or default_noise(args.voice)
+    args.evidence = args.evidence or CACHE_DIR / voice.evidence
 
-    checkpoint = resolve(args.checkpoint, CHECKPOINT_NAME)
-    config = resolve(args.config, CONFIG_NAME)
+    checkpoint = resolve(args.checkpoint, voice.checkpoint, voice)
+    config = resolve(args.config, voice.config, voice)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.listen_dir.mkdir(parents=True, exist_ok=True)
 
@@ -619,18 +679,18 @@ def main(argv=None) -> int:
     from TTS.utils.audio.numpy_transforms import save_wav
 
     sr = model.config.audio.sample_rate
-    pytorch_wav = args.listen_dir / "sanjaya_pytorch.wav"
-    onnx_wav = args.listen_dir / "sanjaya_onnx.wav"
+    pytorch_wav = args.listen_dir / f"{args.voice}_pytorch.wav"
+    onnx_wav = args.listen_dir / f"{args.voice}_onnx.wav"
     save_wav(wav=reference.squeeze().cpu().numpy(), path=str(pytorch_wav), sample_rate=sr)
     save_wav(wav=np.asarray(cpu_out).squeeze(), path=str(onnx_wav), sample_rate=sr)
 
     size = args.out.stat().st_size
     digest = sha256(args.out)
     command = "python " + " ".join([sys.argv[0], *sys.argv[1:]])
-    evidence = f"""# Sanjaya ONNX export evidence
+    evidence = f"""# {name} ONNX export evidence
 
 - Command: `{command}`
-- Upstream: `{UPSTREAM_REPO}` @ `{UPSTREAM_REVISION}`
+- Upstream: `{voice.repo}` @ `{voice.revision}`
 - ONNX: `{args.out}`
 - ONNX size: {size} bytes ({size / 1024 / 1024:.2f} MiB)
 - ONNX SHA-256: `{digest}`
