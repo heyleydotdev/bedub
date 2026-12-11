@@ -320,7 +320,7 @@ const OPENER: &str = "xdg-open";
 /// Reveals a Log folder in the platform file manager.
 pub fn open_folder(folder: &Path) -> io::Result<()> {
     fs::create_dir_all(folder)?;
-    Command::new(OPENER).arg(folder).spawn().map(|_| ())
+    open_file(folder)
 }
 
 /// Opens a file with the platform's default application for it.

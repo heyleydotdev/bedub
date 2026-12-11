@@ -34,7 +34,7 @@ use gpui_kit::component::{
 use gpui_kit::{prelude::*, *};
 
 use crate::{
-    downloads::{self, Download, DownloadState, Downloads},
+    downloads::{Download, DownloadState, Downloads},
     logging::{self, Entry as LogEntry, Level as LogLevel, Source as LogSource},
     models,
     project::{app_data_dir, now_millis, untitled_name, visible_projects, Project, Sort, Store},
@@ -86,6 +86,8 @@ const HEADING_WEIGHT: FontWeight = FontWeight(530.);
 const BODY_WEIGHT: FontWeight = FontWeight(440.);
 /// How long typing must pause before the Script is written.
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
+/// How often the Download and Synthesis timers wake to collect progress.
+const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 actions!(
     bedub,
@@ -1177,9 +1179,7 @@ impl BedubApp {
         }
         self.downloads_ticking = true;
         cx.spawn(async move |this, cx| loop {
-            cx.background_executor()
-                .timer(downloads::POLL_INTERVAL)
-                .await;
+            cx.background_executor().timer(POLL_INTERVAL).await;
             let running = this
                 .update(cx, |this, cx| {
                     let running = this.downloads.poll();
@@ -1213,9 +1213,7 @@ impl BedubApp {
         }
         self.synthesis_ticking = true;
         cx.spawn(async move |this, cx| loop {
-            cx.background_executor()
-                .timer(downloads::POLL_INTERVAL)
-                .await;
+            cx.background_executor().timer(POLL_INTERVAL).await;
             let (running, failures) = this
                 .update(cx, |this, cx| {
                     let mut failures = Vec::new();
@@ -2424,7 +2422,8 @@ impl BedubApp {
         let app = cx.entity();
         let download = self.downloads[index].clone();
         let state = download.state;
-        let test_voice_enabled = can_test_voice(self.synthesis.snapshots()[index].state);
+        let test_voice_enabled = (state == DownloadState::Downloaded)
+            .then(|| can_test_voice(self.synthesis.snapshots()[index].state));
         let id = |suffix: &str| ElementId::Name(format!("{suffix}-{index}").into());
 
         let action = match state {
@@ -2526,7 +2525,7 @@ impl BedubApp {
                         let test_app = app.clone();
                         menu = menu.item(
                             PopupMenuItem::new("Test voice")
-                                .disabled(!test_voice_enabled)
+                                .disabled(!test_voice_enabled.unwrap_or(false))
                                 .on_click(move |_, _, cx| {
                                     test_app
                                         .update(cx, |this, cx| this.start_test_voice(index, cx));

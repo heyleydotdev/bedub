@@ -26,9 +26,6 @@ use crate::{
     project,
 };
 
-/// How often the app asks the engine for progress.
-pub const POLL_INTERVAL: Duration = Duration::from_millis(100);
-
 const HUB_URL: &str = "https://huggingface.co";
 const USER_AGENT: &str = concat!("bedub/", env!("CARGO_PKG_VERSION"));
 const CHUNK_BYTES: usize = 64 * 1024;
