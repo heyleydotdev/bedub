@@ -68,10 +68,11 @@ Download status line below.
 Weights live in `src/app.rs`: `HEADING_WEIGHT = 530`, `BODY_WEIGHT = 440`. Never use 700.
 
 `Geist Mono` is loaded alongside Geist for the Download queue's progress percentage, so its
-digits stay tabular as they tick, for the failed-download dialog's cause text in its code
-box, and for the Logs page's datetime column, so its digits stay aligned row to row. Those
-are the only places Geist Mono may be used; every other label, including the
-byte readout beside the percentage and prose in the Models section, stays Geist.
+digits stay tabular as they tick, for the cause text in the code box of the failed-download
+and Synthesis failed dialogs, and for the Logs page's datetime column, so its digits stay
+aligned row to row. Those are the only places Geist Mono may be used; every other label,
+including the byte readout beside the percentage and prose in the Models section, stays
+Geist.
 
 ### Heading Base
 

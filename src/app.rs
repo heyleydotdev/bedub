@@ -1,5 +1,4 @@
 use std::{
-    fs,
     path::{Path, PathBuf},
     rc::Rc,
     sync::mpsc::Receiver,
@@ -35,7 +34,7 @@ use gpui_kit::component::{
 use gpui_kit::{prelude::*, *};
 
 use crate::{
-    downloads::{self, Download, DownloadState, Downloads},
+    downloads::{Download, DownloadState, Downloads},
     logging::{self, Entry as LogEntry, Level as LogLevel, Source as LogSource},
     models,
     project::{app_data_dir, now_millis, untitled_name, visible_projects, Project, Sort, Store},
@@ -87,6 +86,8 @@ const HEADING_WEIGHT: FontWeight = FontWeight(530.);
 const BODY_WEIGHT: FontWeight = FontWeight(440.);
 /// How long typing must pause before the Script is written.
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
+/// How often the Download and Synthesis timers wake to collect progress.
+const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 actions!(
     bedub,
@@ -1178,9 +1179,7 @@ impl BedubApp {
         }
         self.downloads_ticking = true;
         cx.spawn(async move |this, cx| loop {
-            cx.background_executor()
-                .timer(downloads::POLL_INTERVAL)
-                .await;
+            cx.background_executor().timer(POLL_INTERVAL).await;
             let running = this
                 .update(cx, |this, cx| {
                     let running = this.downloads.poll();
@@ -1214,9 +1213,7 @@ impl BedubApp {
         }
         self.synthesis_ticking = true;
         cx.spawn(async move |this, cx| loop {
-            cx.background_executor()
-                .timer(downloads::POLL_INTERVAL)
-                .await;
+            cx.background_executor().timer(POLL_INTERVAL).await;
             let (running, failures) = this
                 .update(cx, |this, cx| {
                     let mut failures = Vec::new();
@@ -1266,28 +1263,29 @@ impl BedubApp {
         .detach();
     }
 
-    /// Writes a successful Test voice WAV; returns a failure for the timer to show.
+    /// Writes a successful Test voice WAV and opens it; returns a failure for the timer to show.
     fn finish_test_voice(&mut self, finished: synthesis::Finished) -> Option<(usize, String)> {
+        let index = finished.model;
         let bytes = match finished.result {
             Ok(bytes) => bytes,
             // The worker already logged this; the card only shows it.
-            Err(cause) => return Some((finished.model, cause)),
+            Err(cause) => return Some((index, cause)),
         };
-        let voice = models::CATALOGUE[finished.model].voice.name;
-        let dir = self.synthesis_dir.join(voice);
-        let path = dir.join(format!("{}.wav", now_millis()));
-        match fs::create_dir_all(&dir).and_then(|()| fs::write(&path, bytes)) {
-            Ok(()) => {
-                let _ = (self.open_test_voice)(&path);
+        let voice = models::CATALOGUE[index].voice.name;
+        let written =
+            synthesis::write_test_voice(&self.synthesis_dir, voice, &bytes).and_then(|path| {
+                (self.open_test_voice)(&path)
+                    .map_err(|error| format!("Could not open the Test voice file: {error}"))
+            });
+        match written {
+            Ok(()) => None,
+            Err(cause) => {
+                LogEntry::new(LogLevel::Error, LogSource::Synthesis, cause.clone())
+                    .model(models::CATALOGUE[index].repo)
+                    .write();
+                Some((index, cause))
             }
-            Err(error) => LogEntry::new(
-                LogLevel::Error,
-                LogSource::App,
-                format!("Could not write the Test voice file: {error}"),
-            )
-            .write(),
         }
-        None
     }
 
     fn open_delete_model_dialog(
@@ -2263,40 +2261,11 @@ impl BedubApp {
             return;
         };
         let title = format!("Downloading {} failed", model.voice.name);
-        let message = self.downloads[index]
+        let cause = self.downloads[index]
             .error
             .clone()
             .unwrap_or_else(|| "The download failed for an unknown reason.".to_owned());
-        window.open_dialog(cx, move |dialog, _, cx| {
-            dialog
-                .title(title.clone())
-                .bg(cx.theme().popover)
-                .width(px(DIALOG_WIDTH))
-                .overlay_closable(true)
-                .child(
-                    div()
-                        .w_full()
-                        .rounded(cx.theme().radius)
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .bg(cx.theme().muted)
-                        .p_3()
-                        .font_weight(BODY_WEIGHT)
-                        .child(
-                            Label::new(message.clone())
-                                .text_sm()
-                                .font_family(STATUS_FONT)
-                                .text_color(cx.theme().foreground),
-                        ),
-                )
-                .footer(
-                    dialog_footer(cx).mb(px(-DIALOG_PADDING)).child(
-                        Button::new("download-error-close")
-                            .label("Close")
-                            .on_click(|_, window, cx| window.close_dialog(cx)),
-                    ),
-                )
-        });
+        open_cause_dialog(title, None, cause, "download-error-close", window, cx);
     }
 
     fn open_synthesis_failed_dialog(
@@ -2309,48 +2278,14 @@ impl BedubApp {
         let Some(model) = models::CATALOGUE.get(index) else {
             return;
         };
-        let message = format!("Test voice for {} failed.", model.voice.name);
-        window.open_dialog(cx, move |dialog, _, cx| {
-            dialog
-                .title("Synthesis failed")
-                .bg(cx.theme().popover)
-                .width(px(DIALOG_WIDTH))
-                .overlay_closable(true)
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .font_weight(BODY_WEIGHT)
-                        .child(
-                            Label::new(message.clone())
-                                .text_sm()
-                                .text_color(cx.theme().foreground),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .rounded(cx.theme().radius)
-                                .border_1()
-                                .border_color(cx.theme().border)
-                                .bg(cx.theme().muted)
-                                .p_3()
-                                .child(
-                                    Label::new(cause.clone())
-                                        .text_sm()
-                                        .font_family(STATUS_FONT)
-                                        .text_color(cx.theme().foreground),
-                                ),
-                        ),
-                )
-                .footer(
-                    dialog_footer(cx).mb(px(-DIALOG_PADDING)).child(
-                        Button::new("synthesis-error-close")
-                            .label("Close")
-                            .on_click(|_, window, cx| window.close_dialog(cx)),
-                    ),
-                )
-        });
+        open_cause_dialog(
+            "Synthesis failed".to_owned(),
+            Some(format!("Test voice for {} failed.", model.voice.name)),
+            cause,
+            "synthesis-error-close",
+            window,
+            cx,
+        );
     }
 
     fn model_card(
@@ -2424,7 +2359,8 @@ impl BedubApp {
         let app = cx.entity();
         let download = self.downloads[index].clone();
         let state = download.state;
-        let test_voice_enabled = can_test_voice(self.synthesis.snapshots()[index].state);
+        let test_voice_enabled = (state == DownloadState::Downloaded)
+            .then(|| can_test_voice(self.synthesis.snapshots()[index].state));
         let id = |suffix: &str| ElementId::Name(format!("{suffix}-{index}").into());
 
         let action = match state {
@@ -2526,7 +2462,7 @@ impl BedubApp {
                         let test_app = app.clone();
                         menu = menu.item(
                             PopupMenuItem::new("Test voice")
-                                .disabled(!test_voice_enabled)
+                                .disabled(!test_voice_enabled.unwrap_or(false))
                                 .on_click(move |_, _, cx| {
                                     test_app
                                         .update(cx, |this, cx| this.start_test_voice(index, cx));
@@ -3167,6 +3103,56 @@ fn dialog_footer(cx: &App) -> DialogFooter {
         .font_weight(BODY_WEIGHT)
         .px_4()
         .py_3()
+}
+
+/// Opens a dialog with an optional message, a Geist Mono cause box and one Close button.
+fn open_cause_dialog(
+    title: String,
+    message: Option<String>,
+    cause: String,
+    close_id: &'static str,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let mut body = div().flex().flex_col().gap_2().font_weight(BODY_WEIGHT);
+        if let Some(message) = &message {
+            body = body.child(
+                Label::new(message.clone())
+                    .text_sm()
+                    .text_color(cx.theme().foreground),
+            );
+        }
+        dialog
+            .title(title.clone())
+            .bg(cx.theme().popover)
+            .width(px(DIALOG_WIDTH))
+            .overlay_closable(true)
+            .child(
+                body.child(
+                    div()
+                        .w_full()
+                        .rounded(cx.theme().radius)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().muted)
+                        .p_3()
+                        .child(
+                            Label::new(cause.clone())
+                                .text_sm()
+                                .font_family(STATUS_FONT)
+                                .text_color(cx.theme().foreground),
+                        ),
+                ),
+            )
+            .footer(
+                dialog_footer(cx).mb(px(-DIALOG_PADDING)).child(
+                    Button::new(close_id)
+                        .label("Close")
+                        .on_click(|_, window, cx| window.close_dialog(cx)),
+                ),
+            )
+    });
 }
 
 /// One labelled fact in the Model info dialog.
@@ -5586,7 +5572,6 @@ mod tests {
         let root = std::env::temp_dir().join(format!("bedub-test-failure-{}", now_millis()));
         let cleanup = root.clone();
         downloads::store_complete_model(&root, &models::CATALOGUE[0]);
-        let voice = models::CATALOGUE[0].voice.name;
         let repo = models::CATALOGUE[0].repo;
         let cause = "Synthesis failed: injected";
         let calls = Arc::new(Mutex::new(Vec::new()));
@@ -5626,7 +5611,7 @@ mod tests {
                 "the dialog title names the failure"
             );
             assert!(
-                drawn(window, &format!("Test voice for {voice} failed.")),
+                drawn(window, "Test voice for Sanjaya failed."),
                 "the dialog names the Voice"
             );
             assert!(drawn(window, cause), "the dialog shows the cause");
@@ -5666,6 +5651,53 @@ mod tests {
         .await;
 
         let _ = fs::remove_dir_all(cleanup);
+    }
+
+    #[gpui_kit::test]
+    async fn a_failed_test_voice_open_shows_the_dialog(cx: &mut TestAppContext) {
+        let (window, app) = open_bedub(cx);
+        open_settings_from_the_file_menu(cx, window, &app).await;
+        select_settings_section(cx, window, SettingsSection::Models);
+
+        let root = std::env::temp_dir().join(format!("bedub-test-open-{}", now_millis()));
+        let cleanup = root.clone();
+        downloads::store_complete_model(&root, &models::CATALOGUE[0]);
+        app.update(cx, |app, _| {
+            app.downloads = Downloads::at(root.clone(), "http://127.0.0.1:1");
+            app.synthesis_dir = root.join("synthesis");
+            app.open_test_voice = failing_open;
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.within("model-actions-0").click("popup", cx);
+            window.render_frame(cx);
+            window.within("popup-menu").click(1usize, cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            window.try_find("synthesis-error-close").is_some()
+        })
+        .await;
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                drawn(window, "Test voice for Sanjaya failed."),
+                "the dialog names the Voice"
+            );
+            assert!(
+                drawn(window, "Could not open the Test voice file: no audio app"),
+                "the dialog shows why opening failed"
+            );
+        })
+        .unwrap();
+
+        let _ = fs::remove_dir_all(cleanup);
+    }
+
+    fn failing_open(_: &Path) -> std::io::Result<()> {
+        Err(std::io::Error::other("no audio app"))
     }
 
     #[gpui_kit::test]
