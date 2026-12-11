@@ -63,7 +63,6 @@ class Voice:
     config: str
     onnx: str
     evidence: str
-    listen_prefix: str
 
 
 VOICES = {
@@ -74,7 +73,6 @@ VOICES = {
         "Sanjaya_config.json",
         "Sanjaya_170000.onnx",
         "evidence.md",
-        "sanjaya",
     ),
     "roshan": Voice(
         "dialoglk/SinhalaVITS-TTS-M2",
@@ -83,7 +81,6 @@ VOICES = {
         "Roshan_config.json",
         "Roshan_270000.onnx",
         "evidence_roshan.md",
-        "roshan",
     ),
     "nipunika": Voice(
         "dialoglk/SinhalaVITS-TTS-F1",
@@ -92,7 +89,6 @@ VOICES = {
         "Nipunika_config.json",
         "Nipunika_210000.onnx",
         "evidence_nipunika.md",
-        "nipunika",
     ),
     "sanuki": Voice(
         "dialoglk/SinhalaVITS-TTS-F2",
@@ -101,7 +97,6 @@ VOICES = {
         "Sanuki_config.json",
         "Sanuki_190000.onnx",
         "evidence_sanuki.md",
-        "sanuki",
     ),
 }
 DEFAULT_VOICE = "sanjaya"
@@ -684,8 +679,8 @@ def main(argv=None) -> int:
     from TTS.utils.audio.numpy_transforms import save_wav
 
     sr = model.config.audio.sample_rate
-    pytorch_wav = args.listen_dir / f"{voice.listen_prefix}_pytorch.wav"
-    onnx_wav = args.listen_dir / f"{voice.listen_prefix}_onnx.wav"
+    pytorch_wav = args.listen_dir / f"{args.voice}_pytorch.wav"
+    onnx_wav = args.listen_dir / f"{args.voice}_onnx.wav"
     save_wav(wav=reference.squeeze().cpu().numpy(), path=str(pytorch_wav), sample_rate=sr)
     save_wav(wav=np.asarray(cpu_out).squeeze(), path=str(onnx_wav), sample_rate=sr)
 

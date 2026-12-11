@@ -13,7 +13,7 @@ pub struct ModelFile {
     pub name: &'static str,
     /// The file's exact length, in bytes.
     pub bytes: u64,
-    /// The SHA-256 the file must have; weights carry one, small files only a size.
+    /// The SHA-256 the file must have; every catalogue file carries one.
     pub sha256: Option<&'static str>,
 }
 

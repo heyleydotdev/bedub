@@ -2,7 +2,7 @@
 //!
 //! One worker thread per running Model streams its files into `<file>.part`, resuming
 //! with HTTP Range requests. The disk is the source of truth: a finished file is renamed
-//! into place only after its size (and, for weights, SHA-256) checks out.
+//! into place only after its size and SHA-256 checks out.
 
 use std::{
     ffi::OsStr,
@@ -104,7 +104,7 @@ impl Downloads {
     }
 
     fn new(root: PathBuf, base_url: String) -> Self {
-        for entry in cleanup(&root) {
+        for entry in cleanup(&root, &models::CATALOGUE) {
             entry.write();
         }
         let count = models::CATALOGUE.len();
@@ -513,51 +513,91 @@ fn part_path(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Deletes what the catalogue no longer names, including the former upstream tree,
-/// and returns one entry per affected Model for the caller to write.
-fn cleanup(root: &Path) -> Vec<Entry> {
-    let mut affected = vec![false; models::CATALOGUE.len()];
-    for (index, model) in models::CATALOGUE.iter().enumerate() {
-        affected[index] = sweep(&model_dir(root, model), model);
+/// Deletes what `catalogue` no longer names, including the former upstream trees,
+/// and returns one entry per affected Model plus one per failed removal.
+fn cleanup(root: &Path, catalogue: &[Model]) -> Vec<Entry> {
+    let mut entries = Vec::new();
+    let mut affected = vec![false; catalogue.len()];
+    for (index, model) in catalogue.iter().enumerate() {
+        affected[index] = sweep(&model_dir(root, model), model, &mut entries);
     }
-    let former = root.join("dialoglk");
-    if former.exists() {
-        for (index, model) in models::CATALOGUE.iter().enumerate() {
+    for owner in owner_prefixes(catalogue) {
+        let tree = root.join(owner);
+        if !tree.exists() {
+            continue;
+        }
+        for (index, model) in catalogue.iter().enumerate() {
             affected[index] |= root.join(model.upstream).exists();
         }
-        remove_path(&former);
+        if is_dir(&tree) {
+            sweep_all(&tree, &mut entries);
+        } else {
+            remove_file(&tree, &mut entries);
+        }
     }
-    prune_empty(root);
-    affected
-        .into_iter()
-        .zip(&models::CATALOGUE)
-        .filter(|(affected, _)| *affected)
-        .map(|(_, model)| {
-            Entry::new(
-                Level::Info,
-                Source::Download,
-                "Removed files the catalogue no longer names",
-            )
-            .model(model.repo)
-        })
-        .collect()
+    prune_dir(root, true, &mut entries);
+    for (affected, model) in affected.into_iter().zip(catalogue) {
+        if affected {
+            entries.push(
+                Entry::new(
+                    Level::Info,
+                    Source::Download,
+                    "Removed files the catalogue no longer names",
+                )
+                .model(model.repo),
+            );
+        }
+    }
+    entries
+}
+
+/// The owner segment of each Model's upstream repository, deduplicated.
+fn owner_prefixes(catalogue: &[Model]) -> Vec<&'static str> {
+    let mut owners = Vec::new();
+    for model in catalogue {
+        if let Some((owner, _)) = model.upstream.rsplit_once('/') {
+            if !owners.contains(&owner) {
+                owners.push(owner);
+            }
+        }
+    }
+    owners
 }
 
 /// Removes everything in a Model's folder except the files the catalogue names and
 /// their parts; returns whether it removed anything.
-fn sweep(dir: &Path, model: &Model) -> bool {
-    if !is_dir(dir) {
-        return false;
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
+fn sweep(dir: &Path, model: &Model, entries: &mut Vec<Entry>) -> bool {
+    let Ok(readable) = fs::read_dir(dir) else {
         return false;
     };
     let mut removed = false;
-    for entry in entries.flatten() {
-        if keeps(model, &entry.file_name()) {
+    for entry in readable.flatten() {
+        if catalogue_names(model, &entry.file_name()) {
             continue;
         }
-        removed |= remove_path(&entry.path());
+        let path = entry.path();
+        removed |= if is_dir(&path) {
+            sweep_all(&path, entries)
+        } else {
+            remove_file(&path, entries)
+        };
+    }
+    removed
+}
+
+/// Removes every file below `dir` one at a time, leaving empty folders to pruning.
+fn sweep_all(dir: &Path, entries: &mut Vec<Entry>) -> bool {
+    let Ok(readable) = fs::read_dir(dir) else {
+        return false;
+    };
+    let mut removed = false;
+    for entry in readable.flatten() {
+        let path = entry.path();
+        removed |= if is_dir(&path) {
+            sweep_all(&path, entries)
+        } else {
+            remove_file(&path, entries)
+        };
     }
     removed
 }
@@ -568,49 +608,50 @@ fn is_dir(path: &Path) -> bool {
 }
 
 /// Whether `name` is a file the catalogue downloads, or the partial of one.
-fn keeps(model: &Model, name: &OsStr) -> bool {
+fn catalogue_names(model: &Model, name: &OsStr) -> bool {
     model.files.iter().any(|file| {
         name == OsStr::new(file.name) || name == OsStr::new(&format!("{}{PART_SUFFIX}", file.name))
     })
 }
 
-/// Deletes a file or a folder; returns whether it was there.
-fn remove_path(path: &Path) -> bool {
-    let Ok(metadata) = fs::symlink_metadata(path) else {
-        return false;
-    };
-    if metadata.is_dir() {
-        fs::remove_dir_all(path).is_ok()
-    } else {
-        fs::remove_file(path).is_ok()
-    }
-}
-
-/// Prunes empty folders below `root`, bottom-up, never removing `root` itself.
-fn prune_empty(root: &Path) {
-    let Ok(entries) = fs::read_dir(root) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if is_dir(&path) {
-            prune_dir(&path);
+/// Removes one file or symlink; a missing path is not a failure.
+fn remove_file(path: &Path, entries: &mut Vec<Entry>) -> bool {
+    match fs::remove_file(path) {
+        Ok(()) => true,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => {
+            entries.push(removal_error(path, error));
+            false
         }
     }
 }
 
-fn prune_dir(dir: &Path) {
-    let Ok(entries) = fs::read_dir(dir) else {
+fn removal_error(path: &Path, error: io::Error) -> Entry {
+    Entry::new(
+        Level::Error,
+        Source::Download,
+        format!("Could not remove {}: {error}", path.display()),
+    )
+}
+
+/// Prunes empty folders below `dir`, bottom-up; `is_root` keeps the downloads root itself.
+fn prune_dir(dir: &Path, is_root: bool, entries: &mut Vec<Entry>) {
+    let Ok(readable) = fs::read_dir(dir) else {
         return;
     };
-    let children: Vec<_> = entries.flatten().map(|entry| entry.path()).collect();
+    let children: Vec<_> = readable.flatten().map(|entry| entry.path()).collect();
     for child in children {
         if is_dir(&child) {
-            prune_dir(&child);
+            prune_dir(&child, false, entries);
         }
     }
-    if fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_none()) {
-        let _ = fs::remove_dir(dir);
+    if is_root {
+        return;
+    }
+    if fs::read_dir(dir).is_ok_and(|mut rest| rest.next().is_none()) {
+        if let Err(error) = fs::remove_dir(dir) {
+            entries.push(removal_error(dir, error));
+        }
     }
 }
 
@@ -843,7 +884,7 @@ mod tests {
                 name: "Test",
                 female: false,
             },
-            upstream: "test/upstream",
+            upstream: "former/upstream",
             repo: "test/repo",
             revision: "v1",
             files: Box::leak(files.into_boxed_slice()),
@@ -1568,6 +1609,87 @@ mod tests {
         let _ = fs::remove_dir_all(complete);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_file_that_cannot_be_removed_is_reported_with_its_path() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = temp_root("cleanup-failure");
+        let model = &models::CATALOGUE[0];
+        let dir = root.join(model.repo);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("obsolete.pth");
+        fs::write(&path, b"old").unwrap();
+        // Rust's delete ignores the readonly attribute on Windows, so hold a handle
+        // without delete sharing to make the removal fail the way a lock would.
+        let held = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+
+        let entries = cleanup(&root, &models::CATALOGUE);
+
+        assert!(path.exists(), "a failed removal leaves the file in place");
+        let error = entries
+            .iter()
+            .find(|entry| entry.level == Level::Error && entry.source == Source::Download)
+            .expect("the failed removal is reported");
+        assert!(error.message.contains("obsolete.pth"), "{}", error.message);
+
+        drop(held);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_finished_graph_and_partial_config_resume_after_a_scan() {
+        let graph = b"the full graph bytes".to_vec();
+        let config = b"the config bytes".to_vec();
+        let model = test_model(vec![
+            ModelFile {
+                name: "Voice_1.onnx",
+                bytes: graph.len() as u64,
+                sha256: Some(checksum(&graph)),
+            },
+            ModelFile {
+                name: "Voice_config.json",
+                bytes: config.len() as u64,
+                sha256: Some(checksum(&config)),
+            },
+        ]);
+        let (base_url, server) = serve(vec![("Voice_config.json", config.clone())], 1);
+        let root = temp_root("resume-partial-config");
+        let dir = root.join(model.repo);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("Voice_1.onnx"), &graph).unwrap();
+        fs::write(part_path(&dir.join("Voice_config.json")), &config[..4]).unwrap();
+
+        let paused = scan(&root, &model);
+
+        assert_eq!(paused.state, DownloadState::Paused);
+        assert_eq!(
+            paused.bytes,
+            (graph.len() + 4) as u64,
+            "the finished graph and the config's part are stored"
+        );
+
+        let outcome = finish(&model, &base_url, &root);
+
+        assert!(matches!(outcome, Finish::Done), "both files finish");
+        assert_eq!(
+            fs::read(dir.join("Voice_1.onnx")).unwrap(),
+            graph,
+            "the complete graph is left alone"
+        );
+        assert_eq!(fs::read(dir.join("Voice_config.json")).unwrap(), config);
+        assert_eq!(
+            server.join().unwrap(),
+            ["bytes=4-"],
+            "resume asks for the rest of the config"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
     #[test]
     fn cleanup_removes_obsolete_files_and_the_former_upstream_tree() {
         let root = temp_root("cleanup-obsolete");
@@ -1583,7 +1705,7 @@ mod tests {
         fs::write(old.join("Roshan_270000.pth"), b"weights").unwrap();
         fs::write(old.join("romanizer.py"), b"print()").unwrap();
 
-        let entries = cleanup(&root);
+        let entries = cleanup(&root, &models::CATALOGUE);
 
         assert!(!dir.join("assets").exists(), "an unnamed folder is removed");
         assert!(!dir.join("romanizer.py").exists());
@@ -1629,18 +1751,31 @@ mod tests {
 
     #[test]
     fn a_valid_part_survives_the_cleanup_and_still_resumes() {
+        let graph = b"the graph bytes".to_vec();
+        let model = test_model(vec![ModelFile {
+            name: "voice.onnx",
+            bytes: graph.len() as u64,
+            sha256: Some(checksum(&graph)),
+        }]);
+        let (base_url, server) = serve(vec![("voice.onnx", graph.clone())], 1);
         let root = temp_root("cleanup-valid-part");
-        let model = &models::CATALOGUE[0];
         let dir = root.join(model.repo);
         fs::create_dir_all(&dir).unwrap();
         let part = part_path(&dir.join(model.files[0].name));
-        fs::write(&part, b"ab").unwrap();
+        fs::write(&part, &graph[..4]).unwrap();
 
-        let downloads = Downloads::at(root.clone(), "http://127.0.0.1:9");
+        cleanup(&root, std::slice::from_ref(&model));
 
         assert!(part.exists(), "a named part is an in-progress download");
-        assert_eq!(downloads[0].state, DownloadState::Paused);
-        assert_eq!(downloads[0].bytes, 2);
+        let paused = scan(&root, &model);
+        assert_eq!(paused.state, DownloadState::Paused);
+        assert_eq!(paused.bytes, 4);
+
+        let outcome = finish(&model, &base_url, &root);
+
+        assert!(matches!(outcome, Finish::Done));
+        assert_eq!(fs::read(dir.join("voice.onnx")).unwrap(), graph);
+        assert_eq!(server.join().unwrap(), ["bytes=4-"]);
         let _ = fs::remove_dir_all(root);
     }
 
@@ -1669,7 +1804,7 @@ mod tests {
         assert_eq!(
             fs::read_dir(&old).unwrap().count(),
             3,
-            "the obsolete files stay for the cleanup ticket"
+            "the scan ignores old upstream copies; cleanup removes them"
         );
         let _ = fs::remove_dir_all(root);
     }
