@@ -131,18 +131,7 @@ impl TestVoice {
                     this.typing.reset();
                     return;
                 }
-                let replacement = match event.edits() {
-                    [(edit, after)] => {
-                        let inserted = after.slice(edit.start_byte..edit.new_end_byte).to_string();
-                        this.typing
-                            .on_edit(edit.start_byte, edit.old_end_byte, &inserted)
-                    }
-                    _ => {
-                        this.typing.reset();
-                        None
-                    }
-                };
-                let Some(replacement) = replacement else {
+                let Some(replacement) = this.typing.on_edits(event.edits()) else {
                     return;
                 };
                 let epoch = this.typing.epoch();
@@ -152,6 +141,7 @@ impl TestVoice {
                     if this.typing.epoch() != epoch {
                         return;
                     }
+                    this.typing.applied();
                     text.update(cx, |state, cx| {
                         state.set_selected_range(replacement.range, cx);
                         state.replace(replacement.text, window, cx);
@@ -167,7 +157,7 @@ impl TestVoice {
             app,
             model,
             text,
-            typing: crate::transliterate::LatinTyping::new(),
+            typing: crate::transliterate::LatinTyping::default(),
             phase: Phase::Ready,
             take: None,
             player: None,
@@ -201,12 +191,6 @@ impl TestVoice {
     #[cfg(test)]
     pub fn text_value(&self, cx: &App) -> String {
         self.text.read(cx).value().to_string()
-    }
-
-    /// The text field itself, so the app's window tests can type character by character.
-    #[cfg(test)]
-    pub fn input(&self) -> Entity<TextareaState> {
-        self.text.clone()
     }
 
     /// Replaces the text field's contents, for the app's window tests.
@@ -708,12 +692,7 @@ impl Render for TestVoice {
             .app
             .read_with(cx, |app, _| app.sinhala_input())
             .unwrap_or(true);
-        let mode_label = if sinhala { "සිං" } else { "EN" };
-        let mode_tooltip = if sinhala {
-            "Typing Sinhala from Singlish"
-        } else {
-            "Typing English"
-        };
+        let (mode_label, mode_tooltip, mode_accessibility) = crate::app::input_mode_toggle(sinhala);
         let text = Textarea::new(&self.text)
             .h(px(76.))
             .disabled(busy)
@@ -750,7 +729,7 @@ impl Render for TestVoice {
                                     .font_family(SINHALA_FONT)
                                     .label(mode_label)
                                     .tooltip(mode_tooltip)
-                                    .accessibility_label("Typing language")
+                                    .accessibility_label(mode_accessibility)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.toggle_input_mode(cx);
                                         window.focus(&this.text.read(cx).focus_handle(cx), cx);

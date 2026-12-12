@@ -94,6 +94,17 @@ const HEADING_WEIGHT: FontWeight = FontWeight(530.);
 pub(crate) const BODY_WEIGHT: FontWeight = FontWeight(440.);
 /// The font that carries Sinhala; Geist has no Sinhala glyphs.
 pub(crate) const SINHALA_FONT: &str = "Noto Sans Sinhala";
+
+/// The `සිං`/`EN` Input mode toggle's label, tooltip and accessible name.
+pub(crate) fn input_mode_toggle(sinhala_input: bool) -> (&'static str, &'static str, &'static str) {
+    let (label, tooltip) = if sinhala_input {
+        ("සිං", "Typing Sinhala from Singlish")
+    } else {
+        ("EN", "Typing English")
+    };
+    (label, tooltip, "Input mode")
+}
+
 /// How often the Download and Synthesis timers wake to collect progress.
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -693,19 +704,7 @@ impl BedubApp {
                     this.composer.typing.reset();
                     return;
                 }
-                let replacement = match event.edits() {
-                    [(edit, after)] => {
-                        let inserted = after.slice(edit.start_byte..edit.new_end_byte).to_string();
-                        this.composer
-                            .typing
-                            .on_edit(edit.start_byte, edit.old_end_byte, &inserted)
-                    }
-                    _ => {
-                        this.composer.typing.reset();
-                        None
-                    }
-                };
-                let Some(replacement) = replacement else {
+                let Some(replacement) = this.composer.typing.on_edits(event.edits()) else {
                     return;
                 };
                 let epoch = this.composer.typing.epoch();
@@ -715,6 +714,7 @@ impl BedubApp {
                     if this.composer.typing.epoch() != epoch {
                         return;
                     }
+                    this.composer.typing.applied();
                     text.update(cx, |state, cx| {
                         state.set_selected_range(replacement.range, cx);
                         state.replace(replacement.text, window, cx);
@@ -799,7 +799,7 @@ impl BedubApp {
                 start,
                 end,
                 text,
-                typing: crate::transliterate::LatinTyping::new(),
+                typing: crate::transliterate::LatinTyping::default(),
                 voice: None,
                 editing: None,
             },
@@ -3207,16 +3207,8 @@ impl BedubApp {
         } else {
             "Add line"
         };
-        let mode_label = if self.settings.sinhala_input {
-            "සිං"
-        } else {
-            "EN"
-        };
-        let mode_tooltip = if self.settings.sinhala_input {
-            "Typing Sinhala from Singlish"
-        } else {
-            "Typing English"
-        };
+        let (mode_label, mode_tooltip, mode_accessibility) =
+            input_mode_toggle(self.settings.sinhala_input);
 
         div()
             .px_4()
@@ -3299,7 +3291,7 @@ impl BedubApp {
                                     .font_family(SINHALA_FONT)
                                     .label(mode_label)
                                     .tooltip(mode_tooltip)
-                                    .accessibility_label("Typing language")
+                                    .accessibility_label(mode_accessibility)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         let enabled = !this.settings.sinhala_input;
                                         this.set_sinhala_input(enabled, cx);
@@ -3975,8 +3967,8 @@ mod tests {
             ClickOptions, ElementSnapshot, TestAppContextExt as _, TestQueryExt as _,
             TestWindowExt as _,
         },
-        AnyWindowHandle, AppContext as _, Entity, MouseButton, NavigationDirection, ScrollDelta,
-        TestAppContext, WindowOptions,
+        AnyWindowHandle, AppContext as _, Entity, Focusable as _, MouseButton, NavigationDirection,
+        ScrollDelta, TestAppContext, WindowOptions,
     };
     use std::{
         fs,
@@ -6235,22 +6227,18 @@ mod tests {
 
     #[gpui_kit::test]
     fn typing_singlish_into_the_composer_writes_sinhala(cx: &mut TestAppContext) {
-        use gpui_kit::EntityInputHandler as _;
         let (window, app, dir, project) = open_bedub_with_project(cx, "composer-transliteration");
         cx.update_window(window, |_, window, cx| {
             app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+            let text = app.read(cx).composer.text.clone();
+            window.focus(&text.read(cx).focus_handle(cx), cx);
         })
         .unwrap();
         for letter in ["a", "m", "m", "a", "a"] {
-            cx.update_window(window, |_, window, cx| {
-                let text = app.read(cx).composer.text.clone();
-                text.update(cx, |state, cx| {
-                    state.replace_text_in_range(None, letter, window, cx);
-                });
-            })
-            .unwrap();
+            cx.update_window(window, |_, window, cx| window.input(letter, cx))
+                .unwrap();
+            cx.run_until_parked();
         }
-        cx.run_until_parked();
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             assert_eq!(
@@ -6272,12 +6260,10 @@ mod tests {
                 "backspace rewinds the Latin word, not a Sinhala cluster"
             );
             app.update(cx, |app, cx| app.set_sinhala_input(false, cx));
-            let text = app.read(cx).composer.text.clone();
-            text.update(cx, |state, cx| {
-                state.replace_text_in_range(None, "x", window, cx);
-            });
         })
         .unwrap();
+        cx.update_window(window, |_, window, cx| window.input("x", cx))
+            .unwrap();
         cx.run_until_parked();
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
@@ -6299,8 +6285,54 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn clicking_the_input_mode_toggle_keeps_the_composer_focused(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "composer-input-mode");
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+            let text = app.read(cx).composer.text.clone();
+            window.focus(&text.read(cx).focus_handle(cx), cx);
+            window.render_frame(cx);
+            window.click("composer-input-mode", cx);
+        })
+        .unwrap();
+
+        assert!(
+            !cx.read(|cx| app.read(cx).sinhala_input()),
+            "the toggle switches to English"
+        );
+        let path = cx.read(|cx| app.read(cx).settings_path.clone());
+        assert!(
+            !crate::settings::load(&path).sinhala_input,
+            "the choice is written to disk"
+        );
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let text = app.read(cx).composer.text.clone();
+            assert!(
+                text.read(cx).focus_handle(cx).is_focused(window),
+                "the click leaves the caret in the text field"
+            );
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| window.input("x", cx))
+            .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                app.read(cx).composer.text.read(cx).value().to_string(),
+                "x",
+                "typing stays Latin in English mode"
+            );
+        })
+        .unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
     async fn typing_singlish_into_the_test_voice_writes_sinhala(cx: &mut TestAppContext) {
-        use gpui_kit::EntityInputHandler as _;
         let (window, app) = open_bedub(cx);
         open_settings_from_the_file_menu(cx, window, &app).await;
         select_settings_section(cx, window, SettingsSection::Models);
@@ -6331,13 +6363,8 @@ mod tests {
         .unwrap();
 
         for letter in ["a", "m", "m", "a", "a"] {
-            cx.update_window(window, |_, window, cx| {
-                let input = view.read(cx).input();
-                input.update(cx, |state, cx| {
-                    state.replace_text_in_range(None, letter, window, cx);
-                });
-            })
-            .unwrap();
+            cx.update_window(window, |_, window, cx| window.input(letter, cx))
+                .unwrap();
             cx.run_until_parked();
         }
         cx.update_window(window, |_, window, cx| {
@@ -6361,13 +6388,10 @@ mod tests {
                 "backspace rewinds the Latin word, not a Sinhala cluster"
             );
             app.update(cx, |app, cx| app.set_sinhala_input(false, cx));
-            window.render_frame(cx);
-            let input = view.read(cx).input();
-            input.update(cx, |state, cx| {
-                state.replace_text_in_range(None, "x", window, cx);
-            });
         })
         .unwrap();
+        cx.update_window(window, |_, window, cx| window.input("x", cx))
+            .unwrap();
         cx.run_until_parked();
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
@@ -6384,6 +6408,73 @@ mod tests {
             !crate::settings::load(&path).sinhala_input,
             "the input mode is remembered"
         );
+
+        let _ = fs::remove_dir_all(cleanup);
+    }
+
+    #[gpui_kit::test]
+    async fn clicking_the_input_mode_toggle_keeps_the_test_voice_focused(cx: &mut TestAppContext) {
+        let (window, app) = open_bedub(cx);
+        open_settings_from_the_file_menu(cx, window, &app).await;
+        select_settings_section(cx, window, SettingsSection::Models);
+
+        let root = std::env::temp_dir().join(format!("bedub-test-mode-{}", now_millis()));
+        let cleanup = root.clone();
+        store_test_voice_model(&app, &root, cx);
+        open_test_voice(window, cx);
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            window
+                .try_find_by_label("Test voice \u{2014} Sanjaya")
+                .is_some()
+        })
+        .await;
+
+        let view = cx.read(|cx| {
+            app.read(cx)
+                .test_voice
+                .as_ref()
+                .expect("the dialog is open")
+                .1
+                .clone()
+        });
+        cx.update_window(window, |_, window, cx| {
+            view.update(cx, |view, cx| view.set_text("", window, cx));
+            window.focus(&view.read(cx).focus_handle(cx), cx);
+            window.render_frame(cx);
+            window.click("test-voice-input-mode", cx);
+        })
+        .unwrap();
+
+        assert!(
+            !cx.read(|cx| app.read(cx).sinhala_input()),
+            "the toggle switches to English"
+        );
+        let path = cx.read(|cx| app.read(cx).settings_path.clone());
+        assert!(
+            !crate::settings::load(&path).sinhala_input,
+            "the choice is written to disk"
+        );
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                view.read(cx).focus_handle(cx).is_focused(window),
+                "the click leaves the caret in the text field"
+            );
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| window.input("x", cx))
+            .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                view.read(cx).text_value(cx),
+                "x",
+                "typing stays Latin in English mode"
+            );
+        })
+        .unwrap();
 
         let _ = fs::remove_dir_all(cleanup);
     }
