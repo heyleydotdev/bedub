@@ -247,9 +247,11 @@ impl LatinTyping {
     /// Reacts to one edit: the user replaced `start..old_end` with `inserted`.
     /// Returns the rewrite to apply, or `None` when the text is left alone.
     pub fn on_edit(&mut self, start: usize, old_end: usize, inserted: &str) -> Option<Replacement> {
-        if self.word.as_ref().is_some_and(|word| {
-            start == word.start && !inserted.is_ascii()
-        }) {
+        if self
+            .word
+            .as_ref()
+            .is_some_and(|word| start == word.start && inserted == transliterate(&word.latin))
+        {
             // Our own rewrite of the word, already applied; it is not user input.
             return None;
         }
@@ -287,7 +289,7 @@ impl LatinTyping {
             // A separator or a paste ends the word; its Sinhala is already written.
             return None;
         }
-        if old_end > start && old_end == end && start >= word.start {
+        if inserted.is_empty() && old_end > start && old_end == end && start >= word.start {
             word.latin.pop();
             let text = transliterate(&word.latin);
             let range = word.start..start;
@@ -502,5 +504,30 @@ mod tests {
         let mut text = String::new();
         type_into(&mut typing, &mut text, 0, 0, "m");
         assert_eq!(text, "ම්");
+    }
+
+    #[test]
+    fn an_undo_replacement_stops_composing_without_rewriting() {
+        let mut typing = LatinTyping::new();
+        let mut text = String::new();
+        for letter in ["a", "m", "m", "a", "a"] {
+            let end = text.len();
+            type_into(&mut typing, &mut text, end, end, letter);
+        }
+        assert_eq!(text, "අම්මා");
+
+        // Undo replays the word's previous rendering as one replacement. It
+        // starts at the word and ends at the word's end, but it is not a backspace.
+        let rendered_len = text.len();
+        text.replace_range(0..rendered_len, "අම්මa");
+        assert!(
+            typing.on_edit(0, rendered_len, "අම්මa").is_none(),
+            "the undo result is left alone"
+        );
+
+        // Composing stopped: the next letter starts a new word at the cursor.
+        let end = text.len();
+        type_into(&mut typing, &mut text, end, end, "b");
+        assert_eq!(text, "අම්මaබ්");
     }
 }
