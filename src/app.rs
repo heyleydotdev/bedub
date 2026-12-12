@@ -672,12 +672,13 @@ impl BedubApp {
         composer_subs.push(cx.subscribe_in(
             &text,
             window,
-            |this, _, event: &InputEvent, window, cx| {
+            |this, _, event: &InputEvent, window, cx| match event {
+                // The submit button follows whether the draft has text.
+                InputEvent::Change => cx.notify(),
                 // Shift+Enter inserts a newline and still reports PressEnter; only
                 // the plain Enter submits.
-                if let InputEvent::PressEnter { shift: false, .. } = event {
-                    this.submit_composer(window, cx);
-                }
+                InputEvent::PressEnter { shift: false, .. } => this.submit_composer(window, cx),
+                _ => {}
             },
         ));
 
@@ -3144,89 +3145,101 @@ impl BedubApp {
             .clone()
             .unwrap_or_else(|| "None".to_owned());
         let app = cx.entity();
+        let text = self.composer.text.read(cx);
+        let empty = text.value().trim().is_empty();
+        let submit_label = if self.composer.editing.is_some() {
+            "Update line"
+        } else {
+            "Add line"
+        };
 
         div()
-            .id("editor-composer")
-            .flex()
-            .flex_col()
-            .gap_3()
-            .bg(cx.theme().secondary)
-            .border_t_1()
-            .border_color(cx.theme().border)
             .px_4()
             .py_4()
             .child(
-                Textarea::new(&self.composer.text)
-                    .aria_label("Text")
-                    .w_full()
-                    .bg(cx.theme().muted)
-                    .font_family(SINHALA_FONT),
-            )
-            .child(
                 div()
+                    .id("editor-composer")
                     .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(Self::composer_time_input(
-                        &self.composer.start,
-                        "composer-start",
-                        "Start",
-                        cx,
-                    ))
-                    .child(Self::composer_time_input(
-                        &self.composer.end,
-                        "composer-end",
-                        "End",
-                        cx,
-                    ))
+                    .flex_col()
+                    .bg(cx.theme().muted)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .rounded(cx.theme().radius)
                     .child(
-                        div().w(px(VOICE_COLUMN_WIDTH)).flex_none().child(
-                            Button::new("composer-voice")
-                                .label(voice)
-                                .ghost()
-                                .w_full()
-                                .justify_start()
-                                .bg(cx.theme().muted)
-                                .dropdown_caret(true)
-                                .tooltip("Voice")
-                                .accessibility_label("Voice")
-                                .dropdown_menu(move |menu, _, cx| {
-                                    let names =
-                                        app.read_with(cx, |app, _| app.downloaded_voice_names());
-                                    let mut menu = menu.min_w(px(VOICE_COLUMN_WIDTH));
-                                    if names.is_empty() {
-                                        return menu.item(
-                                            PopupMenuItem::new("No downloaded voices")
-                                                .disabled(true),
-                                        );
-                                    }
-                                    for name in names {
-                                        let app = app.clone();
-                                        let chosen = name.to_owned();
-                                        menu = menu.item(PopupMenuItem::new(name).on_click(
-                                            move |_, _, cx| {
-                                                app.update(cx, |this, cx| {
-                                                    this.composer.voice = Some(chosen.clone());
-                                                    cx.notify();
-                                                });
-                                            },
-                                        ));
-                                    }
-                                    menu
-                                }),
-                        ),
+                        Textarea::new(&self.composer.text)
+                            .aria_label("Text")
+                            .appearance(false)
+                            .bordered(false)
+                            .w_full()
+                            .font_family(SINHALA_FONT),
                     )
-                    .child(div().flex_1())
                     .child(
-                        Button::new("composer-submit")
-                            .primary()
-                            .label(if self.composer.editing.is_some() {
-                                "Update"
-                            } else {
-                                "Add"
-                            })
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.submit_composer(window, cx)),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .px_2()
+                            .pb_2()
+                            .child(Self::composer_time_input(
+                                &self.composer.start,
+                                "composer-start",
+                                "Start",
+                            ))
+                            .child(Self::composer_time_input(
+                                &self.composer.end,
+                                "composer-end",
+                                "End",
+                            ))
+                            .child(
+                                div().w(px(VOICE_COLUMN_WIDTH)).flex_none().child(
+                                    Button::new("composer-voice")
+                                        .label(voice)
+                                        .w_full()
+                                        .justify_start()
+                                        .dropdown_caret(true)
+                                        .tooltip("Voice")
+                                        .accessibility_label("Voice")
+                                        .dropdown_menu(move |menu, _, cx| {
+                                            let names = app.read_with(cx, |app, _| {
+                                                app.downloaded_voice_names()
+                                            });
+                                            let mut menu = menu.min_w(px(VOICE_COLUMN_WIDTH));
+                                            if names.is_empty() {
+                                                return menu.item(
+                                                    PopupMenuItem::new("No downloaded voices")
+                                                        .disabled(true),
+                                                );
+                                            }
+                                            for name in names {
+                                                let app = app.clone();
+                                                let chosen = name.to_owned();
+                                                menu =
+                                                    menu.item(PopupMenuItem::new(name).on_click(
+                                                        move |_, _, cx| {
+                                                            app.update(cx, |this, cx| {
+                                                                this.composer.voice =
+                                                                    Some(chosen.clone());
+                                                                cx.notify();
+                                                            });
+                                                        },
+                                                    ));
+                                            }
+                                            menu
+                                        }),
+                                ),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                Button::new("composer-submit")
+                                    .primary()
+                                    .icon(IconName::ArrowUp)
+                                    .rounded_full()
+                                    .disabled(empty)
+                                    .tooltip(submit_label)
+                                    .accessibility_label(submit_label)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.submit_composer(window, cx)
+                                    })),
                             ),
                     ),
             )
@@ -3238,18 +3251,11 @@ impl BedubApp {
         state: &Entity<InputState>,
         id: &'static str,
         label: &'static str,
-        cx: &App,
     ) -> AnyElement {
         div()
             .w(px(TIME_COLUMN_WIDTH))
             .flex_none()
-            .child(
-                Input::new(state)
-                    .id(id)
-                    .aria_label(label)
-                    .w_full()
-                    .bg(cx.theme().muted),
-            )
+            .child(Input::new(state).id(id).aria_label(label).w_full())
             .into_any_element()
     }
 
@@ -5874,10 +5880,10 @@ mod tests {
             window.render_frame(cx);
             let composer = window.within("editor-composer");
             assert!(
-                composer.try_find_by_label("Add").is_some(),
+                composer.try_find_by_label("Add line").is_some(),
                 "the button adds while no line is loaded"
             );
-            assert!(composer.try_find_by_label("Update").is_none());
+            assert!(composer.try_find_by_label("Update line").is_none());
         })
         .unwrap();
 
@@ -5890,10 +5896,41 @@ mod tests {
             window.render_frame(cx);
             let composer = window.within("editor-composer");
             assert!(
-                composer.try_find_by_label("Update").is_some(),
+                composer.try_find_by_label("Update line").is_some(),
                 "the button updates while a line is loaded"
             );
-            assert!(composer.try_find_by_label("Add").is_none());
+            assert!(composer.try_find_by_label("Add line").is_none());
+        })
+        .unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn editor_submit_button_is_disabled_until_the_draft_has_text(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "composer-disabled");
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        cx.update_window(window, |_, window, cx| {
+            let composer = window.within("editor-composer");
+            assert_eq!(
+                composer.find_by_label("Add line").disabled(),
+                Some(true),
+                "the button is disabled while the draft is empty"
+            );
+
+            window.input("By button", cx);
+            window.render_frame(cx);
+            let composer = window.within("editor-composer");
+            assert_ne!(
+                composer.find_by_label("Add line").disabled(),
+                Some(true),
+                "typing enables the button"
+            );
         })
         .unwrap();
 
