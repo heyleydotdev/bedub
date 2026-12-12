@@ -203,6 +203,12 @@ impl TestVoice {
         self.text.read(cx).value().to_string()
     }
 
+    /// The text field itself, so the app's window tests can type character by character.
+    #[cfg(test)]
+    pub fn input(&self) -> Entity<TextareaState> {
+        self.text.clone()
+    }
+
     /// Replaces the text field's contents, for the app's window tests.
     #[cfg(test)]
     pub fn set_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {

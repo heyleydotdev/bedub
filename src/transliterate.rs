@@ -458,4 +458,49 @@ mod tests {
         type_into(&mut typing, &mut text, 0, 0, "hello there");
         assert_eq!(text, "hello there");
     }
+
+    #[test]
+    fn the_composing_word_ignores_its_own_rewrite() {
+        let mut typing = LatinTyping::new();
+        let mut text = String::new();
+        text.push('a');
+        let replacement = typing
+            .on_edit(0, 0, "a")
+            .expect("the first letter is replaced with Sinhala");
+        text.replace_range(replacement.range.clone(), &replacement.text);
+
+        // The field reports the programmatic rewrite as an edit of its own.
+        assert!(
+            typing
+                .on_edit(replacement.range.start, text.len(), &replacement.text)
+                .is_none(),
+            "the rewrite is not user input and must not be rendered again"
+        );
+        assert_eq!(text, "අ");
+
+        // The word survives the echo: the next keystroke extends it.
+        let end = text.len();
+        type_into(&mut typing, &mut text, end, end, "m");
+        assert_eq!(text, "අම්");
+    }
+
+    #[test]
+    fn a_reset_starts_a_new_generation_and_a_fresh_word() {
+        let mut typing = LatinTyping::new();
+        let mut text = String::new();
+        type_into(&mut typing, &mut text, 0, 0, "a");
+        let queued = typing.epoch();
+
+        typing.reset();
+        assert_ne!(
+            queued,
+            typing.epoch(),
+            "a rewrite queued before the reset is stale"
+        );
+
+        // The cleared field starts over: the next letter is a new word.
+        let mut text = String::new();
+        type_into(&mut typing, &mut text, 0, 0, "m");
+        assert_eq!(text, "ම්");
+    }
 }
