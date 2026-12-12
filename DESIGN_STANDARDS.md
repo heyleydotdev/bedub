@@ -68,11 +68,13 @@ Script text, and a bottom border; hover paints the row's full width. The compose
 background or divider of its own: `px_4 py_4` around one `muted` box with a 1px border and the
 kit radius. The box stacks a borderless, transparent three-row textarea over one row: the
 Start and End inputs and the Voice selector in the same bordered field chrome on the start
-edge, and a circular `primary` up-arrow button on the end edge. The button is disabled while
-the draft has no text; its accessibility label and tooltip are Add line or Update line. Enter
-or the button adds or updates the line; Esc clears the draft. A refused draft is silent: the
-composer never shows a validation message. A Script line is one line: committing collapses
-line breaks and repeated spaces to one space, so the stored text never holds a break.
+edge, a compact `සිං`/`EN` toggle beside them, and a circular `primary` up-arrow button on the
+end edge. The toggle switches the field between Transliteration and plain Latin, and its
+choice is remembered. The button is disabled while the draft has no text; its accessibility
+label and tooltip are Add line or Update line. Enter or the button adds or updates the line;
+Esc clears the draft. A refused draft is silent: the composer never shows a validation
+message. A Script line is one line: committing collapses line breaks and repeated spaces to
+one space, so the stored text never holds a break.
 
 ## Typography
 

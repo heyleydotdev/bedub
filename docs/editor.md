@@ -16,7 +16,8 @@ the next line pinned below it.
 - The composer has no surface of its own: `px_4 py_4` around one `muted` box with a 1px
   border and the kit radius. The box stacks a borderless, transparent three-row Text field in
   Noto Sans Sinhala over one row: the Start and End fields (110px each), the Voice selector
-  (160px) in the same bordered field chrome, and a circular up-arrow button on the end edge.
+  (160px) in the same bordered field chrome, a compact `සිං`/`EN` toggle beside them, and a
+  circular up-arrow button on the end edge.
   The button is disabled while the draft is empty; its tooltip and accessibility label read
   Add line, or Update line while a line is loaded.
 
@@ -29,6 +30,8 @@ the next line pinned below it.
   typed with Shift+Enter is collapsed to a space when the line is committed.
 - Clicking a row loads its four values into the composer. Enter or the arrow updates that line
   in place and returns the composer to add mode; adds always append to the bottom.
+- The `සිං`/`EN` toggle switches the Text field between Transliteration and plain Latin; the
+  choice is shared with the Test voice field and remembered across launches.
 - Start and End accept `MM:SS.mmm`, `MM:SS` or plain seconds (`83.5`) and always display
   canonically (`00:01:23.500`). A new line starts at the previous line's end (0 for the
   first) and ends two seconds later; both are editable.

@@ -30,8 +30,8 @@ so any correct Unicode spelling works; the input method is the only missing piec
 - The current word is held as Latin while it is being typed and re-rendered after every
   keystroke, so backspace removes the last Latin letter rather than a Sinhala cluster.
   A word is committed when the user types a separator.
-- Each Sinhala field carries an explicit Sinhala/English mode, because Scripts mix Sinhala
-  with English words and names.
+- Each Sinhala field shows a `සිං`/`EN` toggle, and the two share one remembered Input mode,
+  because Scripts mix Sinhala with English words and names.
 
 ## Considered Options
 

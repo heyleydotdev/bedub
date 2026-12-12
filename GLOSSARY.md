@@ -61,7 +61,7 @@ _Avoid_: Phonetic font, conversion, IME, Singlish input
 
 **Input mode**:
 Whether a Sinhala text field transliterates typed Latin into Sinhala or inserts the Latin as
-typed. Switched per field.
+typed. Each field shows a `සිං`/`EN` toggle, and both fields share one remembered Input mode.
 _Avoid_: Keyboard, layout, language
 
 **Model**:
