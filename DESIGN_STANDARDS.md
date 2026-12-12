@@ -61,15 +61,18 @@ the page body.
 
 ## Editor
 
-The Editor is a vertical stack: Page header, the Script's lines, then the composer band pinned
+The Editor is a vertical stack: Page header, the Script's lines, then the composer pinned
 to the bottom. Only the line list scrolls; the composer never does. Lines are full-bleed rows
 with no column header: `px_4 py_3`, a muted meta line (Start → End · Voice) above the wrapped
-Script text, and a bottom border; hover paints the row's full width. The composer band uses the
-`secondary` surface, a 1px top border and `px_4 py_4`: a three-row textarea over one row holding
-Start, End, Voice and the Add or Update button. Enter or the button adds or updates the line;
-Esc clears the draft. A refused draft is silent: the composer never shows a validation
-message. A Script line is one line: committing collapses line breaks and repeated spaces to
-one space, so the stored text never holds a break.
+Script text, and a bottom border; hover paints the row's full width. The composer has no
+background or divider of its own: `px_4 py_4` around one `muted` box with a 1px border and the
+kit radius. The box stacks a borderless, transparent three-row textarea over one row: the
+Start and End inputs and the Voice selector in the same bordered field chrome on the start
+edge, and a circular `primary` up-arrow button on the end edge. The button is disabled while
+the draft has no text; its accessibility label and tooltip are Add line or Update line. Enter
+or the button adds or updates the line; Esc clears the draft. A refused draft is silent: the
+composer never shows a validation message. A Script line is one line: committing collapses
+line breaks and repeated spaces to one space, so the stored text never holds a break.
 
 ## Typography
 
@@ -115,9 +118,9 @@ the percentage and prose in the Models section, stays Geist.
 
 ### Surfaces
 
-- `muted` `#292929` — background of project cards, text inputs, the search field, and the
-  segmented filter and sort button groups; a step above the popover, whose surface is the
-  same neutral
+- `muted` `#292929` — background of project cards, text inputs, the search field, the Editor
+  composer box, and the segmented filter and sort button groups; a step above the popover,
+  whose surface is the same neutral
 - `accent` `neutral-700` — background of a card under the pointer
 - `popover` `neutral-800` — background of dialogs and popovers
 - `secondary` `#1f1f1f` — background of the dialog footer band, sidebar, title bar, status bar

@@ -8,38 +8,41 @@ the next line pinned below it.
 - The Page header shows the Project name; the page-level save error, when there is one, sits
   in a danger band directly beneath it.
 - The body is a vertical stack with no outer padding: the Script list fills the space and
-  scrolls on its own; the composer band is pinned to the bottom and never scrolls.
+  scrolls on its own; the composer is pinned to the bottom and never scrolls.
 - The list has no column heading. Each line is a full-width row with `px_4 py_3`: a muted
   meta line (`Start → End · Voice`) above the line's text, set in Noto Sans Sinhala and
   wrapped in full; rows are separated by 1px borders and the whole row is clickable. A
   Script with no lines shows a centred `No lines yet. Type below and press Enter.`
-- The composer band uses the `secondary` surface, a 1px top border and `px_4 py_4`: a
-  three-row Text field in Noto Sans Sinhala over one row with the Start and End fields
-  (110px each), the Voice selector (160px) and the Add button on the end edge. The button
-  reads Update while a line is loaded.
+- The composer has no surface of its own: `px_4 py_4` around one `muted` box with a 1px
+  border and the kit radius. The box stacks a borderless, transparent three-row Text field in
+  Noto Sans Sinhala over one row: the Start and End fields (110px each), the Voice selector
+  (160px) in the same bordered field chrome, and a circular up-arrow button on the end edge.
+  The button is disabled while the draft is empty; its tooltip and accessibility label read
+  Add line, or Update line while a line is loaded.
 
 ## Behaviour
 
-- Typing a line and pressing Enter in any composer field, or pressing Add, adds it to the
-  bottom of the Script. The list scrolls to show the new line. The form clears, the next
+- Typing a line and pressing Enter in any composer field, or pressing the arrow, adds it to
+  the bottom of the Script. The list scrolls to show the new line. The draft clears, the next
   draft's start follows the last line's end, and the Voice defaults to the last line's Voice,
   else the first downloaded Voice, else `None`. A Script line is stored as one line: a break
   typed with Shift+Enter is collapsed to a space when the line is committed.
-- Clicking a row loads its four values into the composer. Enter updates that line in place
-  and returns the form to add mode; adds always append to the bottom.
+- Clicking a row loads its four values into the composer. Enter or the arrow updates that line
+  in place and returns the composer to add mode; adds always append to the bottom.
 - Start and End accept `MM:SS.mmm`, `MM:SS` or plain seconds (`83.5`) and always display
   canonically (`00:01:23.500`). A new line starts at the previous line's end (0 for the
   first) and ends two seconds later; both are editable.
 - Enter is refused when a time cannot be read, when End is not after Start, or when the
-  trimmed text is empty; the refusal is silent, with no message under the form. Adding a line
-  checks nothing against its neighbours: gaps and overlaps are allowed.
-- Escape clears the form and returns it to add mode. A line being edited is not changed.
+  trimmed text is empty; the refusal is silent, with no message under the composer. Adding a
+  line checks nothing against its neighbours: gaps and overlaps are allowed.
+- Escape clears the draft and returns the composer to add mode. A line being edited is not
+  changed.
 - The Voice menu lists only downloaded Models' Voices; with none downloaded it says
   `No downloaded voices` and the selector reads `None`. A line whose stored Voice's Model is
   no longer downloaded keeps its Voice, shown muted and marked `(not downloaded)`; the
   composer can replace it.
 - A line is deleted from its row's right-click context menu, immediately, without a
-  confirmation. Deleting the line loaded in the composer clears the form. No undo.
+  confirmation. Deleting the line loaded in the composer clears the draft. No undo.
 - Times and Voices are stored and displayed; Synthesis does not use them yet.
 
 ## Saving
