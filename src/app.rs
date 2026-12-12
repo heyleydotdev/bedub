@@ -6299,6 +6299,96 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    async fn typing_singlish_into_the_test_voice_writes_sinhala(cx: &mut TestAppContext) {
+        use gpui_kit::EntityInputHandler as _;
+        let (window, app) = open_bedub(cx);
+        open_settings_from_the_file_menu(cx, window, &app).await;
+        select_settings_section(cx, window, SettingsSection::Models);
+
+        let root = std::env::temp_dir().join(format!("bedub-test-typing-{}", now_millis()));
+        let cleanup = root.clone();
+        store_test_voice_model(&app, &root, cx);
+        open_test_voice(window, cx);
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            window
+                .try_find_by_label("Test voice \u{2014} Sanjaya")
+                .is_some()
+        })
+        .await;
+
+        let view = cx.read(|cx| {
+            app.read(cx)
+                .test_voice
+                .as_ref()
+                .expect("the dialog is open")
+                .1
+                .clone()
+        });
+        cx.update_window(window, |_, window, cx| {
+            view.update(cx, |view, cx| view.set_text("", window, cx));
+            window.focus(&view.read(cx).focus_handle(cx), cx);
+        })
+        .unwrap();
+
+        for letter in ["a", "m", "m", "a", "a"] {
+            cx.update_window(window, |_, window, cx| {
+                let input = view.read(cx).input();
+                input.update(cx, |state, cx| {
+                    state.replace_text_in_range(None, letter, window, cx);
+                });
+            })
+            .unwrap();
+            cx.run_until_parked();
+        }
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                view.read(cx).text_value(cx),
+                "අම්මා",
+                "typing Latin turns the word into Sinhala as it grows"
+            );
+        })
+        .unwrap();
+
+        cx.update_window(window, |_, window, cx| window.press("backspace", cx))
+            .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                view.read(cx).text_value(cx),
+                "අම්ම",
+                "backspace rewinds the Latin word, not a Sinhala cluster"
+            );
+            app.update(cx, |app, cx| app.set_sinhala_input(false, cx));
+            window.render_frame(cx);
+            let input = view.read(cx).input();
+            input.update(cx, |state, cx| {
+                state.replace_text_in_range(None, "x", window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                view.read(cx).text_value(cx),
+                "අම්මx",
+                "English mode leaves Latin as typed"
+            );
+        })
+        .unwrap();
+
+        let path = cx.read(|cx| app.read(cx).settings_path.clone());
+        assert!(
+            !crate::settings::load(&path).sinhala_input,
+            "the input mode is remembered"
+        );
+
+        let _ = fs::remove_dir_all(cleanup);
+    }
+
+    #[gpui_kit::test]
     fn editor_defaults_the_voice_to_the_first_downloaded_model(cx: &mut TestAppContext) {
         let (window, app, dir, project) = open_bedub_with_project(cx, "composer-voice");
         let root = std::env::temp_dir().join(format!("bedub-editor-voice-{}", now_millis()));
