@@ -23,6 +23,8 @@ pub struct Settings {
     pub auto_save: bool,
     /// Resume partial Model downloads found when the app starts.
     pub resume_downloads: bool,
+    /// Transliterate Latin typed into the Sinhala fields; off types Latin as-is.
+    pub sinhala_input: bool,
 }
 
 impl Default for Settings {
@@ -31,6 +33,7 @@ impl Default for Settings {
             sort: Sort::Modified,
             auto_save: true,
             resume_downloads: false,
+            sinhala_input: true,
         }
     }
 }
@@ -98,12 +101,21 @@ mod tests {
     }
 
     #[test]
+    fn an_older_file_without_the_input_mode_still_transliterates() {
+        let path = temp("older-file");
+        fs::write(&path, r#"{"auto_save":false}"#).unwrap();
+        assert!(load(&path).sinhala_input);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
     fn round_trips_every_field() {
         let path = temp("round-trip");
         let settings = Settings {
             sort: Sort::Name,
             auto_save: false,
             resume_downloads: true,
+            sinhala_input: false,
         };
         save(&settings, &path).unwrap();
         assert_eq!(load(&path), settings);

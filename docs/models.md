@@ -30,6 +30,8 @@ Downloads go to `<app-data>/Bedub/models/<repository>/` (APPDATA on Windows,
 - A Downloaded Model's menu offers `Test voice` after `Model Info`. It is disabled while
   that Model's Synthesis job is queued, loading, generating or cancelling. It opens a dialog
   prefilled with the sample sentence; `Generate` synthesises the edited Sinhala text. The
+  field transliterates Singlish as it is typed, and its `සිං`/`EN` toggle shares the
+  remembered Input mode with the Editor composer. The
   Text label's row carries the status on its right: `Waiting for another voice…`, `Loading
   the model…`, `Generating audio…`, then `Done`, or `Cancelling…` / `Cancelled` after a
   cancel. An idle dialog shows no status. The player is always visible but inactive until a

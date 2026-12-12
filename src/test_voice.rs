@@ -9,7 +9,7 @@ use gpui_kit::{
     assets::IconName,
     component::{
         button::{Button, ButtonVariants as _},
-        input::{InputEvent, Textarea, TextareaState},
+        input::{InputEditsEvent, InputEvent, Textarea, TextareaState},
         label::Label,
         progress::ProgressCircle,
         slider::{Slider, SliderEvent, SliderState, SliderValue},
@@ -42,6 +42,8 @@ pub struct TestVoice {
     app: WeakEntity<BedubApp>,
     model: usize,
     text: Entity<TextareaState>,
+    /// The Latin word being typed into `text`, transliterated as it grows.
+    typing: crate::transliterate::LatinTyping,
     phase: Phase,
     take: Option<Take>,
     player: Option<Player>,
@@ -109,11 +111,44 @@ impl TestVoice {
         });
 
         let mut subscriptions = Vec::new();
-        subscriptions.push(cx.subscribe(&text, |_, _, event: &InputEvent, cx| {
-            if let InputEvent::Change = event {
-                cx.notify();
-            }
-        }));
+        subscriptions.push(
+            cx.subscribe(&text, |this, _, event: &InputEvent, cx| match event {
+                InputEvent::Change => cx.notify(),
+                // A finished word must not keep offsets into a field it no longer owns.
+                InputEvent::Blur => this.typing.reset(),
+                _ => {}
+            }),
+        );
+        subscriptions.push(cx.subscribe_in(
+            &text,
+            window,
+            |this, text, event: &InputEditsEvent, window, cx| {
+                let enabled = this
+                    .app
+                    .read_with(cx, |app, _| app.sinhala_input())
+                    .unwrap_or(true);
+                if !enabled {
+                    this.typing.reset();
+                    return;
+                }
+                let Some(replacement) = this.typing.on_edits(event.edits()) else {
+                    return;
+                };
+                let epoch = this.typing.epoch();
+                let text = text.clone();
+                cx.defer_in(window, move |this, window, cx| {
+                    // A reset (new text, blur) makes this rewrite stale.
+                    if this.typing.epoch() != epoch {
+                        return;
+                    }
+                    this.typing.applied();
+                    text.update(cx, |state, cx| {
+                        state.set_selected_range(replacement.range, cx);
+                        state.replace(replacement.text, window, cx);
+                    });
+                });
+            },
+        ));
         subscriptions.push(cx.subscribe(&slider, |this, _, event: &SliderEvent, cx| {
             this.on_slider(event, cx)
         }));
@@ -122,6 +157,7 @@ impl TestVoice {
             app,
             model,
             text,
+            typing: crate::transliterate::LatinTyping::default(),
             phase: Phase::Ready,
             take: None,
             player: None,
@@ -140,6 +176,17 @@ impl TestVoice {
         self.text.read(cx).focus_handle(cx)
     }
 
+    fn toggle_input_mode(&mut self, cx: &mut Context<Self>) {
+        let app = self.app.clone();
+        app.update(cx, |app, cx| {
+            let enabled = !app.sinhala_input();
+            app.set_sinhala_input(enabled, cx);
+        })
+        .ok();
+        self.typing.reset();
+        cx.notify();
+    }
+
     /// The text field's current contents, for the app's window tests.
     #[cfg(test)]
     pub fn text_value(&self, cx: &App) -> String {
@@ -149,6 +196,7 @@ impl TestVoice {
     /// Replaces the text field's contents, for the app's window tests.
     #[cfg(test)]
     pub fn set_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.typing.reset();
         self.text
             .update(cx, |state, cx| state.set_value(text, window, cx));
         cx.notify();
@@ -640,6 +688,11 @@ impl TestVoice {
 impl Render for TestVoice {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let busy = self.busy();
+        let sinhala = self
+            .app
+            .read_with(cx, |app, _| app.sinhala_input())
+            .unwrap_or(true);
+        let (mode_label, mode_tooltip, mode_accessibility) = crate::app::input_mode_toggle(sinhala);
         let text = Textarea::new(&self.text)
             .h(px(76.))
             .disabled(busy)
@@ -661,9 +714,27 @@ impl Render for TestVoice {
                     .w_full()
                     .h(px(20.))
                     .child(
-                        Label::new("Text")
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Label::new("Text")
+                                    .text_sm()
+                                    .text_color(cx.theme().muted_foreground),
+                            )
+                            .child(
+                                Button::new("test-voice-input-mode")
+                                    .compact()
+                                    .font_family(SINHALA_FONT)
+                                    .label(mode_label)
+                                    .tooltip(mode_tooltip)
+                                    .accessibility_label(mode_accessibility)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_input_mode(cx);
+                                        window.focus(&this.text.read(cx).focus_handle(cx), cx);
+                                    })),
+                            ),
                     )
                     .when_some(self.status(cx), |this, status| this.child(status)),
             )
