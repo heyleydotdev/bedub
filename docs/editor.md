@@ -27,8 +27,8 @@ the next line pinned below it.
   draft's start follows the last line's end, and the Voice defaults to the last line's Voice,
   else the first downloaded Voice, else `None`. A Script line is stored as one line: a break
   typed with Shift+Enter is collapsed to a space when the line is committed.
-- Clicking a row loads its four values into the composer. Enter updates that line in place
-  and returns the composer to add mode; adds always append to the bottom.
+- Clicking a row loads its four values into the composer. Enter or the arrow updates that line
+  in place and returns the composer to add mode; adds always append to the bottom.
 - Start and End accept `MM:SS.mmm`, `MM:SS` or plain seconds (`83.5`) and always display
   canonically (`00:01:23.500`). A new line starts at the previous line's end (0 for the
   first) and ends two seconds later; both are editable.

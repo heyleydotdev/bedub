@@ -30,7 +30,8 @@ use gpui_kit::component::{
     switch::Switch,
     tag::Tag,
     v_virtual_list, ActiveTheme as _, Disableable as _, GlobalState, Icon, Selectable as _,
-    Sizable as _, TitleBar, VirtualListScrollHandle, WindowExt as _, TITLE_BAR_HEIGHT,
+    Sizable as _, ThemeStyled as _, TitleBar, VirtualListScrollHandle, WindowExt as _,
+    TITLE_BAR_HEIGHT,
 };
 use gpui_kit::{prelude::*, *};
 
@@ -3233,7 +3234,7 @@ impl BedubApp {
                                 Button::new("composer-submit")
                                     .primary()
                                     .icon(IconName::ArrowUp)
-                                    .rounded_full()
+                                    .rounded_full_style(cx)
                                     .disabled(empty)
                                     .tooltip(submit_label)
                                     .accessibility_label(submit_label)
@@ -5926,6 +5927,7 @@ mod tests {
             window.input("By button", cx);
             window.render_frame(cx);
             let composer = window.within("editor-composer");
+            // A disabled element reports Some(true); an enabled one reports no flag.
             assert_ne!(
                 composer.find_by_label("Add line").disabled(),
                 Some(true),
@@ -6031,6 +6033,35 @@ mod tests {
             None,
             "the form returns to add mode"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn editor_update_button_updates_the_loaded_line(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "composer-update-button");
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+            window.input("First line", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("script-line-0", cx);
+            app.update(cx, |app, cx| {
+                app.composer
+                    .text
+                    .update(cx, |state, cx| state.set_value("Updated line", window, cx));
+            });
+            window.click("composer-submit", cx);
+        })
+        .unwrap();
+
+        let script = cx.read(|cx| app.read(cx).open.as_ref().unwrap().script.clone());
+        assert_eq!(script.len(), 1, "updating does not append a second line");
+        assert_eq!(script[0].text, "Updated line");
 
         let _ = fs::remove_dir_all(&dir);
     }
