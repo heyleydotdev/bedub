@@ -5,6 +5,8 @@
 //! (`maa` -> මා). Letters Latin lacks use Shift (`N` ණ, `L` ළ, `T` ඨ, `D` ඩ, `S` ශ).
 //! The scheme itself is documented here rather than copied from that keyboard's data.
 
+use gpui_kit::component::input::{InputEdit, Rope};
+
 /// A matched unit of the Latin input.
 #[derive(Clone, Copy)]
 enum Token {
@@ -211,12 +213,15 @@ pub fn transliterate(word: &str) -> String {
 /// The word being typed: its Latin source and where its Sinhala rendering sits.
 #[derive(Default)]
 pub struct LatinTyping {
-    word: Option<Word>,
+    word: Option<ComposingWord>,
     /// Bumped by [`LatinTyping::reset`], so a queued rewrite can tell it is stale.
     epoch: u64,
+    /// A rewrite is queued but has not landed; the next edit's offsets describe
+    /// the text before it, so the word cannot be extended.
+    pending: bool,
 }
 
-struct Word {
+struct ComposingWord {
     latin: String,
     start: usize,
     rendered_len: usize,
@@ -224,19 +229,23 @@ struct Word {
 
 /// The Sinhala rewrite to put over the user's edit.
 pub struct Replacement {
+    /// The byte range of the field text this rewrite replaces.
     pub range: std::ops::Range<usize>,
+    /// The Sinhala text to put in its place.
     pub text: String,
 }
 
 impl LatinTyping {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// Stops composing. The field keeps the Sinhala it already shows.
     pub fn reset(&mut self) {
         self.word = None;
+        self.pending = false;
         self.epoch += 1;
+    }
+
+    /// The queued rewrite has landed; the next edit starts from the rewritten text.
+    pub fn applied(&mut self) {
+        self.pending = false;
     }
 
     /// The current generation; a rewrite scheduled for another one must not run.
@@ -244,9 +253,31 @@ impl LatinTyping {
         self.epoch
     }
 
+    /// Reacts to one input edit event. Only a single plain edit is composing
+    /// input; a paste, undo or selection change stops the word.
+    pub fn on_edits(&mut self, edits: &[(InputEdit, Rope)]) -> Option<Replacement> {
+        match edits {
+            [(edit, after)] => {
+                let inserted = after.slice(edit.start_byte..edit.new_end_byte).to_string();
+                self.on_edit(edit.start_byte, edit.old_end_byte, &inserted)
+            }
+            _ => {
+                self.reset();
+                None
+            }
+        }
+    }
+
     /// Reacts to one edit: the user replaced `start..old_end` with `inserted`.
     /// Returns the rewrite to apply, or `None` when the text is left alone.
     pub fn on_edit(&mut self, start: usize, old_end: usize, inserted: &str) -> Option<Replacement> {
+        if self.pending {
+            // The queued rewrite has not landed, so these offsets describe text
+            // that is about to change. Leave the typing as typed, like a paste,
+            // and drop the rewrite.
+            self.reset();
+            return None;
+        }
         if self
             .word
             .as_ref()
@@ -261,15 +292,12 @@ impl LatinTyping {
             let letter = letter?;
             let text = transliterate(letter);
             let rendered_len = text.len();
-            self.word = Some(Word {
+            self.word = Some(ComposingWord {
                 latin: letter.to_owned(),
                 start,
                 rendered_len,
             });
-            return Some(Replacement {
-                range: start..start + letter.len(),
-                text,
-            });
+            return self.rewrite(start..start + letter.len(), text);
         };
         let end = word.start + word.rendered_len;
         if let Some(letter) = letter {
@@ -280,10 +308,7 @@ impl LatinTyping {
                 let range_end = end + letter.len();
                 let range_start = word.start;
                 self.word = Some(word);
-                return Some(Replacement {
-                    range: range_start..range_end,
-                    text,
-                });
+                return self.rewrite(range_start..range_end, text);
             }
         } else if start == end && old_end == start {
             // A separator or a paste ends the word; its Sinhala is already written.
@@ -294,13 +319,19 @@ impl LatinTyping {
             let text = transliterate(&word.latin);
             let range = word.start..start;
             if word.latin.is_empty() {
-                return Some(Replacement { range, text });
+                return self.rewrite(range, text);
             }
             word.rendered_len = text.len();
             self.word = Some(word);
-            return Some(Replacement { range, text });
+            return self.rewrite(range, text);
         }
         None
+    }
+
+    /// Queues one rewrite for the field to apply after this update.
+    fn rewrite(&mut self, range: std::ops::Range<usize>, text: String) -> Option<Replacement> {
+        self.pending = true;
+        Some(Replacement { range, text })
     }
 }
 
@@ -408,13 +439,14 @@ mod tests {
     ) {
         text.replace_range(start..old_end, inserted);
         if let Some(replacement) = typing.on_edit(start, old_end, inserted) {
+            typing.applied();
             text.replace_range(replacement.range, &replacement.text);
         }
     }
 
     #[test]
     fn live_typing_rewrites_the_word_as_it_grows() {
-        let mut typing = LatinTyping::new();
+        let mut typing = LatinTyping::default();
         let mut text = String::new();
         for letter in ["a", "m", "m", "a", "a"] {
             let end = text.len();
@@ -425,7 +457,7 @@ mod tests {
 
     #[test]
     fn backspace_rewinds_the_latin_word() {
-        let mut typing = LatinTyping::new();
+        let mut typing = LatinTyping::default();
         let mut text = String::new();
         for letter in ["a", "m"] {
             let end = text.len();
@@ -441,7 +473,7 @@ mod tests {
 
     #[test]
     fn a_separator_ends_the_word_and_the_next_letter_starts_another() {
-        let mut typing = LatinTyping::new();
+        let mut typing = LatinTyping::default();
         let mut text = String::new();
         for letter in ["a", "m", "m", "a", " "] {
             let end = text.len();
@@ -455,7 +487,7 @@ mod tests {
 
     #[test]
     fn a_paste_is_left_as_typed() {
-        let mut typing = LatinTyping::new();
+        let mut typing = LatinTyping::default();
         let mut text = String::new();
         type_into(&mut typing, &mut text, 0, 0, "hello there");
         assert_eq!(text, "hello there");
@@ -463,12 +495,13 @@ mod tests {
 
     #[test]
     fn the_composing_word_ignores_its_own_rewrite() {
-        let mut typing = LatinTyping::new();
+        let mut typing = LatinTyping::default();
         let mut text = String::new();
         text.push('a');
         let replacement = typing
             .on_edit(0, 0, "a")
             .expect("the first letter is replaced with Sinhala");
+        typing.applied();
         text.replace_range(replacement.range.clone(), &replacement.text);
 
         // The field reports the programmatic rewrite as an edit of its own.
@@ -488,7 +521,7 @@ mod tests {
 
     #[test]
     fn a_reset_starts_a_new_generation_and_a_fresh_word() {
-        let mut typing = LatinTyping::new();
+        let mut typing = LatinTyping::default();
         let mut text = String::new();
         type_into(&mut typing, &mut text, 0, 0, "a");
         let queued = typing.epoch();
@@ -508,7 +541,7 @@ mod tests {
 
     #[test]
     fn an_undo_replacement_stops_composing_without_rewriting() {
-        let mut typing = LatinTyping::new();
+        let mut typing = LatinTyping::default();
         let mut text = String::new();
         for letter in ["a", "m", "m", "a", "a"] {
             let end = text.len();
@@ -529,5 +562,84 @@ mod tests {
         let end = text.len();
         type_into(&mut typing, &mut text, end, end, "b");
         assert_eq!(text, "අම්මaබ්");
+    }
+
+    #[test]
+    fn a_second_edit_before_the_rewrite_lands_leaves_the_text_as_typed() {
+        let mut typing = LatinTyping::default();
+        let mut text = String::new();
+        text.push('a');
+        let queued = typing
+            .on_edit(0, 0, "a")
+            .expect("the first letter is replaced with Sinhala");
+        let epoch = typing.epoch();
+
+        // The rewrite is still queued when the next keystroke arrives, so its
+        // offsets describe the text before the rewrite.
+        text.push('m');
+        assert!(
+            typing.on_edit(1, 1, "m").is_none(),
+            "a second edit before the rewrite lands is left alone"
+        );
+        assert_ne!(epoch, typing.epoch(), "the queued rewrite is dropped");
+
+        // The field discards the stale rewrite; the text it typed stays Latin.
+        if typing.epoch() == epoch {
+            text.replace_range(queued.range, &queued.text);
+        }
+        assert_eq!(text, "am");
+
+        // Typing afterwards starts a fresh word rather than extending the old one.
+        let end = text.len();
+        type_into(&mut typing, &mut text, end, end, "b");
+        assert_eq!(text, "amබ්");
+    }
+
+    #[test]
+    fn a_digit_inside_the_word_stops_composing_and_passes_through() {
+        let mut typing = LatinTyping::default();
+        let mut text = String::new();
+        type_into(&mut typing, &mut text, 0, 0, "a");
+        let end = text.len();
+        type_into(&mut typing, &mut text, end, end, "m");
+        assert_eq!(text, "අම්");
+
+        // A digit inside the rendered word is not composing input.
+        text.replace_range(3..3, "1");
+        assert!(
+            typing.on_edit(3, 3, "1").is_none(),
+            "a digit is left as typed"
+        );
+        assert_eq!(text, "අ1ම්");
+
+        // Composing stopped: the next letter starts a new word at the cursor.
+        let end = text.len();
+        type_into(&mut typing, &mut text, end, end, "k");
+        assert_eq!(text, "අ1ම්ක්");
+    }
+
+    #[test]
+    fn replacing_a_selection_at_the_word_start_stops_composing() {
+        let mut typing = LatinTyping::default();
+        let mut text = String::new();
+        for letter in ["a", "m", "m", "a", "a"] {
+            let end = text.len();
+            type_into(&mut typing, &mut text, end, end, letter);
+        }
+        assert_eq!(text, "අම්මා");
+
+        // Selecting the word and typing a letter replaces it as one edit.
+        let selected = text.len();
+        text.replace_range(0..selected, "a");
+        assert!(
+            typing.on_edit(0, selected, "a").is_none(),
+            "a selection replacement is not a keystroke and is left alone"
+        );
+        assert_eq!(text, "a");
+
+        // Composing stopped: the next letter starts a new word at the cursor.
+        let end = text.len();
+        type_into(&mut typing, &mut text, end, end, "m");
+        assert_eq!(text, "aම්");
     }
 }
