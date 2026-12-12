@@ -48,6 +48,12 @@ The screen where a Project's Script is written: the list of **Script lines** wit
 for the next line pinned below it.
 _Avoid_: Text view, writer, transcript view, subtitle editor
 
+**Composer**:
+The Editor's single rounded box for writing the next Script line: the line's text at the top,
+with its Start, End and Voice below. It adds a line at the bottom, or updates the line it was
+loaded from.
+_Avoid_: Input, form, chat box, editor box
+
 **Model**:
 A speech-synthesis model Bedub can run locally: one Voice, its ONNX network and its config, taken from the Model catalogue. Its identity is the assets repository the app downloads it from; the upstream Hugging Face repository is provenance. Downloading a Model stores its files on the user's machine.
 _Avoid_: Checkpoint, weights, model file, upstream repository
