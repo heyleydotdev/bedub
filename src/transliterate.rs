@@ -248,7 +248,7 @@ impl LatinTyping {
     /// Returns the rewrite to apply, or `None` when the text is left alone.
     pub fn on_edit(&mut self, start: usize, old_end: usize, inserted: &str) -> Option<Replacement> {
         if self.word.as_ref().is_some_and(|word| {
-            start == word.start && inserted.chars().any(|character| !character.is_ascii())
+            start == word.start && !inserted.is_ascii()
         }) {
             // Our own rewrite of the word, already applied; it is not user input.
             return None;
