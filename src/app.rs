@@ -1703,21 +1703,16 @@ impl BedubApp {
         let Some(project) = self.open.as_mut() else {
             return;
         };
-        let appended = match editing {
-            Some(index) if index < project.script.len() => {
-                project.script[index] = line;
-                false
-            }
+        match editing {
+            Some(index) if index < project.script.len() => project.script[index] = line,
             _ => {
                 project.script.push(line);
-                true
+                // Only a new line moves the list; an update keeps the reader's place.
+                self.editor_scroll.scroll_to_bottom();
             }
-        };
+        }
         self.save_after_change();
         self.reset_composer(window, cx);
-        if appended {
-            self.editor_scroll.scroll_to_bottom();
-        }
         window.focus(&self.composer.text.read(cx).focus_handle(cx), cx);
         cx.notify();
     }
@@ -3321,17 +3316,11 @@ impl BedubApp {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(Self::time_label(start, line.start_ms.is_some(), cx))
+                    .child(Label::new(start).text_sm().text_color(muted))
                     .child(Label::new("\u{2192}").text_sm().text_color(muted))
-                    .child(Self::time_label(end, line.end_ms.is_some(), cx))
+                    .child(Label::new(end).text_sm().text_color(muted))
                     .child(Label::new("\u{00b7}").text_sm().text_color(muted))
-                    .child(Label::new(voice).text_sm().text_color(
-                        if line.voice.is_none() || voice_missing {
-                            muted
-                        } else {
-                            cx.theme().foreground
-                        },
-                    )),
+                    .child(Label::new(voice).text_sm().text_color(muted)),
             )
             .child(
                 Label::new(line.text.clone())
@@ -3340,18 +3329,6 @@ impl BedubApp {
                     .text_sm()
                     .font_family(SINHALA_FONT),
             )
-            .into_any_element()
-    }
-
-    /// One row's time, muted on a line saved before timing.
-    fn time_label(text: String, timed: bool, cx: &App) -> AnyElement {
-        Label::new(text)
-            .text_sm()
-            .text_color(if timed {
-                cx.theme().foreground
-            } else {
-                cx.theme().muted_foreground
-            })
             .into_any_element()
     }
 }
@@ -3910,8 +3887,8 @@ mod tests {
             ClickOptions, ElementSnapshot, TestAppContextExt as _, TestQueryExt as _,
             TestWindowExt as _,
         },
-        AnyWindowHandle, AppContext as _, Entity, MouseButton, NavigationDirection, TestAppContext,
-        WindowOptions,
+        AnyWindowHandle, AppContext as _, Entity, MouseButton, NavigationDirection, ScrollDelta,
+        TestAppContext, WindowOptions,
     };
     use std::{
         fs,
@@ -3991,6 +3968,18 @@ mod tests {
     /// How tall a named element's contents are, so a page header can be proven one row.
     fn row_height(window: &mut gpui_kit::Window, scope: &'static str) -> f32 {
         bottom_of(window, scope) - top_of(window, scope)
+    }
+
+    /// A Script long enough to overflow the Editor's list.
+    fn forty_line_script() -> Vec<crate::script::ScriptLine> {
+        (0..40u64)
+            .map(|index| crate::script::ScriptLine {
+                text: format!("Line {index}"),
+                start_ms: Some(index * 1_000),
+                end_ms: Some(index * 1_000 + 1_000),
+                voice: None,
+            })
+            .collect()
     }
 
     /// A Synthesis runner that records the worker's calls and never touches a GPU.
@@ -5688,9 +5677,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn editor_pins_the_composer_below_the_script_lines_without_a_column_header(
-        cx: &mut TestAppContext,
-    ) {
+    fn editor_pins_the_composer_below_the_script_lines(cx: &mut TestAppContext) {
         let (window, app, dir, project) = open_bedub_with_project(cx, "composer-pinned");
         cx.update_window(window, |_, window, cx| {
             app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
@@ -5705,6 +5692,24 @@ mod tests {
                 top_of(window, "editor-composer") >= bottom_of(window, "editor-script"),
                 "the composer sits below the Script list"
             );
+        })
+        .unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn editor_paints_no_script_column_header(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "composer-headerless");
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+            window.input("First line", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
             for header in ["Start", "End", "Voice", "Text"] {
                 assert!(
                     !drawn(window, header),
@@ -5720,14 +5725,7 @@ mod tests {
     #[gpui_kit::test]
     fn editor_scrolls_to_the_newest_line_after_adding(cx: &mut TestAppContext) {
         let (window, app, dir, project) = open_bedub_with_project(cx, "composer-scroll");
-        let lines: Vec<_> = (0..40u64)
-            .map(|index| crate::script::ScriptLine {
-                text: format!("Line {index}"),
-                start_ms: Some(index * 1_000),
-                end_ms: Some(index * 1_000 + 1_000),
-                voice: None,
-            })
-            .collect();
+        let lines = forty_line_script();
         app.update(cx, |app, _| {
             app.store.save_script(&project.id, &lines).unwrap()
         });
@@ -5737,7 +5735,15 @@ mod tests {
             window.render_frame(cx);
             window.input("Newest line", cx);
             window.press("enter", cx);
+        })
+        .unwrap();
+
+        cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
+            assert!(
+                drawn(window, "Newest line"),
+                "the newest line is painted at the bottom"
+            );
         })
         .unwrap();
 
@@ -5751,16 +5757,46 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn editor_composer_stays_pinned_while_the_list_scrolls(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "composer-pinned-scroll");
+        let lines = forty_line_script();
+        app.update(cx, |app, _| {
+            app.store.save_script(&project.id, &lines).unwrap()
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let before = top_of(window, "editor-composer");
+            window.scroll(
+                "script-line-0",
+                ScrollDelta::Pixels(point(px(0.), px(-200.))),
+                cx,
+            );
+            assert!(
+                app.read(cx).editor_scroll.offset().y < px(0.),
+                "the Script list scrolls on its own"
+            );
+            assert_eq!(
+                top_of(window, "editor-composer"),
+                before,
+                "the composer stays put while the list scrolls"
+            );
+        })
+        .unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
     fn editor_keeps_the_scroll_position_when_updating_a_line(cx: &mut TestAppContext) {
         let (window, app, dir, project) = open_bedub_with_project(cx, "composer-scroll-update");
-        let lines: Vec<_> = (0..40u64)
-            .map(|index| crate::script::ScriptLine {
-                text: format!("Line {index}"),
-                start_ms: Some(index * 1_000),
-                end_ms: Some(index * 1_000 + 1_000),
-                voice: None,
-            })
-            .collect();
+        let lines = forty_line_script();
         app.update(cx, |app, _| {
             app.store.save_script(&project.id, &lines).unwrap()
         });
@@ -5820,6 +5856,46 @@ mod tests {
         let script = cx.read(|cx| app.read(cx).open.as_ref().unwrap().script.clone());
         assert_eq!(script.len(), 1);
         assert_eq!(script[0].text, "By button");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn editor_submit_button_reads_add_until_a_line_is_loaded(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "composer-label");
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+            window.input("First line", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let composer = window.within("editor-composer");
+            assert!(
+                composer.try_find_by_label("Add").is_some(),
+                "the button adds while no line is loaded"
+            );
+            assert!(composer.try_find_by_label("Update").is_none());
+        })
+        .unwrap();
+
+        cx.update_window(window, |_, window, cx| {
+            window.click("script-line-0", cx);
+        })
+        .unwrap();
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let composer = window.within("editor-composer");
+            assert!(
+                composer.try_find_by_label("Update").is_some(),
+                "the button updates while a line is loaded"
+            );
+            assert!(composer.try_find_by_label("Add").is_none());
+        })
+        .unwrap();
 
         let _ = fs::remove_dir_all(&dir);
     }
