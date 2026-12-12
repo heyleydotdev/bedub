@@ -44,8 +44,8 @@ One timed unit of speech in a Script, spoken by one **Voice**. Positional: a lin
 _Avoid_: Subtitle, cue, paragraph, row, entry
 
 **Editor**:
-The screen where a Project's Script is written: a composer for the next **Script line** above
-the list of lines.
+The screen where a Project's Script is written: the list of **Script lines** with a composer
+for the next line pinned below it.
 _Avoid_: Text view, writer, transcript view, subtitle editor
 
 **Model**:

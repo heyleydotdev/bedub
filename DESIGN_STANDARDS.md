@@ -59,6 +59,18 @@ nothing is active.
 Errors never sit in the Page header. Show them in a danger band directly beneath it, above
 the page body.
 
+## Editor
+
+The Editor is a vertical stack: Page header, the Script's lines, then the composer band pinned
+to the bottom. Only the line list scrolls; the composer never does. Lines are full-bleed rows
+with no column header: `px_4 py_3`, a muted meta line (Start → End · Voice) above the wrapped
+Script text, and a bottom border; hover paints the row's full width. The composer band uses the
+`secondary` surface, a 1px top border and `px_4 py_4`: a three-row textarea over one row holding
+Start, End, Voice and the Add or Update button. Enter or the button adds or updates the line;
+Esc clears the draft. A refused draft is silent: the composer never shows a validation
+message. A Script line is one line: committing collapses line breaks and repeated spaces to
+one space, so the stored text never holds a break.
+
 ## Typography
 
 Font family: `Geist`, set once in `src/main.rs`. Base size: `theme.font_size = 15`, so

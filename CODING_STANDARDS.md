@@ -52,7 +52,9 @@ stack is Rust + GPUI (a desktop app), so web/React/API conventions do not apply 
 
 ## Error Handling
 
-- Fallible operations return `Result<T, String>` and the message is shown to the user.
+- Fallible operations return `Result<T, String>` and the message is shown to the user. A design
+  standard may make a specific refusal silent (the Editor's composer); the domain still returns
+  the message.
 - Never swallow an error on the path that writes or destroys user data. `let _ =` is for
   genuinely irrelevant results only.
 - Unreadable or corrupt saved data is skipped rather than crashing the screen.
