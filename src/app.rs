@@ -6389,6 +6389,72 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn undo_and_redo_leave_the_composer_uncorrupted(cx: &mut TestAppContext) {
+        use gpui_kit::EntityInputHandler as _;
+        let (window, app, dir, project) = open_bedub_with_project(cx, "composer-undo");
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+        })
+        .unwrap();
+        for letter in ["a", "m", "m", "a", "a"] {
+            cx.update_window(window, |_, window, cx| {
+                let text = app.read(cx).composer.text.clone();
+                text.update(cx, |state, cx| {
+                    state.replace_text_in_range(None, letter, window, cx);
+                });
+            })
+            .unwrap();
+            cx.run_until_parked();
+        }
+        let value = |cx: &mut TestAppContext| {
+            cx.read(|cx| app.read(cx).composer.text.read(cx).value().to_string())
+        };
+        assert_eq!(value(cx), "අම්මා");
+
+        // The kit records each programmatic rewrite as its own atomic undo entry,
+        // so one undo reverts the last rewrite to the Latin the user typed.
+        cx.update_window(window, |_, window, cx| window.press("ctrl-z", cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            value(cx),
+            "අම්මa",
+            "undo leaves the field's own history instead of rewriting it"
+        );
+
+        cx.update_window(window, |_, window, cx| window.press("ctrl-y", cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            value(cx),
+            "අම්මා",
+            "redo restores the composed word without re-transliterating it"
+        );
+
+        // The undo stopped composing. It also leaves the reverted word selected,
+        // so the next letter replaces it as a fresh word rather than appending
+        // to the stale Latin buffer.
+        cx.update_window(window, |_, window, cx| window.press("ctrl-z", cx))
+            .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            let text = app.read(cx).composer.text.clone();
+            text.update(cx, |state, cx| {
+                state.replace_text_in_range(None, "b", window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            value(cx),
+            "බ්",
+            "typing after undo starts a fresh word at the cursor"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
     fn editor_defaults_the_voice_to_the_first_downloaded_model(cx: &mut TestAppContext) {
         let (window, app, dir, project) = open_bedub_with_project(cx, "composer-voice");
         let root = std::env::temp_dir().join(format!("bedub-editor-voice-{}", now_millis()));
