@@ -54,6 +54,16 @@ with its Start, End and Voice below. It adds a line at the bottom, or updates th
 loaded from.
 _Avoid_: Input, form, chat box, editor box
 
+**Transliteration**:
+Writing Sinhala by typing the Latin letters its sounds suggest ("Singlish"), which Bedub turns
+into Unicode Sinhala as the user types. Follows the Sipon phonetic convention.
+_Avoid_: Phonetic font, conversion, IME, Singlish input
+
+**Input mode**:
+Whether a Sinhala text field transliterates typed Latin into Sinhala or inserts the Latin as
+typed. Switched per field.
+_Avoid_: Keyboard, layout, language
+
 **Model**:
 A speech-synthesis model Bedub can run locally: one Voice, its ONNX network and its config, taken from the Model catalogue. Its identity is the assets repository the app downloads it from; the upstream Hugging Face repository is provenance. Downloading a Model stores its files on the user's machine.
 _Avoid_: Checkpoint, weights, model file, upstream repository

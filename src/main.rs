@@ -15,6 +15,7 @@ mod synthesis;
 mod test_fixtures;
 mod test_voice;
 mod theme;
+mod transliterate;
 mod wav;
 
 use app::{bind_keys, BedubApp, APP_NAME};
