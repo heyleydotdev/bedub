@@ -1,38 +1,39 @@
 # Editor (v1)
 
-The screen where a Project's Script is written: a composer for the next Script line above the
-Script list.
+The screen where a Project's Script is written: the list of Script lines with a composer for
+the next line pinned below it.
 
 ## Layout
 
 - The Page header shows the Project name; the page-level save error, when there is one, sits
   in a danger band directly beneath it.
-- The body is `p_6`. At its top is the composer: one row of four controls on the same
-  columns as the list — Start and End fields (110px each), the Voice selector (160px), and
-  the Text field taking the rest. The Text field is set in Noto Sans Sinhala.
-- Under the composer is a muted `text_sm` hint: `Enter to add · Esc to clear`, or
-  `Enter to update · Esc to cancel` while a line is loaded. A form error sits between the
-  row and the hint.
-- The list fills the rest and scrolls on its own: a muted column heading (`Start`, `End`,
-  `Voice`, `Text`) above rows separated by 1px borders. Each row shows its line's values;
-  the whole row is clickable. A Script with no lines shows a centred
-  `No lines yet. Type above and press Enter.`
+- The body is a vertical stack with no outer padding: the Script list fills the space and
+  scrolls on its own; the composer band is pinned to the bottom and never scrolls.
+- The list has no column heading. Each line is a full-width row with `px_4 py_3`: a muted
+  meta line (`Start → End · Voice`) above the line's text, set in Noto Sans Sinhala and
+  wrapped in full; rows are separated by 1px borders and the whole row is clickable. A
+  Script with no lines shows a centred `No lines yet. Type below and press Enter.`
+- The composer band uses the `secondary` surface, a 1px top border and `px_4 py_4`: a
+  three-row Text field in Noto Sans Sinhala over one row with the Start and End fields
+  (110px each), the Voice selector (160px) and the Add button on the end edge. The button
+  reads Update while a line is loaded.
 
 ## Behaviour
 
-- Typing a line and pressing Enter in any composer field adds it to the bottom of the
-  Script. The form clears, the next draft's start follows the last line's end, and the
-  Voice defaults to the last line's Voice, else the first downloaded Voice, else `None`.
+- Typing a line and pressing Enter in any composer field, or pressing Add, adds it to the
+  bottom of the Script. The list scrolls to show the new line. The form clears, the next
+  draft's start follows the last line's end, and the Voice defaults to the last line's Voice,
+  else the first downloaded Voice, else `None`. A Script line is stored as one line: a break
+  typed with Shift+Enter is collapsed to a space when the line is committed.
 - Clicking a row loads its four values into the composer. Enter updates that line in place
   and returns the form to add mode; adds always append to the bottom.
 - Start and End accept `MM:SS.mmm`, `MM:SS` or plain seconds (`83.5`) and always display
   canonically (`00:01:23.500`). A new line starts at the previous line's end (0 for the
   first) and ends two seconds later; both are editable.
-- Enter is refused, with the reason under the form, when a time cannot be read, when End is
-  not after Start, or when the trimmed text is empty. Adding a line checks nothing against
-  its neighbours: gaps and overlaps are allowed.
-- Escape clears the form and its error and returns it to add mode. A line being edited is
-  not changed.
+- Enter is refused when a time cannot be read, when End is not after Start, or when the
+  trimmed text is empty; the refusal is silent, with no message under the form. Adding a line
+  checks nothing against its neighbours: gaps and overlaps are allowed.
+- Escape clears the form and returns it to add mode. A line being edited is not changed.
 - The Voice menu lists only downloaded Models' Voices; with none downloaded it says
   `No downloaded voices` and the selector reads `None`. A line whose stored Voice's Model is
   no longer downloaded keeps its Voice, shown muted and marked `(not downloaded)`; the
@@ -46,7 +47,8 @@ Script list.
 - Adding, updating and deleting a line write the Script at once when Auto-save is on. With
   Auto-save off they change it only in memory; Close Project, Back, Exit and window close
   still save. Typed-but-not-Entered composer text is not part of the Script and is not saved.
-- Script lines are trimmed when they are committed, not while typing.
+- Script lines are single-line: committing collapses line breaks and repeated spaces to one
+  space and trims the ends, not while typing.
 
 ## Storage
 
@@ -54,7 +56,7 @@ Script list.
   `{ "text", "start_ms", "end_ms", "voice" }`. Times are milliseconds; `voice` is the
   Voice's name. Unset times and Voice are absent.
 - A file written before times and Voices existed stores `script` as an array of strings;
-  those lines load with no times and no Voice and show `—` in the time columns.
+  those lines load with no times and no Voice and show `—` for each time in the meta line.
 - A malformed entry is skipped and its neighbours are kept. A `script` of another shape
   reads as empty.
 

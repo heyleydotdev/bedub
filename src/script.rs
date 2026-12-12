@@ -92,7 +92,9 @@ pub fn line_from_fields(
     if end <= start {
         return Err("The end time must come after the start time.".to_owned());
     }
-    let text = text.trim();
+    // A Script line is one line of speech: line breaks and repeated spaces collapse,
+    // because the Voice models take a single line.
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if text.is_empty() {
         return Err("Type the line's text.".to_owned());
     }
@@ -251,6 +253,16 @@ mod tests {
                 end_ms: Some(3_000),
                 voice: Some("Sanjaya".to_owned()),
             })
+        );
+    }
+
+    #[test]
+    fn a_draft_collapses_line_breaks_and_repeated_spaces() {
+        let line = line_from_fields("0:01", "0:02", "  First\nsecond\t third  ", None).unwrap();
+
+        assert_eq!(
+            line.text, "First second third",
+            "a Script line is stored as one line"
         );
     }
 

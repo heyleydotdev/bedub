@@ -17,7 +17,8 @@ use gpui_kit::component::{
     form::{Field, Form},
     input::{
         AnyInputState, Copy as CopyAction, Cut as CutAction, Input, InputEvent, InputState,
-        Paste as PasteAction, Redo as RedoAction, SelectAll as SelectAllAction, Undo as UndoAction,
+        Paste as PasteAction, Redo as RedoAction, SelectAll as SelectAllAction, Textarea,
+        TextareaState, Undo as UndoAction,
     },
     label::Label,
     menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
@@ -71,9 +72,9 @@ const POPOVER_PADDING: f32 = 12.;
 const LOG_ROW_HEIGHT: f32 = 28.;
 /// The Settings page's section sidebar; the content column takes the rest.
 const SETTINGS_SIDEBAR_WIDTH: f32 = 240.;
-/// The Editor's Start and End columns, shared by the composer and every row.
+/// The Editor composer's Start and End fields.
 const TIME_COLUMN_WIDTH: f32 = 110.;
-/// The Editor's Voice column, shared by the composer and every row.
+/// The Editor composer's Voice button.
 const VOICE_COLUMN_WIDTH: f32 = 160.;
 const DIALOG_WIDTH: f32 = 500.;
 /// The dialog surface's inner padding; the footer band bleeds by this much to reach its edges.
@@ -567,12 +568,11 @@ fn setting_row(title: &'static str, description: &'static str, control: AnyEleme
 struct Composer {
     start: Entity<InputState>,
     end: Entity<InputState>,
-    text: Entity<InputState>,
+    text: Entity<TextareaState>,
     /// The Voice's name, or `None` when no Voice is chosen.
     voice: Option<String>,
     /// The Script line being updated, or `None` while the form adds to the bottom.
     editing: Option<usize>,
-    error: Option<String>,
 }
 
 pub struct BedubApp {
@@ -623,6 +623,8 @@ pub struct BedubApp {
     /// Opens a finished Test voice WAV; tests swap in a no-op.
     open_test_voice: fn(&Path) -> std::io::Result<()>,
     composer: Composer,
+    /// The Editor list's scroll position; adding a line jumps it to the bottom.
+    editor_scroll: ScrollHandle,
     /// The focus active when a title-bar menu trigger was pressed; its dropdown
     /// dispatches there so Edit reaches the field being edited.
     menu_focus: Option<FocusHandle>,
@@ -649,10 +651,14 @@ impl BedubApp {
 
         let start = cx.new(|cx| InputState::new(window, cx).placeholder("00:00.000"));
         let end = cx.new(|cx| InputState::new(window, cx).placeholder("00:02.000"));
-        let text =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Type the line, Enter to add"));
+        let text = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("Type the line")
+                .rows(3)
+                .submit_on_enter(true)
+        });
         let mut composer_subs = Vec::new();
-        for field in [&start, &end, &text] {
+        for field in [&start, &end] {
             composer_subs.push(cx.subscribe_in(
                 field,
                 window,
@@ -663,6 +669,17 @@ impl BedubApp {
                 },
             ));
         }
+        composer_subs.push(cx.subscribe_in(
+            &text,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                // Shift+Enter inserts a newline and still reports PressEnter; only
+                // the plain Enter submits.
+                if let InputEvent::PressEnter { shift: false, .. } = event {
+                    this.submit_composer(window, cx);
+                }
+            },
+        ));
 
         let logs_search =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search logs\u{2026}"));
@@ -742,8 +759,8 @@ impl BedubApp {
                 text,
                 voice: None,
                 editing: None,
-                error: None,
             },
+            editor_scroll: ScrollHandle::new(),
             menu_focus: None,
             menu_text: None,
             error: None,
@@ -1603,7 +1620,6 @@ impl BedubApp {
         let defaults =
             script::line_defaults(&script, self.downloaded_voice_names().first().copied());
         self.composer.editing = None;
-        self.composer.error = None;
         self.composer.voice = defaults.voice;
         self.set_composer_fields(
             script::format_time(defaults.start_ms),
@@ -1644,7 +1660,6 @@ impl BedubApp {
             return;
         };
         self.composer.editing = Some(index);
-        self.composer.error = None;
         self.composer.voice = line.voice.clone();
         self.set_composer_fields(
             line.start_ms.map(script::format_time).unwrap_or_default(),
@@ -1681,22 +1696,28 @@ impl BedubApp {
             self.composer.voice.clone(),
         ) {
             Ok(line) => line,
-            Err(error) => {
-                self.composer.error = Some(error);
-                cx.notify();
-                return;
-            }
+            // The refusal stays silent: the composer shows no validation message.
+            Err(_) => return,
         };
         let editing = self.composer.editing;
         let Some(project) = self.open.as_mut() else {
             return;
         };
-        match editing {
-            Some(index) if index < project.script.len() => project.script[index] = line,
-            _ => project.script.push(line),
-        }
+        let appended = match editing {
+            Some(index) if index < project.script.len() => {
+                project.script[index] = line;
+                false
+            }
+            _ => {
+                project.script.push(line);
+                true
+            }
+        };
         self.save_after_change();
         self.reset_composer(window, cx);
+        if appended {
+            self.editor_scroll.scroll_to_bottom();
+        }
         window.focus(&self.composer.text.read(cx).focus_handle(cx), cx);
         cx.notify();
     }
@@ -3071,7 +3092,7 @@ impl BedubApp {
                 .items_center()
                 .justify_center()
                 .child(
-                    Label::new("No lines yet. Type above and press Enter.")
+                    Label::new("No lines yet. Type below and press Enter.")
                         .text_sm()
                         .text_color(cx.theme().muted_foreground),
                 )
@@ -3082,6 +3103,7 @@ impl BedubApp {
                 .flex_1()
                 .min_h(px(0.))
                 .overflow_y_scroll()
+                .track_scroll(&self.editor_scroll)
                 .children(
                     project
                         .script
@@ -3114,28 +3136,13 @@ impl BedubApp {
                     .flex_col()
                     .flex_1()
                     .min_h(px(0.))
-                    .gap_4()
-                    .p_6()
-                    .child(self.composer_view(cx))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_h(px(0.))
-                            .child(self.script_column_header(cx))
-                            .child(lines),
-                    ),
+                    .child(lines)
+                    .child(self.composer_view(cx)),
             )
             .into_any_element()
     }
 
     fn composer_view(&self, cx: &mut Context<Self>) -> AnyElement {
-        let hint = if self.composer.editing.is_some() {
-            "Enter to update \u{00b7} Esc to cancel"
-        } else {
-            "Enter to add \u{00b7} Esc to clear"
-        };
         let voice = self
             .composer
             .voice
@@ -3147,7 +3154,19 @@ impl BedubApp {
             .id("editor-composer")
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_3()
+            .bg(cx.theme().secondary)
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .px_4()
+            .py_4()
+            .child(
+                Textarea::new(&self.composer.text)
+                    .aria_label("Text")
+                    .w_full()
+                    .bg(cx.theme().muted)
+                    .font_family(SINHALA_FONT),
+            )
             .child(
                 div()
                     .flex()
@@ -3202,29 +3221,24 @@ impl BedubApp {
                                 }),
                         ),
                     )
+                    .child(div().flex_1())
                     .child(
-                        div().flex_1().min_w(px(0.)).child(
-                            Input::new(&self.composer.text)
-                                .id("composer-text")
-                                .aria_label("Text")
-                                .w_full()
-                                .bg(cx.theme().muted)
-                                .font_family(SINHALA_FONT),
-                        ),
+                        Button::new("composer-submit")
+                            .primary()
+                            .label(if self.composer.editing.is_some() {
+                                "Update"
+                            } else {
+                                "Add"
+                            })
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.submit_composer(window, cx)),
+                            ),
                     ),
-            )
-            .when_some(self.composer.error.clone(), |this, error| {
-                this.child(Label::new(error).text_sm().text_color(cx.theme().danger))
-            })
-            .child(
-                Label::new(hint)
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground),
             )
             .into_any_element()
     }
 
-    /// One composer time column, fixed to the list's column width.
+    /// One composer time field, at the shared fixed width.
     fn composer_time_input(
         state: &Entity<InputState>,
         id: &'static str,
@@ -3244,40 +3258,6 @@ impl BedubApp {
             .into_any_element()
     }
 
-    fn script_column_header(&self, cx: &App) -> AnyElement {
-        let muted = cx.theme().muted_foreground;
-        div()
-            .flex()
-            .items_center()
-            .gap_3()
-            .py_2()
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .child(
-                Label::new("Start")
-                    .flex_none()
-                    .w(px(TIME_COLUMN_WIDTH))
-                    .text_sm()
-                    .text_color(muted),
-            )
-            .child(
-                Label::new("End")
-                    .flex_none()
-                    .w(px(TIME_COLUMN_WIDTH))
-                    .text_sm()
-                    .text_color(muted),
-            )
-            .child(
-                Label::new("Voice")
-                    .flex_none()
-                    .w(px(VOICE_COLUMN_WIDTH))
-                    .text_sm()
-                    .text_color(muted),
-            )
-            .child(Label::new("Text").flex_1().text_sm().text_color(muted))
-            .into_any_element()
-    }
-
     fn script_row(
         &self,
         index: usize,
@@ -3289,6 +3269,7 @@ impl BedubApp {
         let click_app = app.clone();
         let menu_app = app;
         let hover = cx.theme().accent;
+        let muted = cx.theme().muted_foreground;
         let start = line
             .start_ms
             .map(script::format_time)
@@ -3313,9 +3294,10 @@ impl BedubApp {
             .test_support()
             .aria_label(label)
             .flex()
-            .items_center()
-            .gap_3()
-            .py_2()
+            .flex_col()
+            .gap_1()
+            .px_4()
+            .py_3()
             .border_b_1()
             .border_color(cx.theme().border)
             .cursor_pointer()
@@ -3334,36 +3316,36 @@ impl BedubApp {
                             }),
                     )
             })
-            .child(Self::time_label(start, line.start_ms.is_some(), cx))
-            .child(Self::time_label(end, line.end_ms.is_some(), cx))
             .child(
-                Label::new(voice)
-                    .flex_none()
-                    .w(px(VOICE_COLUMN_WIDTH))
-                    .text_sm()
-                    .text_ellipsis()
-                    .text_color(if line.voice.is_none() || voice_missing {
-                        cx.theme().muted_foreground
-                    } else {
-                        cx.theme().foreground
-                    }),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(Self::time_label(start, line.start_ms.is_some(), cx))
+                    .child(Label::new("\u{2192}").text_sm().text_color(muted))
+                    .child(Self::time_label(end, line.end_ms.is_some(), cx))
+                    .child(Label::new("\u{00b7}").text_sm().text_color(muted))
+                    .child(Label::new(voice).text_sm().text_color(
+                        if line.voice.is_none() || voice_missing {
+                            muted
+                        } else {
+                            cx.theme().foreground
+                        },
+                    )),
             )
             .child(
                 Label::new(line.text.clone())
-                    .flex_1()
+                    .w_full()
                     .min_w(px(0.))
                     .text_sm()
-                    .text_ellipsis()
                     .font_family(SINHALA_FONT),
             )
             .into_any_element()
     }
 
-    /// One row time column; a line saved before timing shows an em dash.
+    /// One row's time, muted on a line saved before timing.
     fn time_label(text: String, timed: bool, cx: &App) -> AnyElement {
         Label::new(text)
-            .flex_none()
-            .w(px(TIME_COLUMN_WIDTH))
             .text_sm()
             .text_color(if timed {
                 cx.theme().foreground
@@ -5706,6 +5688,143 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn editor_pins_the_composer_below_the_script_lines_without_a_column_header(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "composer-pinned");
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+            window.input("First line", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                top_of(window, "editor-composer") >= bottom_of(window, "editor-script"),
+                "the composer sits below the Script list"
+            );
+            for header in ["Start", "End", "Voice", "Text"] {
+                assert!(
+                    !drawn(window, header),
+                    "the Script list has no column header, but {header:?} is painted"
+                );
+            }
+        })
+        .unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn editor_scrolls_to_the_newest_line_after_adding(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "composer-scroll");
+        let lines: Vec<_> = (0..40u64)
+            .map(|index| crate::script::ScriptLine {
+                text: format!("Line {index}"),
+                start_ms: Some(index * 1_000),
+                end_ms: Some(index * 1_000 + 1_000),
+                voice: None,
+            })
+            .collect();
+        app.update(cx, |app, _| {
+            app.store.save_script(&project.id, &lines).unwrap()
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+            window.render_frame(cx);
+            window.input("Newest line", cx);
+            window.press("enter", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        let offset = cx.read(|cx| app.read(cx).editor_scroll.offset());
+        assert!(
+            offset.y < px(0.),
+            "adding a line scrolls the list to it instead of leaving it at the top: {offset:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn editor_keeps_the_scroll_position_when_updating_a_line(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "composer-scroll-update");
+        let lines: Vec<_> = (0..40u64)
+            .map(|index| crate::script::ScriptLine {
+                text: format!("Line {index}"),
+                start_ms: Some(index * 1_000),
+                end_ms: Some(index * 1_000 + 1_000),
+                voice: None,
+            })
+            .collect();
+        app.update(cx, |app, _| {
+            app.store.save_script(&project.id, &lines).unwrap()
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+            window.render_frame(cx);
+            window.click("script-line-0", cx);
+            window.press("enter", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        let offset = cx.read(|cx| app.read(cx).editor_scroll.offset());
+        assert_eq!(
+            offset.y,
+            px(0.),
+            "updating a loaded line leaves the list where it was"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn editor_saves_shift_enter_text_as_one_line(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "composer-newline");
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+            window.input("First", cx);
+            window.press("shift-enter", cx);
+            window.input("Second", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+
+        let script = cx.read(|cx| app.read(cx).open.as_ref().unwrap().script.clone());
+        assert_eq!(script.len(), 1);
+        assert_eq!(
+            script[0].text, "First Second",
+            "Shift+Enter's break is collapsed out of the committed line"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn editor_add_button_submits_the_draft(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "composer-button");
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+            window.input("By button", cx);
+            window.click("composer-submit", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        let script = cx.read(|cx| app.read(cx).open.as_ref().unwrap().script.clone());
+        assert_eq!(script.len(), 1);
+        assert_eq!(script[0].text, "By button");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
     fn editor_composer_adds_lines_at_the_bottom_with_the_next_defaults(cx: &mut TestAppContext) {
         let (window, app, dir, project) = open_bedub_with_project(cx, "composer-add");
         cx.update_window(window, |_, window, cx| {
@@ -5804,7 +5923,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn editor_refuses_an_end_before_the_start_with_an_inline_error(cx: &mut TestAppContext) {
+    fn editor_refuses_an_invalid_line_without_showing_an_error(cx: &mut TestAppContext) {
         let (window, app, dir, project) = open_bedub_with_project(cx, "composer-error");
         cx.update_window(window, |_, window, cx| {
             app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
@@ -5821,21 +5940,14 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             assert!(
-                drawn(window, "The end time must come after the start time."),
-                "the error shows under the form"
+                !drawn(window, "The end time must come after the start time."),
+                "a refused draft shows no message under the form"
             );
         })
         .unwrap();
 
-        let (script, error) = cx.read(|cx| {
-            let app = app.read(cx);
-            (
-                app.open.as_ref().unwrap().script.clone(),
-                app.composer.error.clone(),
-            )
-        });
+        let script = cx.read(|cx| app.read(cx).open.as_ref().unwrap().script.clone());
         assert!(script.is_empty(), "an invalid line is not added");
-        assert!(error.is_some());
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -5908,7 +6020,6 @@ mod tests {
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
-            window.click("composer-text", cx);
             window.input("Spoken by Sanjaya", cx);
             window.press("enter", cx);
         })
