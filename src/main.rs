@@ -15,6 +15,7 @@ mod synthesis;
 mod test_fixtures;
 mod test_voice;
 mod theme;
+mod time_input;
 mod transliterate;
 mod wav;
 

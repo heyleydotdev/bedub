@@ -49,9 +49,15 @@ fn line_from_json(value: serde_json::Value) -> Option<ScriptLine> {
     }
 }
 
-/// `MM:SS.mmm`, minutes growing past two digits when a line runs that long.
+/// `HH:MM:SS.mmm`, with hours growing past two digits when a line runs that long.
 pub fn format_time(ms: u64) -> String {
-    format!("{:02}:{:02}.{:03}", ms / 60_000, ms / 1000 % 60, ms % 1000)
+    format!(
+        "{:02}:{:02}:{:02}.{:03}",
+        ms / 3_600_000,
+        ms / 60_000 % 60,
+        ms / 1_000 % 60,
+        ms % 1_000
+    )
 }
 
 /// How long a new line lasts when its End is left at the default.
@@ -81,14 +87,11 @@ pub fn line_defaults(lines: &[ScriptLine], first_downloaded_voice: Option<&str>)
 
 /// The line a composer draft describes, or the inline message that refuses it.
 pub fn line_from_fields(
-    start: &str,
-    end: &str,
+    start: u64,
+    end: u64,
     text: &str,
     voice: Option<String>,
 ) -> Result<ScriptLine, String> {
-    let start =
-        parse_time(start).map_err(|_| "Enter a start time like 0:12.500 or 12.5.".to_owned())?;
-    let end = parse_time(end).map_err(|_| "Enter an end time like 0:12.500 or 12.5.".to_owned())?;
     if end <= start {
         return Err("The end time must come after the start time.".to_owned());
     }
@@ -106,75 +109,15 @@ pub fn line_from_fields(
     })
 }
 
-/// Reads `MM:SS.mmm`, `MM:SS`, or plain seconds, and returns milliseconds.
-pub fn parse_time(input: &str) -> Result<u64, String> {
-    let input = input.trim();
-    let invalid = || "Enter a time like 0:12.500 or 12.5.".to_owned();
-    if input.is_empty() {
-        return Err(invalid());
-    }
-    let (minutes, seconds) = match input.split_once(':') {
-        Some((minutes, seconds)) => {
-            // A second colon would make this a shape the editor does not show.
-            if seconds.contains(':') {
-                return Err(invalid());
-            }
-            let minutes = minutes.trim().parse::<u64>().map_err(|_| invalid())?;
-            (Some(minutes), seconds.trim())
-        }
-        None => (None, input),
-    };
-    let seconds = seconds.parse::<f64>().map_err(|_| invalid())?;
-    if !seconds.is_finite() || seconds < 0. {
-        return Err(invalid());
-    }
-    // With minutes present the seconds part is a field, not a total.
-    if minutes.is_some() && seconds >= 60. {
-        return Err(invalid());
-    }
-    let millis = (seconds * 1000.).round() as u64;
-    minutes
-        .map_or(Some(0), |minutes| minutes.checked_mul(60_000))
-        .and_then(|total| total.checked_add(millis))
-        .ok_or_else(invalid)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn a_time_formats_as_minutes_seconds_and_milliseconds() {
-        assert_eq!(format_time(0), "00:00.000");
-        assert_eq!(format_time(83_500), "01:23.500");
-        assert_eq!(format_time(7_432_100), "123:52.100");
-    }
-
-    #[test]
-    fn the_canonical_shape_round_trips() {
-        for ms in [0, 1, 999, 1_000, 59_999, 60_000, 3_599_999, 7_432_100] {
-            assert_eq!(
-                format_time(ms),
-                format_time(parse_time(&format_time(ms)).unwrap())
-            );
-        }
-    }
-
-    #[test]
-    fn minutes_seconds_and_plain_seconds_all_parse() {
-        assert_eq!(parse_time("01:23.500"), Ok(83_500));
-        assert_eq!(parse_time("1:23.5"), Ok(83_500));
-        assert_eq!(parse_time("01:23"), Ok(83_000));
-        assert_eq!(parse_time("83.5"), Ok(83_500));
-        assert_eq!(parse_time(" 12 "), Ok(12_000));
-        assert_eq!(parse_time("0.0005"), Ok(1));
-    }
-
-    #[test]
-    fn a_malformed_time_is_refused() {
-        for input in ["", "  ", "abc", "1:75", "1:2:3", "-1", "NaN", "inf"] {
-            assert!(parse_time(input).is_err(), "{input:?} is not a time");
-        }
+    fn a_time_formats_as_hours_minutes_seconds_and_milliseconds() {
+        assert_eq!(format_time(0), "00:00:00.000");
+        assert_eq!(format_time(83_500), "00:01:23.500");
+        assert_eq!(format_time(7_432_100), "02:03:52.100");
     }
 
     #[test]
@@ -234,16 +177,8 @@ mod tests {
     }
 
     #[test]
-    fn a_time_too_large_to_store_is_refused() {
-        assert_eq!(
-            parse_time("18446744073709551615:00.000"),
-            Err("Enter a time like 0:12.500 or 12.5.".to_owned())
-        );
-    }
-
-    #[test]
     fn a_draft_becomes_a_trimmed_timed_line_with_its_voice() {
-        let line = line_from_fields("0:01.500", "00:03", "  Hello  ", Some("Sanjaya".to_owned()));
+        let line = line_from_fields(1_500, 3_000, "  Hello  ", Some("Sanjaya".to_owned()));
 
         assert_eq!(
             line,
@@ -258,7 +193,7 @@ mod tests {
 
     #[test]
     fn a_draft_collapses_line_breaks_and_repeated_spaces() {
-        let line = line_from_fields("0:01", "0:02", "  First\nsecond\t third  ", None).unwrap();
+        let line = line_from_fields(1_000, 2_000, "  First\nsecond\t third  ", None).unwrap();
 
         assert_eq!(
             line.text, "First second third",
@@ -269,19 +204,15 @@ mod tests {
     #[test]
     fn a_draft_names_the_field_that_needs_fixing() {
         assert_eq!(
-            line_from_fields("nope", "0:03", "Text", None),
-            Err("Enter a start time like 0:12.500 or 12.5.".to_owned())
-        );
-        assert_eq!(
-            line_from_fields("0:01", "nope", "Text", None),
-            Err("Enter an end time like 0:12.500 or 12.5.".to_owned())
-        );
-        assert_eq!(
-            line_from_fields("0:01", "0:01", "Text", None),
+            line_from_fields(1_000, 1_000, "Text", None),
             Err("The end time must come after the start time.".to_owned())
         );
         assert_eq!(
-            line_from_fields("0:01", "0:02", "   ", None),
+            line_from_fields(2_000, 1_000, "Text", None),
+            Err("The end time must come after the start time.".to_owned())
+        );
+        assert_eq!(
+            line_from_fields(1_000, 2_000, "   ", None),
             Err("Type the line's text.".to_owned())
         );
     }
