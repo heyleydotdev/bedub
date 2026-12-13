@@ -306,9 +306,17 @@ struct RenderBatch {
     jobs: Vec<u64>,
 }
 
+impl RenderBatch {
+    /// Settles the line rendered by `job` to `state` and drops the job from the batch.
+    fn settle(&mut self, job: u64, state: RenderedState) {
+        self.jobs.retain(|pending| *pending != job);
+        if let Some(line) = self.lines.iter_mut().find(|line| line.job == Some(job)) {
+            line.state = state;
+        }
+    }
+}
+
 struct RenderedLine {
-    /// The Script line's position in the Project.
-    index: usize,
     /// The line's text when the batch started, kept for the queue's rows.
     text: String,
     /// The job rendering this line; `None` for a skipped line.
@@ -339,15 +347,6 @@ fn line_target(line: &ScriptLine, downloaded: &[&str]) -> Result<usize, &'static
         Some(model) if downloaded.contains(&voice) => Ok(model),
         _ => Err("Voice not downloaded"),
     }
-}
-
-/// Writes one line's audio as `<folder>/audio/<line>.wav`, numbering from 1.
-fn write_rendered(folder: &Path, index: usize, bytes: &[u8]) -> Result<(), String> {
-    let audio = folder.join("audio");
-    std::fs::create_dir_all(&audio)
-        .map_err(|error| format!("Could not create the audio folder: {error}"))?;
-    std::fs::write(audio.join(format!("{:04}.wav", index + 1)), bytes)
-        .map_err(|error| format!("Could not write the line's audio: {error}"))
 }
 
 fn log_render_failure(model: Option<usize>, cause: &str) {
@@ -1641,7 +1640,7 @@ impl BedubApp {
             lines: Vec::with_capacity(project.script.len()),
             jobs: Vec::new(),
         };
-        for (index, line) in project.script.iter().enumerate() {
+        for line in &project.script {
             let (job, model, state) = match line_target(line, &downloaded) {
                 Ok(model) => {
                     let job = self.synthesis.submit(model, line.text.clone());
@@ -1651,7 +1650,6 @@ impl BedubApp {
                 Err(reason) => (None, None, RenderedState::Skipped(reason)),
             };
             render.lines.push(RenderedLine {
-                index,
                 text: line.text.clone(),
                 job,
                 model,
@@ -1678,11 +1676,9 @@ impl BedubApp {
             return;
         }
         self.synthesis.cancel_ids(&render.jobs);
-        render.jobs.clear();
-        for line in &mut render.lines {
-            if line.state == RenderedState::Queued {
-                line.state = RenderedState::Cancelled;
-            }
+        let jobs = std::mem::take(&mut render.jobs);
+        for job in jobs {
+            render.settle(job, RenderedState::Cancelled);
         }
         cx.notify();
     }
@@ -1719,46 +1715,41 @@ impl BedubApp {
         let Some(render) = self.render.as_ref() else {
             return;
         };
-        let Some(line_index) = render
+        let Some(index) = render
             .lines
             .iter()
             .position(|line| line.job == Some(finished.id))
         else {
             return;
         };
-        let was_pending = render.jobs.contains(&finished.id);
-        let folder = was_pending
-            .then(|| self.store.project_folder(&render.project_id))
-            .flatten();
-        let Some(render) = self.render.as_mut() else {
-            return;
-        };
-        render.jobs.retain(|job| *job != finished.id);
-        let line = &mut render.lines[line_index];
-        let model = line.model;
-        if !was_pending {
+        let model = render.lines[index].model;
+        if !render.jobs.contains(&finished.id) {
             // Cancel or a Model release settled this line already; a late result changes nothing.
             cx.notify();
             return;
         }
-        line.state = match finished.outcome {
-            synthesis::Outcome::Audio(bytes) => match folder {
-                Some(folder) => match write_rendered(&folder, line.index, &bytes) {
+        let state = match finished.outcome {
+            synthesis::Outcome::Audio(bytes) => {
+                match self
+                    .store
+                    .write_line_audio(&render.project_id, index, &bytes)
+                {
                     Ok(()) => RenderedState::Done,
                     Err(cause) => {
                         log_render_failure(model, &cause);
                         RenderedState::Failed(cause)
                     }
-                },
-                None => {
-                    let cause = "The Project folder is gone.".to_owned();
-                    log_render_failure(model, &cause);
-                    RenderedState::Failed(cause)
                 }
-            },
-            synthesis::Outcome::Failed(cause) => RenderedState::Failed(cause),
+            }
+            synthesis::Outcome::Failed(cause) => {
+                log_render_failure(model, &cause);
+                RenderedState::Failed(cause)
+            }
             synthesis::Outcome::Cancelled => RenderedState::Cancelled,
         };
+        if let Some(render) = self.render.as_mut() {
+            render.settle(finished.id, state);
+        }
         cx.notify();
     }
 
@@ -1767,13 +1758,17 @@ impl BedubApp {
         let Some(render) = self.render.as_mut() else {
             return;
         };
-        for line in &mut render.lines {
-            if line.model == Some(model) && line.state == RenderedState::Queued {
-                line.state = RenderedState::Failed("The Model was removed.".to_owned());
-                if let Some(job) = line.job {
-                    render.jobs.retain(|pending| *pending != job);
-                }
-            }
+        let jobs: Vec<u64> = render
+            .lines
+            .iter()
+            .filter(|line| line.model == Some(model) && line.state == RenderedState::Queued)
+            .filter_map(|line| line.job)
+            .collect();
+        for job in jobs {
+            render.settle(
+                job,
+                RenderedState::Failed("The Model was removed.".to_owned()),
+            );
         }
         cx.notify();
     }
@@ -3385,7 +3380,7 @@ impl BedubApp {
         let Some(render) = self.render.as_ref() else {
             return div().into_any_element();
         };
-        let active = !render.jobs.is_empty();
+        let active = self.render_active();
         let pending = render
             .lines
             .iter()
@@ -3418,29 +3413,7 @@ impl BedubApp {
         let Some(render) = self.render.as_ref() else {
             return div().into_any_element();
         };
-        let total = render.lines.len();
-        let count = |matching: fn(&RenderedState) -> bool| {
-            render
-                .lines
-                .iter()
-                .filter(|line| matching(&line.state))
-                .count()
-        };
-        let done = count(|state| matches!(state, RenderedState::Done));
-        let failed = count(|state| matches!(state, RenderedState::Failed(_)));
-        let skipped = count(|state| matches!(state, RenderedState::Skipped(_)));
-        let queued = count(|state| matches!(state, RenderedState::Queued));
-        let running = render.jobs.first().copied();
-        let muted = cx.theme().muted_foreground;
-        let mut summary = format!("{done} of {total} rendered");
-        if skipped > 0 {
-            summary.push_str(&format!(", {skipped} skipped"));
-        }
-        if failed > 0 {
-            summary.push_str(&format!(", {failed} failed"));
-        }
-
-        let cancel = (!render.jobs.is_empty()).then(|| {
+        let cancel = self.render_active().then(|| {
             Button::new("render-cancel")
                 .ghost()
                 .small()
@@ -3468,69 +3441,98 @@ impl BedubApp {
                     )
                     .when_some(cancel, |this, cancel| this.child(cancel)),
             )
+            .child(self.render_summary(render, cx))
+            .child(self.render_rows(render, cx))
+            .into_any_element()
+    }
+
+    /// The batch's outcome counts and overall progress bar.
+    fn render_summary(&self, render: &RenderBatch, cx: &mut Context<Self>) -> AnyElement {
+        let total = render.lines.len();
+        let count = |matching: fn(&RenderedState) -> bool| {
+            render
+                .lines
+                .iter()
+                .filter(|line| matching(&line.state))
+                .count()
+        };
+        let done = count(|state| matches!(state, RenderedState::Done));
+        let failed = count(|state| matches!(state, RenderedState::Failed(_)));
+        let skipped = count(|state| matches!(state, RenderedState::Skipped(_)));
+        let queued = count(|state| matches!(state, RenderedState::Queued));
+        let summary = format!("{done} of {total} rendered, {skipped} skipped, {failed} failed");
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .w_full()
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .w_full()
-                    .child(Label::new(summary).text_sm().text_color(muted))
-                    .child(
-                        Progress::new(ElementId::Name("render-progress".into()))
-                            .value((total - queued) as f32 / total as f32 * 100.),
-                    ),
+                Label::new(summary)
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground),
             )
             .child(
+                Progress::new(ElementId::Name("render-progress".into()))
+                    .value((total - queued) as f32 / total as f32 * 100.),
+            )
+            .into_any_element()
+    }
+
+    /// One row per Script line, numbered by its position in the Script.
+    fn render_rows(&self, render: &RenderBatch, cx: &mut Context<Self>) -> AnyElement {
+        let running = render.jobs.first().copied();
+        let muted = cx.theme().muted_foreground;
+        div()
+            .id("render-queue-lines")
+            .flex()
+            .flex_col()
+            .gap_2()
+            .w_full()
+            .max_h(px(320.))
+            .overflow_y_scroll()
+            .children(render.lines.iter().enumerate().map(|(index, line)| {
+                let (status, color) = match &line.state {
+                    RenderedState::Queued if line.job.is_some() && line.job == running => {
+                        ("Rendering…".to_owned(), cx.theme().info)
+                    }
+                    RenderedState::Queued => ("Queued".to_owned(), muted),
+                    RenderedState::Done => ("Done".to_owned(), muted),
+                    RenderedState::Failed(cause) => {
+                        (format!("Failed — {cause}"), cx.theme().danger)
+                    }
+                    RenderedState::Skipped(reason) => {
+                        (format!("Skipped — {reason}"), cx.theme().warning)
+                    }
+                    RenderedState::Cancelled => ("Cancelled".to_owned(), muted),
+                };
                 div()
-                    .id("render-queue-lines")
                     .flex()
-                    .flex_col()
+                    .items_center()
                     .gap_2()
                     .w_full()
-                    .max_h(px(320.))
-                    .overflow_y_scroll()
-                    .children(render.lines.iter().map(|line| {
-                        let (status, color) = match &line.state {
-                            RenderedState::Queued if line.job.is_some() && line.job == running => {
-                                ("Rendering…".to_owned(), cx.theme().info)
-                            }
-                            RenderedState::Queued => ("Queued".to_owned(), muted),
-                            RenderedState::Done => ("Done".to_owned(), muted),
-                            RenderedState::Failed(cause) => (cause.clone(), cx.theme().danger),
-                            RenderedState::Skipped(reason) => {
-                                ((*reason).to_owned(), cx.theme().warning)
-                            }
-                            RenderedState::Cancelled => ("Cancelled".to_owned(), muted),
-                        };
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .w_full()
-                            .child(
-                                Label::new(format!("{}.", line.index + 1))
-                                    .text_xs()
-                                    .font_family(STATUS_FONT)
-                                    .text_color(muted),
-                            )
-                            .child(
-                                div().flex_1().min_w(px(0.)).child(
-                                    Label::new(line.text.clone())
-                                        .text_sm()
-                                        .font_family(SINHALA_FONT)
-                                        .text_ellipsis(),
-                                ),
-                            )
-                            .child(
-                                Label::new(status)
-                                    .text_xs()
-                                    .text_color(color)
-                                    .min_w(px(0.))
-                                    .max_w(px(140.))
-                                    .text_ellipsis(),
-                            )
-                    })),
-            )
+                    .child(
+                        Label::new(format!("{}.", index + 1))
+                            .text_sm()
+                            .text_color(muted),
+                    )
+                    .child(
+                        div().flex_1().min_w(px(0.)).child(
+                            Label::new(line.text.clone())
+                                .text_sm()
+                                .font_family(SINHALA_FONT)
+                                .text_ellipsis(),
+                        ),
+                    )
+                    .child(
+                        Label::new(status)
+                            .text_sm()
+                            .text_color(color)
+                            .min_w(px(0.))
+                            .max_w(px(140.))
+                            .text_ellipsis(),
+                    )
+            }))
             .into_any_element()
     }
 
@@ -4384,10 +4386,10 @@ fn ago(timestamp: u64) -> String {
 mod tests {
     use super::{
         app_menus, bind_keys, can_test_voice, grid_cols, has_unfinished_downloads, line_target,
-        queue_actions, queue_tone, write_rendered, BedubApp, History, Location, MenuItem,
-        MenuState, QueueAction, QueueTone, RenderBatch, RenderedLine, RenderedState, ScriptLine,
-        SettingsSection, TextFieldSnapshot, CARD_MIN_WIDTH, GRID_MAX_COLS, HEADER_HEIGHT,
-        HEADER_SIDE_WIDTH, MODEL_CARD_MIN_WIDTH, MODEL_GRID_MAX_COLS, SEARCH_WIDTH,
+        queue_actions, queue_tone, BedubApp, History, Location, MenuItem, MenuState, QueueAction,
+        QueueTone, RenderBatch, RenderedLine, RenderedState, ScriptLine, SettingsSection,
+        TextFieldSnapshot, CARD_MIN_WIDTH, GRID_MAX_COLS, HEADER_HEIGHT, HEADER_SIDE_WIDTH,
+        MODEL_CARD_MIN_WIDTH, MODEL_GRID_MAX_COLS, SEARCH_WIDTH,
     };
     use crate::{
         downloads::{self, Download, DownloadState, Downloads},
@@ -4499,6 +4501,33 @@ mod tests {
                 voice: None,
             })
             .collect()
+    }
+
+    /// Saves `lines` into `project` and opens its Editor.
+    fn open_editor_with_script(
+        cx: &mut TestAppContext,
+        window: AnyWindowHandle,
+        app: &Entity<BedubApp>,
+        project: &Project,
+        lines: &[ScriptLine],
+    ) {
+        app.update(cx, |app, _| {
+            app.store.save_script(&project.id, lines).unwrap();
+        });
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+        })
+        .unwrap();
+    }
+
+    /// A Script line spoken by the first catalogue Model.
+    fn downloaded_line(text: &str) -> ScriptLine {
+        ScriptLine {
+            text: text.to_owned(),
+            start_ms: Some(0),
+            end_ms: Some(2_000),
+            voice: Some(models::CATALOGUE[0].voice.name.to_owned()),
+        }
     }
 
     /// A Synthesis runner that records the worker's calls and never touches a GPU.
@@ -6160,24 +6189,6 @@ mod tests {
         assert_eq!(line_target(&line(None), &["Sanjaya"]), Err("No Voice"));
     }
 
-    #[test]
-    fn rendered_audio_is_numbered_from_one_in_the_audio_folder() {
-        let dir = std::env::temp_dir().join(format!("bedub-render-{}", now_millis()));
-
-        write_rendered(&dir, 0, b"first").unwrap();
-        write_rendered(&dir, 11, b"twelfth").unwrap();
-
-        assert_eq!(
-            fs::read(dir.join("audio").join("0001.wav")).unwrap(),
-            b"first"
-        );
-        assert_eq!(
-            fs::read(dir.join("audio").join("0012.wav")).unwrap(),
-            b"twelfth"
-        );
-        let _ = fs::remove_dir_all(&dir);
-    }
-
     #[gpui_kit::test]
     fn a_finished_render_line_writes_its_wav_under_the_project(cx: &mut TestAppContext) {
         let (_window, app, dir, project) = open_bedub_with_project(cx, "render-write");
@@ -6185,7 +6196,6 @@ mod tests {
             app.render = Some(RenderBatch {
                 project_id: project.id.clone(),
                 lines: vec![RenderedLine {
-                    index: 0,
                     text: "Hello".to_owned(),
                     job: Some(7),
                     model: Some(0),
@@ -6263,6 +6273,343 @@ mod tests {
                     .try_find("render-queue")
                     .is_some(),
                 "the queue trigger appears once a batch starts"
+            );
+        })
+        .unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    async fn rendering_a_downloaded_line_writes_its_wav_and_shows_the_queue(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "render-done");
+        let root = std::env::temp_dir().join(format!("bedub-render-done-{}", now_millis()));
+        store_test_voice_model(&app, &root, cx);
+        open_editor_with_script(cx, window, &app, &project, &[downloaded_line("Hello")]);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("render", cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| {
+            app.read(cx).render.as_ref().is_some_and(|render| {
+                render
+                    .lines
+                    .first()
+                    .is_some_and(|line| line.state == RenderedState::Done)
+            })
+        })
+        .await;
+
+        let audio = dir.join(&project.id).join("audio").join("0001.wav");
+        assert!(
+            fs::read(&audio).is_ok_and(|bytes| !bytes.is_empty()),
+            "the rendered line is written to {}",
+            audio.display()
+        );
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window
+                    .within("editor-header")
+                    .try_find("render-queue")
+                    .is_some(),
+                "the queue trigger stays beside Render after the batch settles"
+            );
+        })
+        .unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[gpui_kit::test]
+    async fn cancelling_a_batch_settles_its_lines_and_writes_no_late_wav(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "render-cancel");
+        let root = std::env::temp_dir().join(format!("bedub-render-cancel-{}", now_millis()));
+        store_test_voice_model(&app, &root, cx);
+        let gate = Arc::new(Gate::default());
+        let _resume_on_drop = ResumeOnDrop(Arc::clone(&gate));
+        gate.pause();
+        {
+            let gate = Arc::clone(&gate);
+            app.update(cx, move |app, _| {
+                app.synthesis = Synthesis::with_runner(
+                    PathBuf::from("synthesis"),
+                    Box::new(GatedEngine {
+                        gate,
+                        cause: "Synthesis failed: injected",
+                    }),
+                );
+            });
+        }
+        open_editor_with_script(
+            cx,
+            window,
+            &app,
+            &project,
+            &[downloaded_line("First"), downloaded_line("Second")],
+        );
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("render", cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| {
+            app.read(cx).synthesis.snapshots()[0].state == JobState::Running
+        })
+        .await;
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("render-queue", cx);
+            window.render_frame(cx);
+            window.click("render-cancel", cx);
+        })
+        .unwrap();
+
+        cx.read(|cx| {
+            let render = app.read(cx).render.as_ref().expect("the batch stays");
+            assert!(render.jobs.is_empty(), "Cancel drops every pending job");
+            assert!(
+                render
+                    .lines
+                    .iter()
+                    .all(|line| line.state == RenderedState::Cancelled),
+                "a stopped batch settles every line as Cancelled"
+            );
+        });
+
+        gate.resume();
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| !app.read(cx).synthesis_ticking)
+            .await;
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+
+        let audio = dir.join(&project.id).join("audio");
+        assert!(
+            !audio.exists()
+                || fs::read_dir(&audio).is_ok_and(|mut entries| entries.next().is_none()),
+            "a cancelled batch writes no WAV, even from a late result"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[gpui_kit::test]
+    async fn settings_keeps_the_batch_and_the_browser_clears_it(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "render-lifecycle");
+        let root = std::env::temp_dir().join(format!("bedub-render-lifecycle-{}", now_millis()));
+        store_test_voice_model(&app, &root, cx);
+        let gate = Arc::new(Gate::default());
+        let _resume_on_drop = ResumeOnDrop(Arc::clone(&gate));
+        gate.pause();
+        {
+            let gate = Arc::clone(&gate);
+            app.update(cx, move |app, _| {
+                app.synthesis = Synthesis::with_runner(
+                    PathBuf::from("synthesis"),
+                    Box::new(GatedEngine {
+                        gate,
+                        cause: "Synthesis failed: injected",
+                    }),
+                );
+            });
+        }
+        open_editor_with_script(cx, window, &app, &project, &[downloaded_line("Hello")]);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("render", cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| {
+            app.read(cx).synthesis.snapshots()[0].state == JobState::Running
+        })
+        .await;
+
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_settings(window, cx));
+        })
+        .unwrap();
+        assert!(
+            cx.read(|cx| app.read(cx).render.is_some()),
+            "navigating to Settings keeps the batch"
+        );
+
+        cx.update_window(window, |_, window, cx| window.click("nav-back", cx))
+            .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| !app.read(cx).settings_open)
+            .await;
+        assert!(
+            cx.read(|cx| app.read(cx).render.is_some()),
+            "returning to the Editor still shows the batch"
+        );
+
+        cx.update_window(window, |_, window, cx| window.click("nav-back", cx))
+            .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| app.read(cx).open.is_none())
+            .await;
+        cx.read(|cx| {
+            assert!(
+                app.read(cx).render.is_none(),
+                "entering the Browser clears the batch"
+            );
+            assert_eq!(
+                app.read(cx).synthesis.snapshots()[0].state,
+                JobState::Cancelling,
+                "the Browser cancels the batch's running job"
+            );
+        });
+
+        gate.resume();
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| {
+            app.read(cx)
+                .synthesis
+                .snapshots()
+                .iter()
+                .all(|snapshot| snapshot.state == JobState::Idle)
+        })
+        .await;
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[gpui_kit::test]
+    async fn removing_a_model_mid_batch_fails_its_lines_and_drops_their_jobs(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "render-model-removed");
+        let root = std::env::temp_dir().join(format!("bedub-render-removed-{}", now_millis()));
+        store_test_voice_model(&app, &root, cx);
+        let gate = Arc::new(Gate::default());
+        let _resume_on_drop = ResumeOnDrop(Arc::clone(&gate));
+        gate.pause();
+        {
+            let gate = Arc::clone(&gate);
+            app.update(cx, move |app, _| {
+                app.synthesis = Synthesis::with_runner(
+                    PathBuf::from("synthesis"),
+                    Box::new(GatedEngine {
+                        gate,
+                        cause: "Synthesis failed: injected",
+                    }),
+                );
+            });
+        }
+        open_editor_with_script(
+            cx,
+            window,
+            &app,
+            &project,
+            &[downloaded_line("First"), downloaded_line("Second")],
+        );
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("render", cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| {
+            app.read(cx).synthesis.snapshots()[0].state == JobState::Running
+        })
+        .await;
+
+        app.update(cx, |app, cx| app.delete_download(0, cx));
+
+        cx.read(|cx| {
+            let render = app.read(cx).render.as_ref().expect("the batch stays");
+            assert!(render.jobs.is_empty(), "a removed Model's jobs are dropped");
+            assert!(
+                render
+                    .lines
+                    .iter()
+                    .all(|line| line.state
+                        == RenderedState::Failed("The Model was removed.".to_owned())),
+                "the Model's pending lines settle as Failed"
+            );
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("render-queue", cx);
+            window.render_frame(cx);
+            assert!(
+                drawn(window, "Failed — The Model was removed."),
+                "a failed row names the cause"
+            );
+            assert!(
+                drawn(window, "0 of 2 rendered, 0 skipped, 2 failed"),
+                "the summary counts the failed lines"
+            );
+        })
+        .unwrap();
+
+        gate.resume();
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| !app.read(cx).synthesis_ticking)
+            .await;
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[gpui_kit::test]
+    fn an_all_skipped_batch_reports_every_count(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "render-all-skipped");
+        open_editor_with_script(
+            cx,
+            window,
+            &app,
+            &project,
+            &[
+                ScriptLine {
+                    text: "No voice".to_owned(),
+                    voice: None,
+                    ..ScriptLine::default()
+                },
+                ScriptLine {
+                    text: "Not downloaded".to_owned(),
+                    voice: Some("Roshan".to_owned()),
+                    ..ScriptLine::default()
+                },
+            ],
+        );
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("render", cx);
+            window.render_frame(cx);
+            window.click("render-queue", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        cx.read(|cx| {
+            let render = app.read(cx).render.as_ref().expect("Render starts a batch");
+            assert!(render.jobs.is_empty(), "no skipped line has a job");
+            assert!(
+                render
+                    .lines
+                    .iter()
+                    .all(|line| matches!(line.state, RenderedState::Skipped(_))),
+                "every line is skipped"
+            );
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                drawn(window, "0 of 2 rendered, 2 skipped, 0 failed"),
+                "an all-skipped batch still reports every count"
+            );
+            assert!(
+                drawn(window, "Skipped — No Voice")
+                    && drawn(window, "Skipped — Voice not downloaded"),
+                "each row names why its line was skipped"
             );
         })
         .unwrap();

@@ -204,9 +204,13 @@ impl Store {
         fs::remove_dir_all(self.folder(id)?).map_err(|e| e.to_string())
     }
 
-    /// The folder holding the project with `id`, if it can still be found.
-    pub fn project_folder(&self, id: &str) -> Option<PathBuf> {
-        self.folder(id).ok()
+    /// Writes one line's audio as `<folder>/audio/<line>.wav`, numbering from 1.
+    pub fn write_line_audio(&self, id: &str, index: usize, bytes: &[u8]) -> Result<(), String> {
+        let audio = self.folder(id)?.join("audio");
+        fs::create_dir_all(&audio)
+            .map_err(|error| format!("Could not create the audio folder: {error}"))?;
+        fs::write(audio.join(format!("{:04}.wav", index + 1)), bytes)
+            .map_err(|error| format!("Could not write the line's audio: {error}"))
     }
 
     /// The folder holding the project with `id`, searched across every known location.
@@ -425,6 +429,34 @@ mod tests {
 
         assert!(saved.updated_at >= project.updated_at);
         assert_eq!(Store::at(dir.clone()).list()[0].script, lines);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn line_audio_is_numbered_from_one_in_the_project_audio_folder() {
+        let (store, dir) = temp_store("line-audio");
+        let project = store.create("Episode 1", &dir).unwrap();
+
+        store.write_line_audio(&project.id, 0, b"first").unwrap();
+        store.write_line_audio(&project.id, 11, b"twelfth").unwrap();
+        store.write_line_audio(&project.id, 0, b"again").unwrap();
+
+        let audio = dir.join(&project.id).join("audio");
+        assert_eq!(fs::read(audio.join("0001.wav")).unwrap(), b"again");
+        assert_eq!(fs::read(audio.join("0012.wav")).unwrap(), b"twelfth");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn line_audio_reports_a_missing_project() {
+        let (store, dir) = temp_store("missing-line-audio");
+
+        let cause = store.write_line_audio("gone", 0, b"wav").unwrap_err();
+
+        assert!(
+            cause.contains("not found"),
+            "the cause names the problem: {cause}"
+        );
         let _ = fs::remove_dir_all(dir);
     }
 

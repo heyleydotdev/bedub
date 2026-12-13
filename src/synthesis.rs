@@ -277,43 +277,19 @@ impl Synthesis {
         let cancel = {
             let mut state = lock(&self.shared);
             state.jobs.retain(|job| !ids.contains(&job.id));
-            let cancel = state
-                .running
-                .as_ref()
-                .filter(|running| ids.contains(&running.id))
-                .map(|running| running.cancel.clone());
-            for model in 0..state.snapshots.len() {
-                state.settle(model);
-            }
-            cancel
-        };
-        if let Some(cancel) = cancel {
-            cancel.cancel();
-        }
-    }
-
-    /// Stops `model`'s queued jobs and, if one is running, cancels it.
-    ///
-    /// A running job reports `JobState::Cancelling` until the worker confirms the
-    /// native load or run has stopped; then it publishes `Outcome::Cancelled`.
-    #[allow(dead_code)] // The UI cancels by job id; the engine tests exercise a whole Model's queue.
-    pub fn cancel(&self, model: usize) {
-        let Some(snapshot) = self.model_index(model) else {
-            return;
-        };
-        let cancel = {
-            let mut state = lock(&self.shared);
-            state.jobs.retain(|job| job.model != snapshot);
             state
                 .running
                 .as_ref()
-                .and_then(|running| (running.model == snapshot).then(|| running.cancel.clone()))
+                .filter(|running| ids.contains(&running.id))
+                .map(|running| running.cancel.clone())
         };
         if let Some(cancel) = cancel {
             cancel.cancel();
         }
         let mut state = lock(&self.shared);
-        state.settle(snapshot);
+        for model in 0..state.snapshots.len() {
+            state.settle(model);
+        }
     }
 
     /// Drops `model`'s queued jobs and unloads its session once the worker is free, for
@@ -782,8 +758,8 @@ mod tests {
         gate.pause();
         synthesis.submit(0, "running");
         gate.wait_entered();
-        synthesis.submit(1, "queued");
-        synthesis.cancel(1);
+        let queued = synthesis.submit(1, "queued");
+        synthesis.cancel_ids(&[queued]);
         gate.resume();
 
         let finished = results(&synthesis, 1);
@@ -832,10 +808,10 @@ mod tests {
     fn cancelling_a_running_job_reports_cancelled_and_drops_its_next_job() {
         let (synthesis, recorded, gate, _load_gate) = fake_synthesis("cancel-running");
         gate.pause();
-        synthesis.submit(0, "running");
+        let running = synthesis.submit(0, "running");
         gate.wait_entered();
-        synthesis.submit(0, "next");
-        synthesis.cancel(0);
+        let next = synthesis.submit(0, "next");
+        synthesis.cancel_ids(&[running, next]);
         assert_eq!(
             synthesis.snapshots()[0].state,
             JobState::Cancelling,
@@ -867,11 +843,11 @@ mod tests {
     fn cancelling_while_the_model_loads_reports_cancelled_without_synthesising() {
         let (synthesis, recorded, _gate, load_gate) = fake_synthesis("cancel-load");
         load_gate.pause();
-        synthesis.submit(0, "text");
+        let job = synthesis.submit(0, "text");
         load_gate.wait_entered();
         assert_eq!(synthesis.snapshots()[0].state, JobState::Loading);
 
-        synthesis.cancel(0);
+        synthesis.cancel_ids(&[job]);
         assert_eq!(synthesis.snapshots()[0].state, JobState::Cancelling);
         load_gate.resume();
 
@@ -906,9 +882,9 @@ mod tests {
             }),
             move |entry| log.lock().unwrap().push(entry),
         );
-        synthesis.submit(0, "text");
+        let job = synthesis.submit(0, "text");
         gate.wait_entered();
-        synthesis.cancel(0);
+        synthesis.cancel_ids(&[job]);
         gate.resume();
 
         let finished = results(&synthesis, 1);
@@ -924,9 +900,9 @@ mod tests {
     fn a_cancelled_load_leaves_no_resident_session() {
         let (synthesis, recorded, _gate, load_gate) = fake_synthesis("cancel-resident-load");
         load_gate.pause();
-        synthesis.submit(0, "first");
+        let job = synthesis.submit(0, "first");
         load_gate.wait_entered();
-        synthesis.cancel(0);
+        synthesis.cancel_ids(&[job]);
         load_gate.resume();
         let finished = results(&synthesis, 1);
         assert!(matches!(finished[0].outcome, Outcome::Cancelled));
@@ -955,9 +931,9 @@ mod tests {
         results(&synthesis, 1);
 
         gate.pause();
-        synthesis.submit(0, "running");
+        let job = synthesis.submit(0, "running");
         gate.wait_entered();
-        synthesis.cancel(0);
+        synthesis.cancel_ids(&[job]);
         gate.resume();
         let finished = results(&synthesis, 1);
         assert!(matches!(finished[0].outcome, Outcome::Cancelled));
