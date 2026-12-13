@@ -85,6 +85,15 @@ pub fn line_defaults(lines: &[ScriptLine], first_downloaded_voice: Option<&str>)
     }
 }
 
+/// The times an Edit form opens a line with; an untimed line gets a new line's two seconds.
+pub fn editable_times(line: &ScriptLine) -> (u64, u64) {
+    let start = line.start_ms.unwrap_or(0);
+    let end = line
+        .end_ms
+        .unwrap_or_else(|| start.saturating_add(DEFAULT_LINE_MS));
+    (start, end)
+}
+
 /// The line a composer draft describes, or the inline message that refuses it.
 pub fn line_from_fields(
     start: u64,
@@ -155,6 +164,24 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].text, "Kept");
         assert_eq!(lines[1].text, "Also kept");
+    }
+
+    #[test]
+    fn an_edit_form_opens_an_untimed_line_with_a_new_lines_two_seconds() {
+        let untimed = ScriptLine {
+            text: "First".to_owned(),
+            start_ms: None,
+            end_ms: None,
+            voice: None,
+        };
+        let timed = ScriptLine {
+            start_ms: Some(1_000),
+            end_ms: Some(3_000),
+            ..untimed.clone()
+        };
+
+        assert_eq!(editable_times(&untimed), (0, DEFAULT_LINE_MS));
+        assert_eq!(editable_times(&timed), (1_000, 3_000));
     }
 
     #[test]

@@ -41,7 +41,7 @@ pub fn bind_keys(cx: &mut App) {
     ]);
 }
 
-/// One editable number of the time. Hours grow past `99` only when loaded that way.
+/// One editable number of the time; a value stops at `99:59:59.999`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Segment {
     Hours,
@@ -115,12 +115,7 @@ impl Editor {
     }
 
     fn value(&self, segment: Segment) -> u64 {
-        match segment {
-            Segment::Hours => self.ms / 3_600_000,
-            Segment::Minutes => self.ms / 60_000 % 60,
-            Segment::Seconds => self.ms / 1_000 % 60,
-            Segment::Millis => self.ms % 1_000,
-        }
+        self.ms / segment.unit() % (segment.max() + 1)
     }
 
     fn set_ms(&mut self, ms: u64) -> bool {
@@ -384,8 +379,8 @@ impl RenderOnce for TimeInput {
             .flex()
             .w_full()
             .items_center()
-            .h(px(32.))
-            .px(px(10.))
+            .h_8()
+            .px_2p5()
             .text_sm()
             .font_features(tabular_figures())
             .bg(theme.input_background())
@@ -426,10 +421,11 @@ impl RenderOnce for TimeInput {
                     .when(focused && editor.segment == segment, |this| {
                         this.bg(selected)
                     })
-                    .child(match segment {
-                        Segment::Millis => format!("{:03}", editor.value(segment)),
-                        _ => format!("{:02}", editor.value(segment)),
-                    })
+                    .child(format!(
+                        "{:0width$}",
+                        editor.value(segment),
+                        width = segment.digits() as usize
+                    ))
                     .cursor_ew_resize()
                     .on_mouse_down(
                         MouseButton::Left,

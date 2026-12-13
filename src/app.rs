@@ -1718,10 +1718,7 @@ impl BedubApp {
         self.composer.editing = Some(index);
         self.composer.voice = line.voice.clone();
         // An untimed line from an older build opens with a new line's two seconds.
-        let start = line.start_ms.unwrap_or(0);
-        let end = line
-            .end_ms
-            .unwrap_or_else(|| start.saturating_add(script::DEFAULT_LINE_MS));
+        let (start, end) = script::editable_times(&line);
         self.set_composer_fields(start, end, &line.text, window, cx);
         window.focus(&self.composer.text.read(cx).focus_handle(cx), cx);
         cx.notify();
@@ -3238,19 +3235,16 @@ impl BedubApp {
                             .gap_1()
                             .px_2()
                             .pb_2()
-                            .child(div().w(px(TIME_COLUMN_WIDTH)).flex_none().child(
-                                TimeInput::new(&self.composer.start, "composer-start", "Start"),
+                            .child(Self::composer_time_input(
+                                &self.composer.start,
+                                "composer-start",
+                                "Start",
                             ))
-                            .child(
-                                div()
-                                    .w(px(TIME_COLUMN_WIDTH))
-                                    .flex_none()
-                                    .child(TimeInput::new(
-                                        &self.composer.end,
-                                        "composer-end",
-                                        "End",
-                                    )),
-                            )
+                            .child(Self::composer_time_input(
+                                &self.composer.end,
+                                "composer-end",
+                                "End",
+                            ))
                             .child(
                                 div().w(px(VOICE_COLUMN_WIDTH)).flex_none().child(
                                     Button::new("composer-voice")
@@ -3337,6 +3331,18 @@ impl BedubApp {
                         )
                     }),
             )
+            .into_any_element()
+    }
+
+    fn composer_time_input(
+        state: &Entity<TimeInputState>,
+        id: &'static str,
+        label: &'static str,
+    ) -> AnyElement {
+        div()
+            .w(px(TIME_COLUMN_WIDTH))
+            .flex_none()
+            .child(TimeInput::new(state, id, label))
             .into_any_element()
     }
 
