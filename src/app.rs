@@ -6198,7 +6198,9 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             assert!(
-                !drawn(window, "Needs about 3.7 s \u{2014} the line has 2.0 s."),
+                !test_support::texts(window)
+                    .iter()
+                    .any(|snapshot| snapshot.text().starts_with("Needs about")),
                 "a slot the text fits no longer warns"
             );
         })
