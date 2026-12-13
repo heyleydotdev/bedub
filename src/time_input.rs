@@ -7,7 +7,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{
     div, px, App, Context, DragMoveEvent, ElementId, Empty, Entity, EventEmitter, FocusHandle,
     Focusable, FontFeatures, IntoElement, KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent,
-    Render, RenderOnce, Role, SharedString, TestSupportExt as _, Window,
+    MouseUpEvent, Render, RenderOnce, Role, SharedString, TestSupportExt as _, Window,
 };
 
 use crate::script;
@@ -119,6 +119,8 @@ impl Editor {
     }
 
     fn set_ms(&mut self, ms: u64) -> bool {
+        // A line saved above the ceiling still opens on a value the field can edit.
+        let ms = ms.min(MAX_MS);
         if self.ms == ms {
             return false;
         }
@@ -244,8 +246,11 @@ impl TimeInputState {
     }
 
     fn edit(&mut self, cx: &mut Context<Self>, edit: impl FnOnce(&mut Editor)) {
+        let before = self.editor.ms;
         edit(&mut self.editor);
-        cx.emit(TimeEdited);
+        if self.editor.ms != before {
+            cx.emit(TimeEdited);
+        }
         cx.notify();
     }
 
@@ -295,6 +300,10 @@ impl TimeInputState {
 
     fn on_clear(&mut self, _: &ClearTimeSegment, _: &mut Window, cx: &mut Context<Self>) {
         self.edit(cx, Editor::clear_segment);
+    }
+
+    fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+        self.scrub = None;
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -367,6 +376,10 @@ impl RenderOnce for TimeInput {
             .on_action(window.listener_for(&self.state, TimeInputState::on_next))
             .on_action(window.listener_for(&self.state, TimeInputState::on_previous))
             .on_action(window.listener_for(&self.state, TimeInputState::on_clear))
+            .on_mouse_up(
+                MouseButton::Left,
+                window.listener_for(&self.state, TimeInputState::on_mouse_up),
+            )
             .on_key_down(window.listener_for(&self.state, TimeInputState::on_key_down))
             .on_drag_move(window.listener_for(
                 &self.state,
@@ -481,6 +494,18 @@ mod tests {
         editor.select(Segment::Millis);
         editor.step(1);
         assert_eq!(editor.ms, MAX_MS, "the field stops at its largest time");
+    }
+
+    #[test]
+    fn a_time_loaded_above_the_ceiling_clamps() {
+        let mut editor = Editor::new();
+
+        editor.set_ms(u64::MAX);
+
+        assert_eq!(
+            editor.ms, MAX_MS,
+            "a saved time beyond 99 hours opens clamped"
+        );
     }
 
     #[test]
