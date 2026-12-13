@@ -44,6 +44,7 @@ use crate::{
     settings,
     synthesis::{self, JobState, Synthesis},
     test_voice,
+    time_input::{TimeEdited, TimeInput, TimeInputState},
 };
 
 /// Narrowest a Project card may get; the grid only adds a column once it fits.
@@ -74,7 +75,7 @@ const LOG_ROW_HEIGHT: f32 = 28.;
 /// The Settings page's section sidebar; the content column takes the rest.
 const SETTINGS_SIDEBAR_WIDTH: f32 = 240.;
 /// The Editor composer's Start and End fields.
-const TIME_COLUMN_WIDTH: f32 = 110.;
+const TIME_COLUMN_WIDTH: f32 = 150.;
 /// The Editor composer's Voice button.
 const VOICE_COLUMN_WIDTH: f32 = 160.;
 const DIALOG_WIDTH: f32 = 500.;
@@ -118,7 +119,8 @@ actions!(
         Settings,
         Logs,
         Back,
-        Forward
+        Forward,
+        SubmitLine
     ]
 );
 
@@ -148,6 +150,7 @@ fn on_window_action<A: Action>(
 
 /// Binds the application-wide shortcuts; registered once at startup.
 pub fn bind_keys(cx: &mut App) {
+    crate::time_input::bind_keys(cx);
     cx.bind_keys([
         KeyBinding::new("tab", NextField, Some("new-project")),
         KeyBinding::new("ctrl-w", CloseProject, None),
@@ -578,8 +581,8 @@ fn setting_row(title: &'static str, description: &'static str, control: AnyEleme
 
 /// The Editor's top form: the four fields of the Script line being added or updated.
 struct Composer {
-    start: Entity<InputState>,
-    end: Entity<InputState>,
+    start: Entity<TimeInputState>,
+    end: Entity<TimeInputState>,
     text: Entity<TextareaState>,
     /// The Latin word being typed into `text`, transliterated as it grows.
     typing: crate::transliterate::LatinTyping,
@@ -587,6 +590,9 @@ struct Composer {
     voice: Option<String>,
     /// The Script line being updated, or `None` while the form adds to the bottom.
     editing: Option<usize>,
+    /// Why the last submit was refused; shown under the form until the next
+    /// submit or time edit.
+    error: Option<String>,
 }
 
 pub struct BedubApp {
@@ -663,8 +669,8 @@ impl BedubApp {
             }
         });
 
-        let start = cx.new(|cx| InputState::new(window, cx).placeholder("00:00.000"));
-        let end = cx.new(|cx| InputState::new(window, cx).placeholder("00:02.000"));
+        let start = cx.new(|cx| TimeInputState::new(window, cx));
+        let end = cx.new(|cx| TimeInputState::new(window, cx));
         let text = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder("Type the line")
@@ -673,15 +679,13 @@ impl BedubApp {
         });
         let mut composer_subs = Vec::new();
         for field in [&start, &end] {
-            composer_subs.push(cx.subscribe_in(
-                field,
-                window,
-                |this, _, event: &InputEvent, window, cx| {
-                    if let InputEvent::PressEnter { .. } = event {
-                        this.submit_composer(window, cx);
+            composer_subs.push(
+                cx.subscribe_in(field, window, |this, _, _: &TimeEdited, _, cx| {
+                    if this.composer.error.take().is_some() {
+                        cx.notify();
                     }
-                },
-            ));
+                }),
+            );
         }
         composer_subs.push(cx.subscribe_in(
             &text,
@@ -802,6 +806,7 @@ impl BedubApp {
                 typing: crate::transliterate::LatinTyping::default(),
                 voice: None,
                 editing: None,
+                error: None,
             },
             editor_scroll: ScrollHandle::new(),
             menu_focus: None,
@@ -1676,30 +1681,25 @@ impl BedubApp {
             script::line_defaults(&script, self.downloaded_voice_names().first().copied());
         self.composer.editing = None;
         self.composer.voice = defaults.voice;
-        self.set_composer_fields(
-            script::format_time(defaults.start_ms),
-            script::format_time(defaults.end_ms),
-            "",
-            window,
-            cx,
-        );
+        self.set_composer_fields(defaults.start_ms, defaults.end_ms, "", window, cx);
     }
 
     fn set_composer_fields(
         &mut self,
-        start: String,
-        end: String,
+        start: u64,
+        end: u64,
         text: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.composer.typing.reset();
+        self.composer.error = None;
         self.composer
             .start
-            .update(cx, |state, cx| state.set_value(start, window, cx));
+            .update(cx, |state, cx| state.set_ms(start, cx));
         self.composer
             .end
-            .update(cx, |state, cx| state.set_value(end, window, cx));
+            .update(cx, |state, cx| state.set_ms(end, cx));
         self.composer
             .text
             .update(cx, |state, cx| state.set_value(text, window, cx));
@@ -1717,13 +1717,9 @@ impl BedubApp {
         };
         self.composer.editing = Some(index);
         self.composer.voice = line.voice.clone();
-        self.set_composer_fields(
-            line.start_ms.map(script::format_time).unwrap_or_default(),
-            line.end_ms.map(script::format_time).unwrap_or_default(),
-            &line.text,
-            window,
-            cx,
-        );
+        // An untimed line from an older build opens with a new line's two seconds.
+        let (start, end) = script::editable_times(&line);
+        self.set_composer_fields(start, end, &line.text, window, cx);
         window.focus(&self.composer.text.read(cx).focus_handle(cx), cx);
         cx.notify();
     }
@@ -1742,18 +1738,16 @@ impl BedubApp {
         if self.open.is_none() {
             return;
         }
-        let start_text = self.composer.start.read(cx).value().to_string();
-        let end_text = self.composer.end.read(cx).value().to_string();
+        let start = self.composer.start.read(cx).ms();
+        let end = self.composer.end.read(cx).ms();
         let text = self.composer.text.read(cx).value().to_string();
-        let line = match script::line_from_fields(
-            &start_text,
-            &end_text,
-            &text,
-            self.composer.voice.clone(),
-        ) {
+        let line = match script::line_from_fields(start, end, &text, self.composer.voice.clone()) {
             Ok(line) => line,
-            // The refusal stays silent: the composer shows no validation message.
-            Err(_) => return,
+            Err(message) => {
+                self.composer.error = Some(message);
+                cx.notify();
+                return;
+            }
         };
         let editing = self.composer.editing;
         let Some(project) = self.open.as_mut() else {
@@ -3200,6 +3194,7 @@ impl BedubApp {
             .clone()
             .unwrap_or_else(|| "None".to_owned());
         let app = cx.entity();
+        let danger = cx.theme().danger;
         let text = self.composer.text.read(cx);
         let empty = text.value().trim().is_empty();
         let submit_label = if self.composer.editing.is_some() {
@@ -3216,6 +3211,9 @@ impl BedubApp {
             .child(
                 div()
                     .id("editor-composer")
+                    .on_action(cx.listener(|this, _: &SubmitLine, window, cx| {
+                        this.submit_composer(window, cx)
+                    }))
                     .flex()
                     .flex_col()
                     .bg(cx.theme().muted)
@@ -3256,33 +3254,39 @@ impl BedubApp {
                                         .dropdown_caret(true)
                                         .tooltip("Voice")
                                         .accessibility_label("Voice")
-                                        .dropdown_menu(move |menu, _, cx| {
-                                            let names = app.read_with(cx, |app, _| {
-                                                app.downloaded_voice_names()
-                                            });
-                                            let mut menu = menu.min_w(px(VOICE_COLUMN_WIDTH));
-                                            if names.is_empty() {
-                                                return menu.item(
-                                                    PopupMenuItem::new("No downloaded voices")
-                                                        .disabled(true),
-                                                );
-                                            }
-                                            for name in names {
-                                                let app = app.clone();
-                                                let chosen = name.to_owned();
-                                                menu =
-                                                    menu.item(PopupMenuItem::new(name).on_click(
-                                                        move |_, _, cx| {
-                                                            app.update(cx, |this, cx| {
-                                                                this.composer.voice =
-                                                                    Some(chosen.clone());
-                                                                cx.notify();
-                                                            });
-                                                        },
-                                                    ));
-                                            }
-                                            menu
-                                        }),
+                                        // The composer sits on the bottom edge, so the
+                                        // menu grows upwards from the button.
+                                        .dropdown_menu_with_anchor(
+                                            Anchor::BottomLeft,
+                                            move |menu, _, cx| {
+                                                let names = app.read_with(cx, |app, _| {
+                                                    app.downloaded_voice_names()
+                                                });
+                                                let mut menu = menu.min_w(px(VOICE_COLUMN_WIDTH));
+                                                if names.is_empty() {
+                                                    return menu.item(
+                                                        PopupMenuItem::new("No downloaded voices")
+                                                            .disabled(true),
+                                                    );
+                                                }
+                                                for name in names {
+                                                    let app = app.clone();
+                                                    let chosen = name.to_owned();
+                                                    menu = menu.item(
+                                                        PopupMenuItem::new(name).on_click(
+                                                            move |_, _, cx| {
+                                                                app.update(cx, |this, cx| {
+                                                                    this.composer.voice =
+                                                                        Some(chosen.clone());
+                                                                    cx.notify();
+                                                                });
+                                                            },
+                                                        ),
+                                                    );
+                                                }
+                                                menu
+                                            },
+                                        ),
                                 ),
                             )
                             .child(
@@ -3315,21 +3319,30 @@ impl BedubApp {
                                         this.submit_composer(window, cx)
                                     })),
                             ),
-                    ),
+                    )
+                    .when_some(self.composer.error.clone(), |this, error| {
+                        this.child(
+                            div()
+                                .px_2()
+                                .pb_2()
+                                .text_sm()
+                                .text_color(danger)
+                                .child(Label::new(error)),
+                        )
+                    }),
             )
             .into_any_element()
     }
 
-    /// One composer time field, at the shared fixed width.
     fn composer_time_input(
-        state: &Entity<InputState>,
+        state: &Entity<TimeInputState>,
         id: &'static str,
         label: &'static str,
     ) -> AnyElement {
         div()
             .w(px(TIME_COLUMN_WIDTH))
             .flex_none()
-            .child(Input::new(state).id(id).aria_label(label).w_full())
+            .child(TimeInput::new(state, id, label))
             .into_any_element()
     }
 
@@ -5792,7 +5805,7 @@ mod tests {
             window.render_frame(cx);
             for header in ["Start", "End", "Voice", "Text"] {
                 assert!(
-                    !drawn(window, header),
+                    !drawn_under(window, "editor-script", header),
                     "the Script list has no column header, but {header:?} is painted"
                 );
             }
@@ -6029,8 +6042,8 @@ mod tests {
             let app = app.read(cx);
             (
                 app.open.as_ref().expect("the Project").script.clone(),
-                app.composer.start.read(cx).value().to_string(),
-                app.composer.end.read(cx).value().to_string(),
+                app.composer.start.read(cx).ms(),
+                app.composer.end.read(cx).ms(),
             )
         });
         assert_eq!(script.len(), 1);
@@ -6038,8 +6051,8 @@ mod tests {
         assert_eq!(script[0].start_ms, Some(0), "the first line starts at 0");
         assert_eq!(script[0].end_ms, Some(2_000));
         assert_eq!(
-            (start.as_str(), end.as_str()),
-            ("00:02.000", "00:04.000"),
+            (start, end),
+            (2_000, 4_000),
             "the form follows the last line's end"
         );
 
@@ -6144,15 +6157,13 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn editor_refuses_an_invalid_line_without_showing_an_error(cx: &mut TestAppContext) {
+    fn editor_refuses_an_invalid_line_and_says_why(cx: &mut TestAppContext) {
         let (window, app, dir, project) = open_bedub_with_project(cx, "composer-error");
         cx.update_window(window, |_, window, cx| {
             app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
             window.input("Too early", cx);
             app.update(cx, |app, cx| {
-                app.composer
-                    .end
-                    .update(cx, |state, cx| state.set_value("00:00.000", window, cx));
+                app.composer.end.update(cx, |state, cx| state.set_ms(0, cx));
             });
             window.press("enter", cx);
         })
@@ -6161,14 +6172,126 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             assert!(
-                !drawn(window, "The end time must come after the start time."),
-                "a refused draft shows no message under the form"
+                drawn(window, "The end time must come after the start time."),
+                "a refused draft says why under the form"
             );
         })
         .unwrap();
 
         let script = cx.read(|cx| app.read(cx).open.as_ref().unwrap().script.clone());
         assert!(script.is_empty(), "an invalid line is not added");
+
+        // A time edit clears the refusal: Up on the end's seconds makes the line valid.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("composer-end-seconds", cx);
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| window.press("up", cx))
+            .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                !drawn(window, "The end time must come after the start time."),
+                "a time edit clears the message"
+            );
+        })
+        .unwrap();
+
+        cx.update_window(window, |_, window, cx| window.press("enter", cx))
+            .unwrap();
+
+        let script = cx.read(|cx| app.read(cx).open.as_ref().unwrap().script.clone());
+        assert_eq!(script.len(), 1, "the fixed draft is added");
+        assert_eq!(script[0].end_ms, Some(1_000));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn time_fields_step_and_type_one_segment_at_a_time(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "composer-segments");
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+            window.render_frame(cx);
+            window.click("composer-start-seconds", cx);
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| window.press("up", cx))
+            .unwrap();
+
+        let start = cx.read(|cx| app.read(cx).composer.start.read(cx).ms());
+        assert_eq!(start, 1_000, "Up steps the selected seconds segment");
+
+        cx.update_window(window, |_, window, cx| window.input("30", cx))
+            .unwrap();
+        let start = cx.read(|cx| app.read(cx).composer.start.read(cx).ms());
+        assert_eq!(start, 30_000, "typing fills the selected segment");
+
+        // The typed value completed the segment, so the selection advanced to millis.
+        cx.update_window(window, |_, window, cx| window.press("left", cx))
+            .unwrap();
+        cx.update_window(window, |_, window, cx| window.press("backspace", cx))
+            .unwrap();
+        let start = cx.read(|cx| app.read(cx).composer.start.read(cx).ms());
+        assert_eq!(start, 0, "Backspace resets one segment, not the field");
+
+        cx.update_window(window, |_, window, cx| {
+            let text = app.read(cx).composer.text.clone();
+            text.update(cx, |state, cx| state.set_value("Timed line", window, cx));
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| window.press("enter", cx))
+            .unwrap();
+
+        let script = cx.read(|cx| app.read(cx).open.as_ref().unwrap().script.clone());
+        assert_eq!(script.len(), 1, "Enter in a time field submits the draft");
+        assert_eq!(script[0].start_ms, Some(0));
+        assert_eq!(script[0].end_ms, Some(2_000));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn dragging_a_time_segment_steps_it_one_unit_per_pixel(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "composer-scrub");
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        let from = cx
+            .update_window(window, |_, window, _| {
+                window.find("composer-start-seconds").bounds().center()
+            })
+            .unwrap();
+        let to = point(from.x + px(30.), from.y);
+        cx.update_window(window, |_, window, cx| window.drag(from, to, cx))
+            .unwrap();
+
+        let start = cx.read(|cx| app.read(cx).composer.start.read(cx).ms());
+        assert_eq!(start, 30_000, "a 30px drag adds 30 seconds");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn the_voice_menu_opens_above_the_composer(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "composer-voice-menu");
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+            window.render_frame(cx);
+            window.click("composer-voice", cx);
+            window.render_frame(cx);
+            let menu = window.find("popup-menu").bounds();
+            let button = window.find("composer-voice").bounds();
+            assert!(
+                menu.bottom() <= button.top(),
+                "the Voice menu grows upwards from the bottom edge"
+            );
+        })
+        .unwrap();
 
         let _ = fs::remove_dir_all(&dir);
     }

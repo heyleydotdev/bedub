@@ -66,15 +66,21 @@ to the bottom. Only the line list scrolls; the composer never does. Lines are fu
 with no column header: `px_4 py_3`, a muted meta line (Start → End · Voice) above the wrapped
 Script text, and a bottom border; hover paints the row's full width. The composer has no
 background or divider of its own: `px_4 py_4` around one `muted` box with a 1px border and the
-kit radius. The box stacks a borderless, transparent three-row textarea over one row: the
-Start and End inputs and the Voice selector in the same bordered field chrome on the start
-edge, a compact `සිං`/`EN` toggle beside them, and a circular `primary` up-arrow button on the
-end edge. The toggle switches the field between Transliteration and plain Latin, and its
-choice is remembered. The button is disabled while the draft has no text; its accessibility
-label and tooltip are Add line or Update line. Enter or the button adds or updates the line;
-Esc clears the draft. A refused draft is silent: the composer never shows a validation
-message. A Script line is one line: committing collapses line breaks and repeated spaces to
-one space, so the stored text never holds a break.
+kit radius. The box stacks a borderless, transparent three-row textarea over one row: two
+`HH:MM:SS.mmm` time fields and the Voice selector in the same bordered field chrome on the
+start edge, a compact `සිං`/`EN` toggle beside them, and a circular `primary` up-arrow button
+on the end edge. A time field is one tab stop of four segments — hours, minutes, seconds and
+milliseconds, separated by `:` and `.`. A click, Left or Right selects one segment; Up and
+Down step it by one unit and carry into its neighbours; dragging a segment sideways steps it a
+unit per pixel with the same carry; digits fill it and advance when it cannot take another;
+Backspace and Delete zero it; Tab leaves the field. The toggle switches the field between
+Transliteration and plain Latin, and its choice is remembered. The Voice menu opens upwards,
+since the button sits on the bottom edge. The button is
+disabled while the draft has no text; its accessibility label and tooltip are Add line or
+Update line. Enter or the button adds or updates the line; Esc clears the draft. A refused
+draft shows its reason in a danger line under the row, cleared by the next submit or a time
+edit. A Script line is one line: committing collapses line breaks and repeated spaces to one
+space, so the stored text never holds a break.
 
 ## Typography
 
