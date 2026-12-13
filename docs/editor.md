@@ -5,8 +5,9 @@ the next line pinned below it.
 
 ## Layout
 
-- The Page header shows the Project name; the page-level save error, when there is one, sits
-  in a danger band directly beneath it.
+- The Page header shows the Project name and holds the primary Render action; once a batch
+  starts, a queue trigger appears beside it. The page-level save error, when there is one,
+  sits in a danger band directly beneath it.
 - The body is a vertical stack with no outer padding: the Script list fills the space and
   scrolls on its own; the composer is pinned to the bottom and never scrolls.
 - The list has no column heading. Each line is a full-width row with `px_4 py_3`: a muted
@@ -49,7 +50,23 @@ the next line pinned below it.
   composer can replace it.
 - A line is deleted from its row's right-click context menu, immediately, without a
   confirmation. Deleting the line loaded in the composer clears the draft. No undo.
-- Times and Voices are stored and displayed; Synthesis does not use them yet.
+- Render is the Page header's primary action. It synthesises every Script line in order,
+  each with its line's Voice, and writes one WAV per line. It is disabled while the Script
+  is empty and while a batch runs (it then reads `Rendering`).
+- Once a batch starts, a queue trigger shows `settled/total` beside Render and opens a
+  popover with the overall progress, the summary
+  `N of N rendered, N skipped, N failed`, and one row per Script line: its number, text
+  and state (`Queued`, `Rendering…`, `Done`, `Failed — <cause>`, `Skipped — <reason>` or
+  `Cancelled`). Cancel stops the running line and drops every queued line; it is offered
+  while the batch is active.
+- Each rendered line is written to `<Project>/audio/NNNN.wav`, numbered from 1 and
+  zero-padded to four digits; the folder is created on the first Render, and a re-Render
+  overwrites each line's WAV. A line is skipped with `No Voice` or
+  `Voice not downloaded`; a batch where every line is skipped still settles and reports.
+- The batch is cleared and its jobs cancelled on returning to the Project Browser. It is
+  kept when navigating to Settings or Logs, and it is never resumed after a restart.
+  Failures and write errors are written to the Log under the Synthesis source.
+- Times are stored and displayed; Render uses each line's Voice but not its times.
 
 ## Saving
 
@@ -72,4 +89,4 @@ the next line pinned below it.
 ## Out of scope (v1)
 
 Inline row editing, reordering or dragging lines, bulk actions, undo, jumping the playhead,
-validating times against neighbouring lines, and generating audio from Script lines.
+and validating times against neighbouring lines.

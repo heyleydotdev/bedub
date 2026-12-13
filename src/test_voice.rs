@@ -45,6 +45,8 @@ pub struct TestVoice {
     /// The Latin word being typed into `text`, transliterated as it grows.
     typing: crate::transliterate::LatinTyping,
     phase: Phase,
+    /// The job this dialog submitted; results for any other id are not its Take.
+    job: Option<u64>,
     take: Option<Take>,
     player: Option<Player>,
     /// The device sink must outlive the player; dropping it stops playback.
@@ -159,6 +161,7 @@ impl TestVoice {
             text,
             typing: crate::transliterate::LatinTyping::default(),
             phase: Phase::Ready,
+            job: None,
             take: None,
             player: None,
             sink: None,
@@ -217,6 +220,11 @@ impl TestVoice {
         self.phase == Phase::Cancelling
     }
 
+    /// The job this dialog owns; the app delivers only its result here.
+    pub(crate) fn job(&self) -> Option<u64> {
+        self.job
+    }
+
     pub fn can_generate(&self, cx: &App) -> bool {
         !self.busy() && !self.text.read(cx).value().trim().is_empty()
     }
@@ -232,7 +240,7 @@ impl TestVoice {
         self.audio_error = None;
         match self.app.upgrade() {
             Some(app) => {
-                app.update(cx, |app, cx| app.submit_test_voice(self.model, text, cx));
+                self.job = app.update(cx, |app, cx| app.submit_test_voice(self.model, text, cx));
             }
             None => self.phase = Phase::Failed("The app is no longer open.".to_owned()),
         }
@@ -247,7 +255,7 @@ impl TestVoice {
         }
         self.phase = Phase::Cancelling;
         if let Some(app) = self.app.upgrade() {
-            app.update(cx, |app, cx| app.cancel_test_voice(self.model, cx));
+            app.update(cx, |app, cx| app.cancel_test_voice(self.job, cx));
         }
         cx.notify();
     }

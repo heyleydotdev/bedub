@@ -78,7 +78,13 @@ _Avoid_: Model, speaker file, preset
 
 **Synthesis**:
 Running a Voice's Model over text to produce audio. Works offline once the Model is downloaded.
-_Avoid_: Inference, generation, render, run the model
+_Avoid_: Inference, generation, run the model
+
+**Render**:
+Producing a Project's audio by synthesising every Script line in order, each with its line's
+Voice, and writing one WAV per line into the Project. A Render covers a whole Script; one
+Synthesis or one Test voice Take is not a Render.
+_Avoid_: Export, batch synthesis, generate
 
 **Test voice**:
 The Models section action that opens a dialog for synthesising arbitrary Sinhala text with a downloaded Model and playing the result in the dialog, proving the Model runs.
