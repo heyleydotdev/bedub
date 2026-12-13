@@ -146,6 +146,8 @@ pub enum Outcome {
 /// A finished job; `model` indexes the Model catalogue.
 #[derive(Clone, Debug)]
 pub struct Finished {
+    /// The id [`Synthesis::submit`] gave the job, so its caller can claim it.
+    pub id: u64,
     /// The catalogue index of the Model that ran.
     pub model: usize,
     /// What the job produced.
@@ -165,6 +167,8 @@ struct Shared {
 
 struct State {
     jobs: VecDeque<Job>,
+    /// The id the next submitted job gets; ids start at 1, so 0 never names a job.
+    next_id: u64,
     snapshots: Vec<Snapshot>,
     finished: VecDeque<Finished>,
     /// Models whose session must be unloaded before the next job.
@@ -178,6 +182,7 @@ struct State {
 }
 
 struct Running {
+    id: u64,
     model: usize,
     /// Loading until the session is ready, then Running; Cancelling while the stop
     /// is in flight is derived from the token.
@@ -186,6 +191,7 @@ struct Running {
 }
 
 struct Job {
+    id: u64,
     model: usize,
     text: String,
 }
@@ -198,6 +204,7 @@ impl Synthesis {
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 jobs: VecDeque::new(),
+                next_id: 1,
                 snapshots: vec![Snapshot::default(); models::CATALOGUE.len()],
                 finished: VecDeque::new(),
                 releases: Vec::new(),
@@ -244,24 +251,52 @@ impl Synthesis {
     }
 
     /// Queues `text` for `model`; the job runs when every earlier job has finished.
-    pub fn submit(&self, model: usize, text: impl Into<String>) {
+    ///
+    /// Returns the job's id for [`Finished`], or 0 when `model` is not in the catalogue.
+    pub fn submit(&self, model: usize, text: impl Into<String>) -> u64 {
         let Some(snapshot) = self.model_index(model) else {
-            return;
+            return 0;
         };
         let mut state = lock(&self.shared);
         state.snapshots[snapshot].error = None;
+        let id = state.next_id;
+        state.next_id += 1;
         state.jobs.push_back(Job {
+            id,
             model: snapshot,
             text: text.into(),
         });
         state.settle(snapshot);
         self.shared.ready.notify_one();
+        id
+    }
+
+    /// Stops every queued job whose id is in `ids`, and cancels the running one when it
+    /// is among them. Used by a batch that owns a subset of the queue.
+    pub fn cancel_ids(&self, ids: &[u64]) {
+        let cancel = {
+            let mut state = lock(&self.shared);
+            state.jobs.retain(|job| !ids.contains(&job.id));
+            let cancel = state
+                .running
+                .as_ref()
+                .filter(|running| ids.contains(&running.id))
+                .map(|running| running.cancel.clone());
+            for model in 0..state.snapshots.len() {
+                state.settle(model);
+            }
+            cancel
+        };
+        if let Some(cancel) = cancel {
+            cancel.cancel();
+        }
     }
 
     /// Stops `model`'s queued jobs and, if one is running, cancels it.
     ///
     /// A running job reports `JobState::Cancelling` until the worker confirms the
     /// native load or run has stopped; then it publishes `Outcome::Cancelled`.
+    #[allow(dead_code)] // The UI cancels by job id; the engine tests exercise a whole Model's queue.
     pub fn cancel(&self, model: usize) {
         let Some(snapshot) = self.model_index(model) else {
             return;
@@ -416,6 +451,7 @@ fn work(shared: &Shared, runner: &mut dyn Runner, root: &Path, log: &LogSink) {
                 };
                 let cancel = CancelToken::new();
                 state.running = Some(Running {
+                    id: job.id,
                     model: job.model,
                     stage,
                     cancel: cancel.clone(),
@@ -456,6 +492,7 @@ fn work(shared: &Shared, runner: &mut dyn Runner, root: &Path, log: &LogSink) {
         };
         state.settle(job.model);
         state.finished.push_back(Finished {
+            id: job.id,
             model: job.model,
             outcome,
         });
@@ -760,6 +797,34 @@ mod tests {
                 .iter()
                 .any(|event| event.contains("SinhalaVITS-TTS-M2")),
             "the cancelled Model is never loaded"
+        );
+    }
+
+    #[test]
+    fn cancelling_by_id_drops_only_that_batchs_jobs() {
+        let (synthesis, recorded, gate, _load_gate) = fake_synthesis("cancel-ids");
+        gate.pause();
+        let running = synthesis.submit(0, "running");
+        gate.wait_entered();
+        let doomed = synthesis.submit(1, "doomed");
+        let kept = synthesis.submit(1, "kept");
+        synthesis.cancel_ids(&[doomed]);
+        assert_eq!(
+            synthesis.snapshots()[1].state,
+            JobState::Queued,
+            "the other job in the same Model queue survives"
+        );
+        gate.resume();
+
+        let finished = results(&synthesis, 2);
+
+        assert_eq!(finished[0].id, running);
+        assert_eq!(finished[1].id, kept, "the cancelled id never reports");
+        assert!(
+            !events(&recorded)
+                .iter()
+                .any(|event| event == "synthesize doomed"),
+            "the cancelled job never reaches the runner"
         );
     }
 

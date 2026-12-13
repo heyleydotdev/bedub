@@ -204,6 +204,11 @@ impl Store {
         fs::remove_dir_all(self.folder(id)?).map_err(|e| e.to_string())
     }
 
+    /// The folder holding the project with `id`, if it can still be found.
+    pub fn project_folder(&self, id: &str) -> Option<PathBuf> {
+        self.folder(id).ok()
+    }
+
     /// The folder holding the project with `id`, searched across every known location.
     fn folder(&self, id: &str) -> Result<PathBuf, String> {
         self.known_locations()
