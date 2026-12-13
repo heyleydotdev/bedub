@@ -63,6 +63,20 @@ pub fn format_time(ms: u64) -> String {
 /// How long a new line lasts when its End is left at the default.
 pub const DEFAULT_LINE_MS: u64 = 2_000;
 
+/// The time a line's text is expected to need when spoken.
+///
+/// Calibrated on the Sanjaya Voice: about 0.6 s of lead-in plus 82 ms per
+/// romanized letter, and each punctuation mark pauses for about six letters.
+pub fn estimate_ms(text: &str) -> u64 {
+    let romanized = crate::romanizer::sinhala_to_roman(text);
+    let letters = romanized.chars().filter(|c| c.is_alphabetic()).count() as u64;
+    let pauses = romanized
+        .chars()
+        .filter(|c| !c.is_alphabetic() && !c.is_whitespace())
+        .count() as u64;
+    600 + (letters + 6 * pauses) * 82
+}
+
 /// The next draft's Start, End and Voice, from the Script so far.
 pub struct LineDefaults {
     pub start_ms: u64,
@@ -121,6 +135,23 @@ pub fn line_from_fields(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lines_estimate_grows_with_its_letters_and_punctuation() {
+        assert_eq!(estimate_ms(""), 600, "a line always has the lead-in");
+        assert_eq!(estimate_ms("abc"), 600 + 3 * 82);
+        assert_eq!(estimate_ms("a b c"), 600 + 3 * 82, "spaces are not spoken");
+        assert_eq!(
+            estimate_ms("a,b"),
+            600 + 2 * 82 + 6 * 82,
+            "a punctuation mark pauses like six letters"
+        );
+        assert_eq!(
+            estimate_ms("ක"),
+            600 + 2 * 82,
+            "Sinhala is estimated from its romanized letters"
+        );
+    }
 
     #[test]
     fn a_time_formats_as_hours_minutes_seconds_and_milliseconds() {

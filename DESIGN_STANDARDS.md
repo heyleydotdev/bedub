@@ -79,8 +79,10 @@ since the button sits on the bottom edge. The button is
 disabled while the draft has no text; its accessibility label and tooltip are Add line or
 Update line. Enter or the button adds or updates the line; Esc clears the draft. A refused
 draft shows its reason in a danger line under the row, cleared by the next submit or a time
-edit. A Script line is one line: committing collapses line breaks and repeated spaces to one
-space, so the stored text never holds a break.
+edit. A draft whose text is estimated to need more time than its Start → End allows shows
+`Needs about 2.8 s — the line has 2.0 s.` in that same line; it is advisory and never stops
+the line from being added. A Script line is one line: committing collapses line breaks and
+repeated spaces to one space, so the stored text never holds a break.
 
 ## Typography
 
