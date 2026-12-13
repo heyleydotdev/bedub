@@ -38,6 +38,9 @@ the next line pinned below it.
 - Enter is refused when a time cannot be read, when End is not after Start, or when the
   trimmed text is empty; the refusal is silent, with no message under the composer. Adding a
   line checks nothing against its neighbours: gaps and overlaps are allowed.
+- The composer estimates how long its text will take to speak from its romanized length and,
+  when that exceeds Start → End, shows `Needs about 2.8 s — the line has 2.0 s.` in a danger
+  line under the row. The estimate is advisory: Enter still adds the line.
 - Escape clears the draft and returns the composer to add mode. A line being edited is not
   changed.
 - The Voice menu lists only downloaded Models' Voices; with none downloaded it says

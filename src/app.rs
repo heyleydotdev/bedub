@@ -681,9 +681,8 @@ impl BedubApp {
         for field in [&start, &end] {
             composer_subs.push(
                 cx.subscribe_in(field, window, |this, _, _: &TimeEdited, _, cx| {
-                    if this.composer.error.take().is_some() {
-                        cx.notify();
-                    }
+                    this.composer.error = None;
+                    cx.notify();
                 }),
             );
         }
@@ -3197,6 +3196,18 @@ impl BedubApp {
         let danger = cx.theme().danger;
         let text = self.composer.text.read(cx);
         let empty = text.value().trim().is_empty();
+        let start = self.composer.start.read(cx).ms();
+        let end = self.composer.end.read(cx).ms();
+        let estimate = script::estimate_ms(&text.value());
+        // Advisory only: the estimate never stops the line from being added.
+        let warning = (end > start && !empty && estimate > end - start).then(|| {
+            format!(
+                "Needs about {:.1} s \u{2014} the line has {:.1} s.",
+                estimate as f64 / 1_000.0,
+                (end - start) as f64 / 1_000.0
+            )
+        });
+        let message = self.composer.error.clone().or(warning);
         let submit_label = if self.composer.editing.is_some() {
             "Update line"
         } else {
@@ -3320,14 +3331,14 @@ impl BedubApp {
                                     })),
                             ),
                     )
-                    .when_some(self.composer.error.clone(), |this, error| {
+                    .when_some(message, |this, message| {
                         this.child(
                             div()
                                 .px_2()
                                 .pb_2()
                                 .text_sm()
                                 .text_color(danger)
-                                .child(Label::new(error)),
+                                .child(Label::new(message)),
                         )
                     }),
             )
@@ -6152,6 +6163,48 @@ mod tests {
         let script = cx.read(|cx| app.read(cx).open.as_ref().unwrap().script.clone());
         assert_eq!(script.len(), 1, "updating does not append a second line");
         assert_eq!(script[0].text, "Updated line");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn editor_warns_when_a_drafts_text_needs_more_time_than_its_slot(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "composer-estimate");
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+            window.input("මම හෙට උදේ පිටත් වෙලා ගමට යනවා.", cx);
+        })
+        .unwrap();
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                drawn(window, "Needs about 3.7 s \u{2014} the line has 2.0 s."),
+                "a draft longer than its slot says how much time it needs"
+            );
+        })
+        .unwrap();
+
+        // A longer slot clears the warning.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("composer-end-seconds", cx);
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| window.press("up", cx))
+            .unwrap();
+        cx.update_window(window, |_, window, cx| window.press("up", cx))
+            .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                !test_support::texts(window)
+                    .iter()
+                    .any(|snapshot| snapshot.text().starts_with("Needs about")),
+                "a slot the text fits no longer warns"
+            );
+        })
+        .unwrap();
 
         let _ = fs::remove_dir_all(&dir);
     }
