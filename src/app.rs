@@ -421,8 +421,6 @@ fn export_section(app: &Entity<BedubApp>, export: &RenderExport, cx: &App) -> An
         .gap_4()
         .w_full()
         .pt_3()
-        .border_t_1()
-        .border_color(cx.theme().border)
         .child(
             Label::new("Export as")
                 .text_sm()
@@ -3618,6 +3616,24 @@ impl BedubApp {
         });
     }
 
+    /// Whether the open Render batch is still for `project_id`.
+    fn owns_render(&self, project_id: &str) -> bool {
+        self.render
+            .as_ref()
+            .is_some_and(|render| render.project_id == project_id)
+    }
+
+    /// The folder to export `project_id` from, or records why it is missing.
+    fn export_folder(&mut self, project_id: &str, cx: &mut Context<Self>) -> Option<PathBuf> {
+        match self.store.folder(project_id) {
+            Ok(folder) => Some(folder),
+            Err(_) => {
+                self.fail_export("The Project's folder is missing.".to_owned(), cx);
+                None
+            }
+        }
+    }
+
     /// Asks where to save, then joins the rendered lines into one file there.
     fn start_export(&mut self, cx: &mut Context<Self>) {
         if self.render_export.busy() {
@@ -3639,18 +3655,17 @@ impl BedubApp {
         if lines.is_empty() {
             return;
         }
+        let project_id = render.project_id.clone();
         let Some(project) = self.open.as_ref() else {
             return;
         };
-        let Ok(folder) = self.store.folder(&render.project_id) else {
-            self.fail_export("The Project's folder is missing.".to_owned(), cx);
+        let name = export::file_stem(&project.name, &project_id);
+        let format = self.render_export.format;
+        let Some(folder) = self.export_folder(&project_id, cx) else {
             return;
         };
-        let name = export::file_stem(&project.name, &render.project_id);
-        let format = self.render_export.format;
         let suggested = format!("{name}.{}", format.extension());
         let chosen = cx.prompt_for_new_path(&folder, Some(&suggested));
-        let project_id = render.project_id.clone();
         self.render_export.asking = true;
         self.render_export.result = None;
         cx.notify();
@@ -3658,29 +3673,21 @@ impl BedubApp {
             let chosen = chosen.await;
             let _ = this.update(cx, |this, cx| {
                 // A closed Project's late choice belongs to nobody.
-                if this
-                    .render
-                    .as_ref()
-                    .map(|render| render.project_id.as_str())
-                    != Some(project_id.as_str())
-                {
+                if !this.owns_render(&project_id) {
                     return;
                 }
                 this.render_export.asking = false;
                 let chosen = match chosen {
                     Ok(Ok(path)) => Ok(path),
-                    Ok(Err(error)) => Err(error.to_string()),
-                    // A dropped prompt means the window is going away; nothing to report.
-                    Err(_) => Ok(None),
+                    Ok(Err(error)) => Err(format!("Could not open the save dialog: {error}")),
+                    Err(_) => Err("The save dialog closed unexpectedly.".to_owned()),
                 };
                 match chosen {
                     Ok(Some(target)) => {
                         this.encode_export(target, &project_id, format, lines, cx);
                     }
                     Ok(None) => cx.notify(),
-                    Err(cause) => {
-                        this.fail_export(format!("Could not open the save dialog: {cause}"), cx);
-                    }
+                    Err(cause) => this.fail_export(cause, cx),
                 }
             });
         })
@@ -3696,21 +3703,9 @@ impl BedubApp {
         lines: Vec<usize>,
         cx: &mut Context<Self>,
     ) {
-        let asked = export::format_of(&target);
-        let format = asked.unwrap_or(format);
-        // A name without a WAV or MP3 extension gets the chosen one appended.
-        let target = if asked.is_some() {
-            target
-        } else {
-            let name = target
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("export");
-            target.with_file_name(format!("{name}.{}", format.extension()))
-        };
+        let (target, format) = export::save_target(target, format);
         self.render_export.format = format;
-        let Ok(folder) = self.store.folder(project_id) else {
-            self.fail_export("The Project's folder is missing.".to_owned(), cx);
+        let Some(folder) = self.export_folder(project_id, cx) else {
             return;
         };
         let project_id = project_id.to_owned();
@@ -3725,12 +3720,7 @@ impl BedubApp {
                 .await
                 .map(|()| path);
             let _ = this.update(cx, |this, cx| {
-                if this
-                    .render
-                    .as_ref()
-                    .map(|render| render.project_id.as_str())
-                    != Some(project_id.as_str())
-                {
+                if !this.owns_render(&project_id) {
                     return;
                 }
                 if let Err(cause) = &result {
@@ -4597,10 +4587,10 @@ fn ago(timestamp: u64) -> String {
 mod tests {
     use super::{
         app_menus, bind_keys, can_test_voice, grid_cols, has_unfinished_downloads, line_target,
-        queue_actions, queue_tone, BedubApp, History, Location, MenuItem, MenuState, QueueAction,
-        QueueTone, RenderBatch, RenderedLine, RenderedState, ScriptLine, SettingsSection,
-        TextFieldSnapshot, CARD_MIN_WIDTH, GRID_MAX_COLS, HEADER_HEIGHT, HEADER_SIDE_WIDTH,
-        MODEL_CARD_MIN_WIDTH, MODEL_GRID_MAX_COLS, SEARCH_WIDTH,
+        queue_actions, queue_tone, BedubApp, Format, History, Location, MenuItem, MenuState,
+        QueueAction, QueueTone, RenderBatch, RenderedLine, RenderedState, ScriptLine,
+        SettingsSection, TextFieldSnapshot, CARD_MIN_WIDTH, GRID_MAX_COLS, HEADER_HEIGHT,
+        HEADER_SIDE_WIDTH, MODEL_CARD_MIN_WIDTH, MODEL_GRID_MAX_COLS, SEARCH_WIDTH,
     };
     use crate::{
         downloads::{self, Download, DownloadState, Downloads},
@@ -6555,6 +6545,270 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Renders one downloaded line and leaves the Export dialog open with it settled.
+    async fn open_export_dialog_with_rendered_line(
+        cx: &mut TestAppContext,
+        label: &str,
+    ) -> (AnyWindowHandle, Entity<BedubApp>, PathBuf, Project, PathBuf) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, label);
+        let root = std::env::temp_dir().join(format!("bedub-export-{label}-{}", now_millis()));
+        store_test_voice_model(&app, &root, cx);
+        open_editor_with_script(cx, window, &app, &project, &[downloaded_line("Hello")]);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("render", cx);
+            window.render_frame(cx);
+            window.click("render-again", cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| {
+            app.read(cx).render.as_ref().is_some_and(|render| {
+                render
+                    .lines
+                    .first()
+                    .is_some_and(|line| line.state == RenderedState::Done)
+            })
+        })
+        .await;
+
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        (window, app, dir, project, root)
+    }
+
+    #[gpui_kit::test]
+    async fn exporting_shows_busy_state_and_survives_cancelling_the_prompt(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, app, dir, project, root) =
+            open_export_dialog_with_rendered_line(cx, "export-cancel").await;
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("render-export", cx);
+        })
+        .unwrap();
+        assert!(
+            cx.did_prompt_for_new_path(),
+            "Export asks where to save the file"
+        );
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("render-export").label(),
+                Some("Exporting\u{2026}"),
+                "Export reads Exporting while the prompt is open"
+            );
+            assert_eq!(
+                window.find("render-again").disabled(),
+                Some(true),
+                "Render again is disabled while the prompt is open"
+            );
+            assert_eq!(
+                window.find("render-export").disabled(),
+                Some(true),
+                "Export is disabled while the prompt is open"
+            );
+            window.press("escape", cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find("render-progress").is_some(),
+                "Escape does not dismiss the dialog while the prompt is open"
+            );
+        })
+        .unwrap();
+
+        let folder = cx.read(|cx| app.read(cx).store.folder(&project.id).unwrap());
+        cx.simulate_new_path_selection(|directory| {
+            assert_eq!(
+                directory,
+                folder.as_path(),
+                "the prompt opens in the Project's folder"
+            );
+            None
+        });
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| {
+            !app.read(cx).render_export.asking
+        })
+        .await;
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            1,
+            "cancelling the prompt writes no file"
+        );
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("render-progress").is_some(),
+                "cancelling the prompt leaves the dialog open"
+            );
+            assert_ne!(
+                window.find("render-export").disabled(),
+                Some(true),
+                "Export is ready to try again"
+            );
+            assert_eq!(
+                window.find("render-export").label(),
+                Some("Export"),
+                "Export stops reading Exporting once the prompt closes"
+            );
+            window.click("render-export", cx);
+        })
+        .unwrap();
+        assert!(
+            cx.did_prompt_for_new_path(),
+            "Export asks again after cancelling"
+        );
+
+        let exported = dir.join("My Export.wav");
+        cx.simulate_new_path_selection(|directory| {
+            assert_eq!(
+                directory,
+                folder.as_path(),
+                "the second prompt opens in the Project's folder"
+            );
+            Some(exported.clone())
+        });
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| {
+            app.read(cx).render_export.result.is_some()
+        })
+        .await;
+        assert!(
+            fs::read(&exported).is_ok_and(|bytes| bytes.starts_with(b"RIFF")),
+            "the second choice writes the WAV"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[gpui_kit::test]
+    async fn export_format_follows_the_choice_and_the_chosen_extension(cx: &mut TestAppContext) {
+        let (window, app, dir, project, root) =
+            open_export_dialog_with_rendered_line(cx, "export-format").await;
+        let folder = cx.read(|cx| app.read(cx).store.folder(&project.id).unwrap());
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("MP3", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert_eq!(
+            cx.read(|cx| app.read(cx).render_export.format),
+            Format::Mp3,
+            "clicking MP3 stores the chosen format"
+        );
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("MP3").checked(), Some(true));
+            assert_eq!(window.find("WAV").checked(), Some(false));
+            window.click("render-export", cx);
+        })
+        .unwrap();
+        assert!(
+            cx.did_prompt_for_new_path(),
+            "Export asks where to save the MP3"
+        );
+
+        let without_extension = dir.join("My Export");
+        cx.simulate_new_path_selection(|directory| {
+            assert_eq!(directory, folder.as_path());
+            Some(without_extension.clone())
+        });
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| {
+            app.read(cx).render_export.result.is_some()
+        })
+        .await;
+        let mp3 = dir.join("My Export.mp3");
+        assert!(
+            fs::read(&mp3).is_ok_and(|bytes| !bytes.is_empty() && bytes[0] == 0xFF),
+            "an extensionless name gets .mp3 appended and an MP3 is written"
+        );
+        assert_eq!(
+            cx.read(|cx| app.read(cx).render_export.format),
+            Format::Mp3,
+            "the stored format stays MP3"
+        );
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("render-export", cx);
+        })
+        .unwrap();
+        let override_path = dir.join("Override.wav");
+        cx.simulate_new_path_selection(|directory| {
+            assert_eq!(directory, folder.as_path());
+            Some(override_path.clone())
+        });
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| {
+            app.read(cx).render_export.result.is_some()
+        })
+        .await;
+        assert!(
+            fs::read(&override_path).is_ok_and(|bytes| bytes.starts_with(b"RIFF")),
+            "a .wav choice overrides the MP3 selection and writes a WAV"
+        );
+        assert_eq!(
+            cx.read(|cx| app.read(cx).render_export.format),
+            Format::Wav,
+            "the override updates the stored format"
+        );
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("WAV").checked(), Some(true));
+            assert_eq!(window.find("MP3").checked(), Some(false));
+        })
+        .unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[gpui_kit::test]
+    async fn a_late_save_prompt_result_after_switching_projects_writes_nothing(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, app, dir, project, root) =
+            open_export_dialog_with_rendered_line(cx, "export-late").await;
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("render-export", cx);
+        })
+        .unwrap();
+        assert!(cx.did_prompt_for_new_path());
+        let other = app.update(cx, |app, _| app.store.create("Other", &dir).unwrap());
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&other.id, window, cx));
+        })
+        .unwrap();
+        assert!(
+            cx.read(|cx| app.read(cx).render.is_none()),
+            "switching projects drops the batch"
+        );
+
+        let late = dir.join(&project.id).join("Late.wav");
+        cx.simulate_new_path_selection(|_| Some(late.clone()));
+        cx.run_until_parked();
+
+        assert!(
+            !late.exists(),
+            "the old Project gets no file from a late prompt choice"
+        );
+        assert!(
+            !dir.join(&other.id).join("Late.wav").exists(),
+            "the new Project gets no file from the old prompt"
+        );
+        assert!(
+            cx.read(|cx| app.read(cx).render_export.result.is_none()),
+            "the late choice records no result"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[gpui_kit::test]
     async fn rendering_a_downloaded_line_writes_its_wav_and_exports_it(cx: &mut TestAppContext) {
         let (window, app, dir, project) = open_bedub_with_project(cx, "render-done");
@@ -6830,6 +7084,94 @@ mod tests {
             cx.read(|cx| app.read(cx).render.is_none()),
             "entering the Browser clears the batch"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[gpui_kit::test]
+    async fn returning_to_the_browser_cancels_an_active_batch(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "render-active-browser");
+        let root = std::env::temp_dir().join(format!("bedub-render-active-{}", now_millis()));
+        store_test_voice_model(&app, &root, cx);
+        let gate = Arc::new(Gate::default());
+        let _resume_on_drop = ResumeOnDrop(Arc::clone(&gate));
+        gate.pause();
+        {
+            let gate = Arc::clone(&gate);
+            app.update(cx, move |app, _| {
+                app.synthesis = Synthesis::with_runner(
+                    PathBuf::from("synthesis"),
+                    Box::new(GatedEngine {
+                        gate,
+                        cause: "Synthesis failed: injected",
+                    }),
+                );
+            });
+        }
+        open_editor_with_script(cx, window, &app, &project, &[downloaded_line("Hello")]);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("render", cx);
+            window.render_frame(cx);
+            window.click("render-again", cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| {
+            app.read(cx).synthesis.snapshots()[0].state == JobState::Running
+        })
+        .await;
+
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_settings(window, cx));
+        })
+        .unwrap();
+        assert!(
+            cx.read(|cx| app.read(cx).render.is_some()),
+            "navigating to Settings keeps the active batch"
+        );
+
+        // The Export dialog's modal blocks title-bar clicks while busy, so step the
+        // same history path directly.
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.history_back(window, cx));
+        })
+        .unwrap();
+        assert!(
+            cx.read(|cx| !app.read(cx).settings_open && app.read(cx).render.is_some()),
+            "returning to the Editor keeps the active batch"
+        );
+
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.history_back(window, cx));
+        })
+        .unwrap();
+        cx.read(|cx| {
+            assert!(
+                app.read(cx).open.is_none(),
+                "history returns to the Browser"
+            );
+            assert!(
+                app.read(cx).render.is_none(),
+                "entering the Browser clears the active batch"
+            );
+            assert_eq!(
+                app.read(cx).synthesis.snapshots()[0].state,
+                JobState::Cancelling,
+                "the Browser cancels the batch's running job"
+            );
+        });
+
+        gate.resume();
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| {
+            app.read(cx)
+                .synthesis
+                .snapshots()
+                .iter()
+                .all(|snapshot| snapshot.state == JobState::Idle)
+        })
+        .await;
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&root);

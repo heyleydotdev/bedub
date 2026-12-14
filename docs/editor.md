@@ -62,16 +62,23 @@ the next line pinned below it.
   action is `Cancel`, which stops the running line and drops every queued line, and every
   dismiss path is disabled. Once it settles, Escape or the header X closes the dialog.
 - `Export as` is one inline row: the label on the left and a WAV / MP3 choice on the right.
-  `Export` opens the system save dialog, suggesting `<Project name>.<ext>` in the Project
-  folder. The path is the user's choice: an extension of `.wav` or `.mp3` decides the
-  format, a name without one gets the chosen extension appended, and no earlier file is
-  replaced without the save dialog's own confirmation. The name has the characters
-  Windows forbids replaced with `-`.
+  `Export` opens the system save dialog, suggesting the sanitised Project name plus the
+  chosen extension in the Project folder. The name's control and Windows-forbidden
+  characters (`<>:"/\|?*`) become `-`, the stem is capped at 80 characters, leading and
+  trailing dots and whitespace are trimmed, and an empty stem falls back to the Project id.
+  The path is the user's choice: a `.wav` or `.mp3` extension (any case) decides the format
+  and updates the visible choice, and any other or missing extension gets the chosen
+  extension appended without replacing earlier dots. No earlier file is replaced without
+  the save dialog's own confirmation.
 - The saved file joins the rendered lines in Script order with 250 ms of silence between
-  them. Lines that failed or were skipped are left out. The dialog shows no outcome under
-  `Export as`; while the save dialog is open or the audio encodes, both footer actions are
-  disabled and `Export` reads `Exporting…`, and a failed Export is written to the Log under
-  the Synthesis source.
+  them; failed, skipped and cancelled lines are left out. WAV is mono 16-bit PCM at the
+  rendered lines' sample rate; MP3 is mono 96 kbps CBR at the lines' sample rate with
+  quality Best. Mixed sample rates are refused with the cause logged and no file written.
+- The save prompt and the encode run off the UI thread. While the save dialog is open or
+  the audio encodes, every dismiss path is blocked, both footer actions are disabled and
+  `Export` reads `Exporting…`. The dialog shows no outcome under `Export as`. Late
+  save-prompt and encode results after the Project closes or switches are ignored, and a
+  failed Export is written to the Log under the Synthesis source.
 - The dialog's height does not change as it goes: the progress bar is always drawn, even
   before a Render starts at 0%. While the batch's Model loads, the bar runs its
   indeterminate loading animation instead, then returns to the batch's percentage once
