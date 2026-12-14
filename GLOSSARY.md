@@ -89,13 +89,13 @@ _Avoid_: Export, batch synthesis, generate
 **Export dialog**:
 The modal the Editor's Export action opens: it names the Project and its Script, renders
 the Script when asked, and saves the rendered lines as one audio file. It holds the screen
-while a Render or a save runs.
+while a Render, a save prompt, or an encode runs.
 _Avoid_: Render page, queue, progress screen
 
 **Export**:
 One audio file made from a settled Render: its rendered lines joined in Script order with a
-short silence between them, saved as WAV or MP3 wherever the user chooses. Lines that failed
-or were skipped are not in it.
+short silence between them, saved as WAV or MP3 wherever the user chooses. Lines that failed,
+were skipped or were cancelled are left out.
 _Avoid_: Mixdown, download, render
 
 **Test voice**:

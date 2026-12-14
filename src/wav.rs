@@ -55,13 +55,28 @@ pub fn write_wav_i16(writer: &mut impl Write, samples: &[i16], sample_rate: u32)
 ///
 /// Returns `None` for anything else, so a file the app did not write is never guessed at.
 pub fn read_i16(wav: &[u8]) -> Option<(Vec<i16>, u32)> {
-    if wav.len() < HEADER_LEN as usize || &wav[0..4] != b"RIFF" || &wav[8..12] != b"WAVE" {
+    if wav.len() < HEADER_LEN as usize
+        || &wav[0..4] != b"RIFF"
+        || &wav[8..12] != b"WAVE"
+        || &wav[12..16] != b"fmt "
+        || &wav[36..40] != b"data"
+    {
         return None;
     }
-    let channels = u16::from_le_bytes(wav.get(22..24)?.try_into().ok()?);
-    let sample_rate = u32::from_le_bytes(wav.get(24..28)?.try_into().ok()?);
-    let bits = u16::from_le_bytes(wav.get(34..36)?.try_into().ok()?);
-    if channels != CHANNELS || bits != BITS_PER_SAMPLE {
+    let fmt_len = u32::from_le_bytes(wav[16..20].try_into().ok()?);
+    let format_tag = u16::from_le_bytes(wav[20..22].try_into().ok()?);
+    let channels = u16::from_le_bytes(wav[22..24].try_into().ok()?);
+    let sample_rate = u32::from_le_bytes(wav[24..28].try_into().ok()?);
+    let bits = u16::from_le_bytes(wav[34..36].try_into().ok()?);
+    let data_len = u32::from_le_bytes(wav[40..44].try_into().ok()?) as usize;
+    if fmt_len != FMT_CHUNK_LEN
+        || format_tag != PCM_FORMAT
+        || channels != CHANNELS
+        || bits != BITS_PER_SAMPLE
+        || sample_rate == 0
+        || !data_len.is_multiple_of(BYTES_PER_SAMPLE as usize)
+        || u64::from(HEADER_LEN) + data_len as u64 != wav.len() as u64
+    {
         return None;
     }
     let samples = wav[HEADER_LEN as usize..]
@@ -185,6 +200,63 @@ mod tests {
             .map(|pair| i16::from_le_bytes(*pair))
             .collect();
         assert_eq!(written, [-32767, -16384, 0, 16384, 32767]);
+    }
+
+    #[test]
+    fn read_i16_returns_the_written_samples_and_sample_rate() {
+        let samples = [-1.0, -0.5, 0.0, 0.5, 1.0];
+
+        let (read, rate) = read_i16(&written(&samples)).unwrap();
+
+        assert_eq!(rate, SAMPLE_RATE);
+        assert_eq!(read, [-32767, -16384, 0, 16384, 32767]);
+    }
+
+    #[test]
+    fn read_i16_rejects_anything_the_writer_could_not_have_produced() {
+        let valid = written(&[0.0, 0.5]);
+        assert!(read_i16(&valid).is_some());
+
+        let mut float = valid.clone();
+        float[20..22].copy_from_slice(&3u16.to_le_bytes());
+        assert!(read_i16(&float).is_none(), "IEEE float is not PCM");
+
+        let mut bad_fmt_id = valid.clone();
+        bad_fmt_id[12..16].copy_from_slice(b"fmtX");
+        assert!(read_i16(&bad_fmt_id).is_none());
+
+        let mut bad_fmt_len = valid.clone();
+        bad_fmt_len[16..20].copy_from_slice(&18u32.to_le_bytes());
+        assert!(read_i16(&bad_fmt_len).is_none());
+
+        let mut bad_data_id = valid.clone();
+        bad_data_id[36..40].copy_from_slice(b"datX");
+        assert!(read_i16(&bad_data_id).is_none());
+
+        let mut stereo = valid.clone();
+        stereo[22..24].copy_from_slice(&2u16.to_le_bytes());
+        assert!(read_i16(&stereo).is_none());
+
+        let mut eight_bit = valid.clone();
+        eight_bit[34..36].copy_from_slice(&8u16.to_le_bytes());
+        assert!(read_i16(&eight_bit).is_none());
+
+        let mut zero_rate = valid.clone();
+        zero_rate[24..28].copy_from_slice(&0u32.to_le_bytes());
+        assert!(read_i16(&zero_rate).is_none());
+
+        let mut truncated = valid.clone();
+        truncated.pop();
+        assert!(read_i16(&truncated).is_none());
+
+        let mut trailing = valid.clone();
+        trailing.extend_from_slice(&[0, 0]);
+        assert!(read_i16(&trailing).is_none());
+
+        let mut odd = valid;
+        odd.pop();
+        odd[40..44].copy_from_slice(&3u32.to_le_bytes());
+        assert!(read_i16(&odd).is_none());
     }
 
     #[test]

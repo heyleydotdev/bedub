@@ -1,6 +1,9 @@
 //! Export: joins a Render's finished line WAVs into one audio file.
 
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use mp3lame_encoder::{Bitrate, Builder, FlushNoGap, MonoPcm, Quality};
 
@@ -10,7 +13,13 @@ use crate::wav;
 const GAP_MS: u32 = 250;
 /// Mono speech at 22 kHz is transparent at this rate, and it is the catalogue's.
 const MP3_BITRATE: Bitrate = Bitrate::Kbps96;
-/// Stems are cut here so a deep Project location cannot push the path past Windows' limit.
+/// LAME writes at most five bytes for every four input samples.
+const MP3_BYTES_PER_SAMPLE_NUMERATOR: usize = 5;
+const MP3_BYTES_PER_SAMPLE_DENOMINATOR: usize = 4;
+/// LAME's flush window, in bytes.
+const MP3_FLUSH_HEADROOM_BYTES: usize = 7200;
+/// Stems are cut at this many characters so a deep Project location cannot push the path
+/// past Windows' limit.
 const MAX_STEM: usize = 80;
 /// Characters Windows forbids in a file name.
 const FORBIDDEN: &str = r#"<>:"/\|?*"#;
@@ -24,6 +33,10 @@ pub(crate) enum Format {
 }
 
 impl Format {
+    /// Every format the Export dialog offers.
+    const ALL: [Self; 2] = [Self::Wav, Self::Mp3];
+
+    /// The name shown on the Export dialog's format choice.
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Wav => "WAV",
@@ -31,6 +44,7 @@ impl Format {
         }
     }
 
+    /// The file extension a save name for this format gets.
     pub(crate) fn extension(self) -> &'static str {
         match self {
             Self::Wav => "wav",
@@ -41,11 +55,24 @@ impl Format {
 
 /// The format a file name asks for, when its extension is one this app writes.
 pub(crate) fn format_of(path: &Path) -> Option<Format> {
-    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
-        "wav" => Some(Format::Wav),
-        "mp3" => Some(Format::Mp3),
-        _ => None,
+    let extension = path.extension()?.to_str()?;
+    Format::ALL
+        .into_iter()
+        .find(|format| extension.eq_ignore_ascii_case(format.extension()))
+}
+
+/// Applies the save-path rule: a known audio extension selects the format and keeps the
+/// path, otherwise `chosen`'s extension is appended to the final file name.
+pub(crate) fn save_target(path: PathBuf, chosen: Format) -> (PathBuf, Format) {
+    if let Some(format) = format_of(&path) {
+        return (path, format);
     }
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("export");
+    let target = path.with_file_name(format!("{name}.{}", chosen.extension()));
+    (target, chosen)
 }
 
 /// The file stem for a Project: its name with the characters Windows forbids replaced.
@@ -127,7 +154,10 @@ fn encode_mp3(pcm: &[i16], sample_rate: u32) -> Result<Vec<u8>, String> {
     builder.set_quality(Quality::Best).map_err(mp3_error)?;
     let mut encoder = builder.build().map_err(mp3_error)?;
     // LAME writes at most 1.25 bytes per sample plus its 7200-byte flush window.
-    let mut out = Vec::with_capacity(pcm.len() * 5 / 4 + 7200);
+    let mut out = Vec::with_capacity(
+        pcm.len() * MP3_BYTES_PER_SAMPLE_NUMERATOR / MP3_BYTES_PER_SAMPLE_DENOMINATOR
+            + MP3_FLUSH_HEADROOM_BYTES,
+    );
     encoder
         .encode_to_vec(MonoPcm(pcm), &mut out)
         .map_err(mp3_error)?;
@@ -174,7 +204,43 @@ mod tests {
             "7",
             "an unusable name falls back"
         );
+        assert_eq!(file_stem("   ", "7"), "7", "a blank name falls back");
         assert_eq!(file_stem("My Project", "7"), "My Project");
+    }
+
+    #[test]
+    fn the_stem_replaces_control_characters_and_caps_its_length() {
+        assert_eq!(file_stem("a\tb\nc", "7"), "a-b-c");
+        assert_eq!(file_stem(&"a".repeat(100), "7"), "a".repeat(MAX_STEM));
+    }
+
+    #[test]
+    fn the_stem_trims_edge_dots_and_whitespace() {
+        assert_eq!(file_stem("  .My Project.  ", "7"), "My Project");
+        assert_eq!(file_stem(".hidden.", "7"), "hidden");
+    }
+
+    #[test]
+    fn a_save_name_keeps_a_known_extension_or_gets_the_chosen_one_appended() {
+        let path = PathBuf::from("My Project.wav");
+        assert_eq!(save_target(path.clone(), Format::Mp3), (path, Format::Wav));
+        let path = PathBuf::from("My Project.MP3");
+        assert_eq!(save_target(path.clone(), Format::Wav), (path, Format::Mp3));
+        let path = PathBuf::from("My Project.flac");
+        assert_eq!(
+            save_target(path, Format::Mp3),
+            (PathBuf::from("My Project.flac.mp3"), Format::Mp3)
+        );
+        let path = PathBuf::from("My Project");
+        assert_eq!(
+            save_target(path, Format::Wav),
+            (PathBuf::from("My Project.wav"), Format::Wav)
+        );
+        let path = PathBuf::from("My Project.v2");
+        assert_eq!(
+            save_target(path, Format::Wav),
+            (PathBuf::from("My Project.v2.wav"), Format::Wav)
+        );
     }
 
     #[test]
