@@ -214,7 +214,7 @@ impl Store {
     }
 
     /// The folder holding the project with `id`, searched across every known location.
-    fn folder(&self, id: &str) -> Result<PathBuf, String> {
+    pub(crate) fn folder(&self, id: &str) -> Result<PathBuf, String> {
         self.known_locations()
             .map(|location| location.join(id))
             .find(|folder| folder.join("project.json").is_file())

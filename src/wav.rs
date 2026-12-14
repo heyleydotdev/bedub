@@ -18,6 +18,15 @@ const HEADER_LEN: u32 = 44;
 ///
 /// Samples are clamped to -1.0..=1.0 and scaled by [`i16::MAX`].
 pub fn write_wav(writer: &mut impl Write, samples: &[f32], sample_rate: u32) -> io::Result<()> {
+    let pcm: Vec<i16> = samples
+        .iter()
+        .map(|sample| (sample.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16)
+        .collect();
+    write_wav_i16(writer, &pcm, sample_rate)
+}
+
+/// Writes `samples` as a mono 16-bit PCM WAV at `sample_rate` hertz.
+pub fn write_wav_i16(writer: &mut impl Write, samples: &[i16], sample_rate: u32) -> io::Result<()> {
     let data_len = samples.len() as u32 * BYTES_PER_SAMPLE;
     let byte_rate = sample_rate * CHANNELS as u32 * BYTES_PER_SAMPLE;
     let block_align = CHANNELS * BYTES_PER_SAMPLE as u16;
@@ -37,10 +46,31 @@ pub fn write_wav(writer: &mut impl Write, samples: &[f32], sample_rate: u32) -> 
     writer.write_all(&data_len.to_le_bytes())?;
 
     for &sample in samples {
-        let value = (sample.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16;
-        writer.write_all(&value.to_le_bytes())?;
+        writer.write_all(&sample.to_le_bytes())?;
     }
     Ok(())
+}
+
+/// Reads back the mono 16-bit PCM WAV this module writes.
+///
+/// Returns `None` for anything else, so a file the app did not write is never guessed at.
+pub fn read_i16(wav: &[u8]) -> Option<(Vec<i16>, u32)> {
+    if wav.len() < HEADER_LEN as usize || &wav[0..4] != b"RIFF" || &wav[8..12] != b"WAVE" {
+        return None;
+    }
+    let channels = u16::from_le_bytes(wav.get(22..24)?.try_into().ok()?);
+    let sample_rate = u32::from_le_bytes(wav.get(24..28)?.try_into().ok()?);
+    let bits = u16::from_le_bytes(wav.get(34..36)?.try_into().ok()?);
+    if channels != CHANNELS || bits != BITS_PER_SAMPLE {
+        return None;
+    }
+    let samples = wav[HEADER_LEN as usize..]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| i16::from_le_bytes(*pair))
+        .collect();
+    Some((samples, sample_rate))
 }
 
 /// What the player needs from a written take: its length and a shape for the waveform.

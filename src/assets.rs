@@ -5,8 +5,9 @@ use std::borrow::Cow;
 use gpui_kit::assets::{icon_assets, Assets as DefaultAssets};
 use gpui_kit::{AssetSource, Result, SharedString};
 
-// The default bundle has no funnel, and the filters trigger needs one.
-icon_assets!(ExtraIcons, [Funnel]);
+// The default bundle has no funnel or download icon; the filters trigger and the
+// Editor's Export action need them.
+icon_assets!(ExtraIcons, [Funnel, Download]);
 
 /// The kit's default assets with Bedub's extras layered over them.
 pub struct Assets;
@@ -35,15 +36,16 @@ mod tests {
     use gpui_kit::AssetSource;
 
     #[test]
-    fn layers_the_funnel_over_the_default_icons() {
+    fn layers_the_extra_icons_over_the_default_icons() {
         let defaults = DefaultAssets.list("icons/").unwrap();
         let paths = Assets.list("icons/").unwrap();
 
         let mut expected = defaults.clone();
+        expected.push("icons/download.svg".into());
         expected.push("icons/funnel.svg".into());
         expected.sort();
         expected.dedup();
-        assert_eq!(paths, expected, "the extra funnel is the only addition");
+        assert_eq!(paths, expected, "the extras are the only additions");
 
         for path in defaults {
             assert!(

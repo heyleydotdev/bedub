@@ -1,6 +1,7 @@
 mod app;
 mod assets;
 mod downloads;
+mod export;
 mod logging;
 #[allow(dead_code)] // The config keeps training-time fields only the tests read.
 mod model_config;

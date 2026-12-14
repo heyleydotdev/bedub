@@ -40,10 +40,6 @@ Filters, sort, the main action and more actions share the right-hand controls zo
 no use for is omitted, not disabled or emptied. Controls use the default (medium) size so the
 bar reads as one row.
 
-A long-running batch may put one compact status trigger beside the main action, showing its
-count (`3/12`) and opening a popover with the queue and its progress. It is a status control,
-not a second toolbar.
-
 ### Filters
 
 Show filters inline only when the whole family fits the 360px controls zone at the window's
@@ -194,6 +190,7 @@ A `.primary()` button paints from the `button_primary` tokens, not from `primary
 - GPUI Kit's 17 semantic tokens: https://gpui-kit.com/shell/styling.md#colours
 - `surface` is `popover`; `destructive` is `danger`; the rest match the Rust fields.
 - Icons and assets: https://gpui-kit.com/docs/assets.md — `src/assets.rs` layers the catalog
-  icons Bedub needs (currently `Funnel`) over the default `Assets` with `icon_assets!`; both
+  icons Bedub needs (currently `Funnel` and `Download`) over the default `Assets` with
+  `icon_assets!`; both
   loading and listing fall back to the kit's default bundle, so only the named icons are
   bundled and the full catalogue is never registered; never copy SVGs into the tree.
