@@ -1428,9 +1428,15 @@ impl BedubApp {
         .detach();
     }
 
+    /// Whether the Source selection narrows the Log: some but not all Log sources.
+    fn log_source_filter_active(&self) -> bool {
+        !self.logs_sources.is_empty() && self.logs_sources.len() < LOG_SOURCES.len()
+    }
+
     fn refilter_logs(&mut self) {
         let query = self.logs_query.to_lowercase();
         let levels = self.logs_levels;
+        let source_filter = self.log_source_filter_active();
         let sources = self.logs_sources.clone();
         self.logs_visible = self
             .logs_entries
@@ -1438,17 +1444,18 @@ impl BedubApp {
             .enumerate()
             .rev()
             .filter(|(_, entry)| levels[entry.level.index()])
-            .filter(|(_, entry)| sources.is_empty() || sources.contains(&entry.source))
+            .filter(|(_, entry)| !source_filter || sources.contains(&entry.source))
             .filter(|(_, entry)| query.is_empty() || entry.matches(&query))
             .map(|(index, _)| index)
             .collect();
     }
 
-    fn reset_log_filters(&mut self, cx: &mut Context<Self>) {
+    fn reset_log_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.logs_levels = [true; 3];
         self.logs_sources.clear();
-        self.logs_source_picker
-            .update(cx, |picker, cx| picker.clear_selection(cx));
+        self.logs_source_picker.update(cx, |picker, cx| {
+            picker.set_selected_values(&[], window, cx);
+        });
         self.refilter_logs();
         cx.notify();
     }
@@ -2798,8 +2805,7 @@ impl BedubApp {
 
     /// The Logs page's filters, in a popover because level and source are two families.
     fn logs_filters(&self, cx: &mut Context<Self>) -> AnyElement {
-        let source_active =
-            !self.logs_sources.is_empty() && self.logs_sources.len() < LOG_SOURCES.len();
+        let source_active = self.log_source_filter_active();
         let active = self.logs_levels.iter().filter(|enabled| !**enabled).count()
             + usize::from(source_active);
         let label = if active == 0 {
@@ -2834,7 +2840,9 @@ impl BedubApp {
                     .outline()
                     .label("Reset")
                     .disabled(active == 0)
-                    .on_click(cx.listener(|this, _, _, cx| this.reset_log_filters(cx))),
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.reset_log_filters(window, cx)),
+                    ),
             );
 
         let panel = div()
@@ -4604,7 +4612,7 @@ mod tests {
         queue_actions, queue_tone, BedubApp, Format, History, Location, MenuItem, MenuState,
         QueueAction, QueueTone, RenderBatch, RenderedLine, RenderedState, ScriptLine,
         SettingsSection, TextFieldSnapshot, CARD_MIN_WIDTH, GRID_MAX_COLS, HEADER_HEIGHT,
-        HEADER_SIDE_WIDTH, LOG_SOURCES, MODEL_CARD_MIN_WIDTH, MODEL_GRID_MAX_COLS, SEARCH_WIDTH,
+        HEADER_SIDE_WIDTH, MODEL_CARD_MIN_WIDTH, MODEL_GRID_MAX_COLS, SEARCH_WIDTH,
     };
     use crate::{
         downloads::{self, Download, DownloadState, Downloads},
@@ -4678,33 +4686,8 @@ mod tests {
             .fold(f32::NEG_INFINITY, f32::max)
     }
 
-    /// Opens or closes a Logs source row using the combobox list's keyboard path.
-    fn toggle_source_row(
-        window: &mut gpui_kit::Window,
-        cx: &mut gpui_kit::App,
-        cursor: &mut Option<usize>,
-        row: usize,
-    ) {
-        let presses = match *cursor {
-            None => {
-                for _ in 0..=row {
-                    window.press("down", cx);
-                }
-                None
-            }
-            Some(current) => Some((current, row)),
-        };
-        if let Some((current, row)) = presses {
-            let key = if row > current { "down" } else { "up" };
-            for _ in 0..row.abs_diff(current) {
-                window.press(key, cx);
-            }
-        }
-        window.press("enter", cx);
-        *cursor = Some(row);
-    }
-
-    /// Toggles a Logs source row and lets the combobox's deferred change land.
+    /// Toggles a Logs source row using the combobox list's keyboard path and lets the
+    /// combobox's deferred change land.
     fn toggle_source(
         cx: &mut TestAppContext,
         window: AnyWindowHandle,
@@ -4712,10 +4695,44 @@ mod tests {
         row: usize,
     ) {
         cx.update_window(window, |_, window, cx| {
-            toggle_source_row(window, cx, cursor, row);
+            match *cursor {
+                None => {
+                    for _ in 0..=row {
+                        window.press("down", cx);
+                    }
+                }
+                Some(current) => {
+                    let key = if row > current { "down" } else { "up" };
+                    for _ in 0..row.abs_diff(current) {
+                        window.press(key, cx);
+                    }
+                }
+            }
+            window.press("enter", cx);
+            *cursor = Some(row);
         })
         .unwrap();
         cx.run_until_parked();
+    }
+
+    /// Opens the Logs Filters popover and its Source picker.
+    fn open_source_picker(cx: &mut TestAppContext, window: AnyWindowHandle) {
+        cx.update_window(window, |_, window, cx| {
+            window.click("logs-filters", cx);
+            window.render_frame(cx);
+            window.click("log-sources", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+    }
+
+    /// Whether the Source picker's combobox dropdown is open.
+    fn source_picker_expanded(window: &mut gpui_kit::Window) -> Option<bool> {
+        window
+            .within("log-sources")
+            .find_all_by_role(gpui_kit::Role::ComboBox)
+            .first()
+            .and_then(|picker| picker.expanded())
     }
 
     /// The filters popover's footer band, found by id inside the popover scope.
@@ -8524,7 +8541,7 @@ mod tests {
 
     #[gpui_kit::test]
     async fn logs_filters_apply_live_and_reset_every_level_and_source(cx: &mut TestAppContext) {
-        let (window, app, dir) = open_logs_page(cx, "filters").await;
+        let (window, _app, dir) = open_logs_page(cx, "filters").await;
 
         cx.update_window(window, |_, window, cx| {
             window.click("logs-filters", cx);
@@ -8555,9 +8572,10 @@ mod tests {
             );
             window.click("log-sources", cx);
             window.render_frame(cx);
-            toggle_source_row(window, cx, &mut None, 0); // App
         })
         .unwrap();
+        let mut cursor = None;
+        toggle_source(cx, window, &mut cursor, 0); // App
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             assert!(
@@ -8595,18 +8613,8 @@ mod tests {
                 );
             }
             assert!(
-                app.read(cx).logs_sources.is_empty()
-                    && app
-                        .read(cx)
-                        .logs_source_picker
-                        .read(cx)
-                        .selected_values()
-                        .is_empty(),
-                "Reset clears the Source selection"
-            );
-            assert!(
                 window.within("log-sources").try_find("clean").is_none(),
-                "Reset returns the picker to its all-sources state"
+                "Reset clears the Source selection"
             );
         })
         .unwrap();
@@ -8618,29 +8626,35 @@ mod tests {
     async fn logs_filters_footer_band_stays_put_as_filters_change(cx: &mut TestAppContext) {
         let (window, _app, dir) = open_logs_page(cx, "filters-footer").await;
 
+        let reset_top = cx
+            .update_window(window, |_, window, cx| {
+                window.click("logs-filters", cx);
+                window.render_frame(cx);
+
+                let footer = logs_filters_footer(window);
+                assert_eq!(
+                    footer.bounds().bottom().as_f32(),
+                    bottom_of(window, "logs-filters-popover"),
+                    "the bled footer band reaches the popover's bottom edge"
+                );
+                let reset_top = window.find("logs-filters-reset").bounds().top().as_f32();
+
+                window.click("log-level-0", cx); // Error off
+                window.render_frame(cx);
+                assert_eq!(
+                    window.find("logs-filters-reset").bounds().top().as_f32(),
+                    reset_top,
+                    "the panel keeps its height when the first filter is applied"
+                );
+
+                window.click("log-sources", cx);
+                window.render_frame(cx);
+                reset_top
+            })
+            .unwrap();
+        let mut cursor = None;
+        toggle_source(cx, window, &mut cursor, 0); // App
         cx.update_window(window, |_, window, cx| {
-            window.click("logs-filters", cx);
-            window.render_frame(cx);
-
-            let footer = logs_filters_footer(window);
-            assert_eq!(
-                footer.bounds().bottom().as_f32(),
-                bottom_of(window, "logs-filters-popover"),
-                "the bled footer band reaches the popover's bottom edge"
-            );
-            let reset_top = window.find("logs-filters-reset").bounds().top().as_f32();
-
-            window.click("log-level-0", cx); // Error off
-            window.render_frame(cx);
-            assert_eq!(
-                window.find("logs-filters-reset").bounds().top().as_f32(),
-                reset_top,
-                "the panel keeps its height when the first filter is applied"
-            );
-
-            window.click("log-sources", cx);
-            window.render_frame(cx);
-            toggle_source_row(window, cx, &mut None, 0); // App
             window.press("escape", cx); // close the source list before measuring Reset
             window.render_frame(cx);
             assert_eq!(
@@ -8702,8 +8716,8 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    async fn logs_levels_toggle_independently_and_sources_select_multiple(cx: &mut TestAppContext) {
-        let (window, app, dir) = open_logs_page(cx, "selections").await;
+    async fn logs_levels_toggle_independently(cx: &mut TestAppContext) {
+        let (window, _app, dir) = open_logs_page(cx, "levels").await;
 
         cx.update_window(window, |_, window, cx| {
             window.click("logs-filters", cx);
@@ -8715,26 +8729,6 @@ mod tests {
                     "{level} starts on"
                 );
             }
-            assert!(
-                drawn(window, "3 entries"),
-                "every Log source shows while nothing is selected"
-            );
-            assert!(
-                app.read(cx).logs_sources.is_empty(),
-                "Source starts with every source selected by default"
-            );
-            assert!(
-                app.read(cx)
-                    .logs_source_picker
-                    .read(cx)
-                    .selected_values()
-                    .is_empty(),
-                "the picker starts empty"
-            );
-        })
-        .unwrap();
-
-        cx.update_window(window, |_, window, cx| {
             window.click("log-level-0", cx); // Error off
             window.render_frame(cx);
             assert_eq!(
@@ -8762,63 +8756,38 @@ mod tests {
         })
         .unwrap();
 
-        let mut cursor = None;
-        cx.update_window(window, |_, window, cx| {
-            window.click("log-sources", cx);
-            window.render_frame(cx);
-        })
-        .unwrap();
-        toggle_source(cx, window, &mut cursor, 0); // App
-        assert_eq!(
-            cx.read(|cx| app.read(cx).logs_sources.clone()),
-            vec![LogSource::App],
-            "toggling App selects it"
-        );
-        toggle_source(cx, window, &mut cursor, 1); // Project
-        assert_eq!(
-            cx.read(|cx| app.read(cx).logs_sources.clone()),
-            vec![LogSource::App, LogSource::Project],
-            "a second toggle adds Project without clearing App"
-        );
-        assert_eq!(
-            cx.read(|cx| app.read(cx).logs_source_picker.read(cx).selected_values()),
-            vec!["App", "Project"],
-            "the trigger lists the selected sources"
-        );
-        toggle_source(cx, window, &mut cursor, 0); // App off
-        assert_eq!(
-            cx.read(|cx| app.read(cx).logs_sources.clone()),
-            vec![LogSource::Project],
-            "toggling a selected source removes only it"
-        );
-        toggle_source(cx, window, &mut cursor, 0); // App back on
-        toggle_source(cx, window, &mut cursor, 2); // Download
-        toggle_source(cx, window, &mut cursor, 3); // Synthesis
-        assert_eq!(
-            cx.read(|cx| app.read(cx).logs_sources.clone()),
-            LOG_SOURCES,
-            "all four sources can be selected together"
-        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    async fn logs_source_picker_starts_with_all_sources(cx: &mut TestAppContext) {
+        let (window, _app, dir) = open_logs_page(cx, "source-initial").await;
+        open_source_picker(cx, window);
 
         cx.update_window(window, |_, window, cx| {
-            window.press("escape", cx);
             window.render_frame(cx);
-            window.click("log-level-0", cx); // Error back on
-            window.click("log-level-1", cx); // Warn back on
-            window.render_frame(cx);
+            assert_eq!(
+                source_picker_expanded(window),
+                Some(true),
+                "the Source dropdown opens"
+            );
+            assert!(
+                drawn(window, "3 entries"),
+                "every Log source shows while nothing is selected"
+            );
             assert_eq!(
                 window.find("logs-filters").label(),
                 Some("Filters"),
-                "selecting all four sources narrows nothing and counts as no filter"
+                "an empty Source selection counts as no filter"
             );
             assert_eq!(
                 window.find("logs-filters-reset").disabled(),
                 Some(true),
-                "Reset stays disabled while only all four sources are selected"
+                "Reset stays disabled while every source shows"
             );
             assert!(
-                drawn(window, "3 entries"),
-                "selecting all four sources narrows nothing"
+                window.within("log-sources").try_find("clean").is_none(),
+                "the clear control hides with nothing selected"
             );
         })
         .unwrap();
@@ -8827,59 +8796,82 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    async fn logs_source_picker_starts_empty_and_clears_back_to_every_source(
-        cx: &mut TestAppContext,
-    ) {
-        let (window, app, dir) = open_logs_page(cx, "source-picker").await;
+    async fn logs_source_picker_is_not_searchable(cx: &mut TestAppContext) {
+        let (window, _app, dir) = open_logs_page(cx, "source-search").await;
+        open_source_picker(cx, window);
 
         cx.update_window(window, |_, window, cx| {
-            window.click("logs-filters", cx);
             window.render_frame(cx);
-            assert!(
-                drawn(window, "3 entries"),
-                "every Log source shows while nothing is selected"
+            assert_eq!(
+                source_picker_expanded(window),
+                Some(true),
+                "the Source dropdown opens"
             );
-            assert!(
-                app.read(cx).logs_sources.is_empty(),
-                "Source starts with every source selected by default"
+            let inputs = window.find_all_by_role(gpui_kit::Role::TextInput);
+            assert_eq!(
+                inputs.len(),
+                1,
+                "the Source picker adds no search field beyond the page search"
             );
-            assert!(
-                app.read(cx)
-                    .logs_source_picker
-                    .read(cx)
-                    .selected_values()
-                    .is_empty(),
-                "the picker starts empty"
-            );
-            assert!(
-                window.within("log-sources").try_find("clean").is_none(),
-                "the clear control hides with nothing selected"
-            );
-            window.click("log-sources", cx);
-            window.render_frame(cx);
+            assert_eq!(inputs[0].label(), Some("Search logs…"));
             window.input("zzz", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                source_picker_expanded(window),
+                Some(true),
+                "typing keeps the Source dropdown open"
+            );
+            assert_eq!(
+                window.find_all_by_role(gpui_kit::Role::TextInput).len(),
+                1,
+                "typing does not reveal a search field"
+            );
+            window.press("down", cx);
+            window.press("enter", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
             assert!(
-                app.read(cx)
-                    .logs_source_picker
-                    .read(cx)
-                    .query(cx)
-                    .is_empty(),
-                "the Source picker is not searchable"
+                drawn(window, "1 of 3 entries"),
+                "typing leaves the source rows unfiltered and selectable"
+            );
+            assert!(
+                drawn(window, "Bedub started"),
+                "the first source row selects App"
+            );
+            assert!(
+                !drawn(window, "Download failed  ·  repo"),
+                "the narrowed Log hides Download"
             );
         })
         .unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    async fn logs_source_picker_clear_restores_every_source(cx: &mut TestAppContext) {
+        let (window, _app, dir) = open_logs_page(cx, "source-clear").await;
+        open_source_picker(cx, window);
         let mut cursor = None;
         toggle_source(cx, window, &mut cursor, 0); // App
+
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             assert!(
                 drawn(window, "1 of 3 entries"),
                 "the source picker narrows the page live"
             );
-            assert_eq!(
-                app.read(cx).logs_source_picker.read(cx).selected_values(),
-                vec!["App"],
-                "the trigger lists the selected source"
+            assert!(
+                drawn(window, "Bedub started"),
+                "the narrowed Log shows the selected source's entry"
+            );
+            assert!(
+                !drawn(window, "Download failed  ·  repo"),
+                "the narrowed Log hides the other sources"
             );
             assert_eq!(
                 window.find("logs-filters").label(),
@@ -8908,16 +8900,10 @@ mod tests {
                 "clearing restores every Log source"
             );
             assert!(
-                app.read(cx).logs_sources.is_empty(),
-                "clearing removes the Source filter"
-            );
-            assert!(
-                app.read(cx)
-                    .logs_source_picker
-                    .read(cx)
-                    .selected_values()
-                    .is_empty(),
-                "clearing empties the picker"
+                drawn(window, "Bedub started")
+                    && drawn(window, "Opened project  ·  project 42")
+                    && drawn(window, "Download failed  ·  repo"),
+                "every source entry shows after clearing"
             );
             assert_eq!(
                 window.find("logs-filters").label(),
@@ -8940,8 +8926,156 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    async fn logs_source_picker_keyboard_and_nested_dismissal(cx: &mut TestAppContext) {
-        let (window, app, dir) = open_logs_page(cx, "source-dismiss").await;
+    async fn logs_source_picker_selects_multiple_sources(cx: &mut TestAppContext) {
+        let (window, _app, dir) = open_logs_page(cx, "source-multi").await;
+        open_source_picker(cx, window);
+        let mut cursor = None;
+
+        toggle_source(cx, window, &mut cursor, 0); // App
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                drawn(window, "1 of 3 entries"),
+                "toggling App narrows the page live"
+            );
+            assert!(
+                drawn(window, "Bedub started"),
+                "the narrowed Log shows App's entry"
+            );
+            assert!(
+                !drawn(window, "Opened project  ·  project 42"),
+                "the narrowed Log hides Project's entry"
+            );
+            assert_eq!(
+                window.find("logs-filters").label(),
+                Some("Filters (1)"),
+                "the narrowed source counts as one filter"
+            );
+            assert_eq!(
+                source_picker_expanded(window),
+                Some(true),
+                "the dropdown stays open while toggling"
+            );
+        })
+        .unwrap();
+
+        toggle_source(cx, window, &mut cursor, 1); // Project
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                drawn(window, "2 of 3 entries"),
+                "a second toggle adds Project without clearing App"
+            );
+            assert!(
+                drawn(window, "Bedub started") && drawn(window, "Opened project  ·  project 42"),
+                "the Log shows both selected sources' entries"
+            );
+            assert!(
+                !drawn(window, "Download failed  ·  repo"),
+                "the Log still hides Download"
+            );
+            assert_eq!(
+                window.find("logs-filters").label(),
+                Some("Filters (1)"),
+                "a multi-source subset still counts as one filter"
+            );
+            assert_eq!(
+                source_picker_expanded(window),
+                Some(true),
+                "the dropdown stays open after a second toggle"
+            );
+        })
+        .unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    async fn logs_source_picker_removes_only_the_toggled_source(cx: &mut TestAppContext) {
+        let (window, _app, dir) = open_logs_page(cx, "source-remove").await;
+        open_source_picker(cx, window);
+        let mut cursor = None;
+        toggle_source(cx, window, &mut cursor, 0); // App
+        toggle_source(cx, window, &mut cursor, 1); // Project
+        toggle_source(cx, window, &mut cursor, 0); // App off
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                drawn(window, "1 of 3 entries"),
+                "toggling a selected source removes only that source"
+            );
+            assert!(
+                drawn(window, "Opened project  ·  project 42"),
+                "the Log keeps Project's entry"
+            );
+            assert!(
+                !drawn(window, "Bedub started"),
+                "the Log hides the removed App entry"
+            );
+            assert_eq!(
+                window.find("logs-filters").label(),
+                Some("Filters (1)"),
+                "the remaining subset still counts as one filter"
+            );
+            assert_eq!(
+                source_picker_expanded(window),
+                Some(true),
+                "the dropdown stays open while removing a source"
+            );
+        })
+        .unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    async fn logs_source_picker_selecting_all_four_counts_as_no_filter(cx: &mut TestAppContext) {
+        let (window, _app, dir) = open_logs_page(cx, "source-all-four").await;
+        open_source_picker(cx, window);
+        let mut cursor = None;
+        for row in 0..4 {
+            toggle_source(cx, window, &mut cursor, row);
+        }
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                drawn(window, "3 entries"),
+                "selecting all four sources narrows nothing"
+            );
+            assert!(
+                drawn(window, "Bedub started")
+                    && drawn(window, "Opened project  ·  project 42")
+                    && drawn(window, "Download failed  ·  repo"),
+                "every source entry still shows with all four selected"
+            );
+            assert_eq!(
+                source_picker_expanded(window),
+                Some(true),
+                "the dropdown stays open through four toggles"
+            );
+            window.press("escape", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("logs-filters").label(),
+                Some("Filters"),
+                "selecting all four sources counts as no filter"
+            );
+            assert_eq!(
+                window.find("logs-filters-reset").disabled(),
+                Some(true),
+                "Reset stays disabled while only all four sources are selected"
+            );
+        })
+        .unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    async fn logs_source_picker_keyboard_opens_and_toggles_source_rows(cx: &mut TestAppContext) {
+        let (window, _app, dir) = open_logs_page(cx, "source-keyboard").await;
 
         cx.update_window(window, |_, window, cx| {
             window.click("logs-filters", cx);
@@ -8960,6 +9094,11 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.press("enter", cx); // open the Source dropdown from its trigger
             window.render_frame(cx);
+            assert_eq!(
+                source_picker_expanded(window),
+                Some(true),
+                "keyboard opens the Source dropdown from its trigger"
+            );
             window.press("down", cx);
             window.press("enter", cx);
             window.render_frame(cx);
@@ -8968,20 +9107,55 @@ mod tests {
         cx.run_until_parked();
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
+            assert!(
+                drawn(window, "1 of 3 entries"),
+                "keyboard toggles the App source row"
+            );
+            assert!(
+                drawn(window, "Bedub started"),
+                "the keyboard-selected App entry shows"
+            );
             assert_eq!(
-                app.read(cx).logs_sources,
-                vec![LogSource::App],
-                "keyboard opens the picker and toggles a source row"
+                source_picker_expanded(window),
+                Some(true),
+                "toggling keeps the Source dropdown open"
             );
             assert!(
                 window.try_find("log-level-0").is_some(),
                 "toggling keeps the Filters popover open"
             );
+        })
+        .unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    async fn logs_source_picker_escape_closes_dropdown_before_popover(cx: &mut TestAppContext) {
+        let (window, _app, dir) = open_logs_page(cx, "source-escape").await;
+        open_source_picker(cx, window);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                source_picker_expanded(window),
+                Some(true),
+                "the Source dropdown opens"
+            );
             window.press("escape", cx);
             window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                source_picker_expanded(window),
+                Some(false),
+                "the first Escape closes the Source dropdown"
+            );
             assert!(
                 window.try_find("log-level-0").is_some(),
-                "Escape closes the Source dropdown before the Filters popover"
+                "the first Escape leaves the Filters popover open"
             );
             window.press("escape", cx);
             window.render_frame(cx);
@@ -8991,34 +9165,56 @@ mod tests {
             );
         })
         .unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    async fn logs_source_picker_inside_click_closes_only_dropdown(cx: &mut TestAppContext) {
+        let (window, _app, dir) = open_logs_page(cx, "source-inside").await;
+        open_source_picker(cx, window);
+
         cx.update_window(window, |_, window, cx| {
-            window.click("logs-filters", cx);
             window.render_frame(cx);
-            window.click("log-sources", cx);
-            window.render_frame(cx);
+            assert_eq!(
+                source_picker_expanded(window),
+                Some(true),
+                "the Source dropdown opens"
+            );
             window.click("log-level-1", cx); // inside the popover, outside the dropdown
             window.render_frame(cx);
+            assert_eq!(
+                source_picker_expanded(window),
+                Some(false),
+                "an inside click closes the Source dropdown"
+            );
             assert!(
                 window.try_find("log-level-0").is_some(),
-                "an inside click closes only the Source dropdown"
+                "an inside click leaves the Filters popover open"
             );
-        })
-        .unwrap();
-        cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
             window.press("escape", cx);
             window.render_frame(cx);
             assert!(
                 window.try_find("log-level-0").is_none(),
-                "the Source dropdown was already closed by the inside click"
+                "the next Escape closes the Filters popover directly"
             );
         })
         .unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    async fn logs_source_picker_outside_click_closes_popover(cx: &mut TestAppContext) {
+        let (window, _app, dir) = open_logs_page(cx, "source-outside").await;
+        open_source_picker(cx, window);
         cx.update_window(window, |_, window, cx| {
-            window.click("logs-filters", cx);
             window.render_frame(cx);
-            window.click("log-sources", cx);
-            window.render_frame(cx);
+            assert_eq!(
+                source_picker_expanded(window),
+                Some(true),
+                "the Source dropdown opens"
+            );
             window.click("logs-search", cx);
             window.render_frame(cx);
         })
@@ -9032,11 +9228,14 @@ mod tests {
             );
             window.click("logs-filters", cx);
             window.render_frame(cx);
-            window.press("escape", cx);
-            window.render_frame(cx);
             assert!(
-                window.try_find("log-level-0").is_none(),
-                "the Source dropdown closed with the Filters popover"
+                window.try_find("log-level-0").is_some(),
+                "the Filters popover reopens"
+            );
+            assert_eq!(
+                source_picker_expanded(window),
+                Some(false),
+                "the Source dropdown does not reopen with the Filters popover"
             );
         })
         .unwrap();
@@ -9046,15 +9245,8 @@ mod tests {
 
     #[gpui_kit::test]
     async fn logs_source_picker_filters_combine_with_level_and_search(cx: &mut TestAppContext) {
-        let (window, app, dir) = open_logs_page(cx, "combined").await;
-
-        cx.update_window(window, |_, window, cx| {
-            window.click("logs-filters", cx);
-            window.render_frame(cx);
-            window.click("log-sources", cx);
-            window.render_frame(cx);
-        })
-        .unwrap();
+        let (window, _app, dir) = open_logs_page(cx, "combined").await;
+        open_source_picker(cx, window);
         let mut cursor = None;
         toggle_source(cx, window, &mut cursor, 2); // Download
         cx.update_window(window, |_, window, cx| {
@@ -9063,7 +9255,14 @@ mod tests {
                 drawn(window, "1 of 3 entries"),
                 "the source picker narrows the page live"
             );
-            assert_eq!(app.read(cx).logs_sources, vec![LogSource::Download]);
+            assert!(
+                drawn(window, "Download failed  ·  repo"),
+                "the narrowed Log shows Download's entry"
+            );
+            assert!(
+                !drawn(window, "Bedub started"),
+                "the narrowed Log hides the other sources"
+            );
             assert_eq!(window.find("logs-filters").label(), Some("Filters (1)"));
             window.press("escape", cx); // close the source list before toggling Level
             window.render_frame(cx);
