@@ -17,10 +17,10 @@ use gpui_kit::{
 
 use crate::{
     app::{
-        dialog_footer, info_row, input_mode_toggle, BedubApp, SubmitLine, BODY_WEIGHT,
+        dialog_footer, info_row, input_mode_toggle, voice_label, BedubApp, SubmitLine, BODY_WEIGHT,
         DIALOG_PADDING, SINHALA_FONT, TIME_COLUMN_WIDTH, VOICE_COLUMN_WIDTH,
     },
-    player::{player_box, LinePlayer},
+    player::{player_box, LinePlayer, PlayerView},
     script::{self, ScriptLine},
     time_input::{TimeEdited, TimeInput, TimeInputState},
 };
@@ -37,8 +37,8 @@ pub struct LineDialog {
     voice: Option<String>,
     error: Option<String>,
     slider: Entity<SliderState>,
-    /// A seek made before playback starts in this dialog.
-    pre_play_position: Duration,
+    /// A seek as a fraction of the clip, made before playback starts in this dialog.
+    pre_play_percent: f32,
     /// Whether the shared player was last seen on this line, so its end resets the slider.
     was_active: bool,
     _subscriptions: Vec<Subscription>,
@@ -143,7 +143,7 @@ impl LineDialog {
             voice: line.voice.clone(),
             error: None,
             slider,
-            pre_play_position: Duration::ZERO,
+            pre_play_percent: 0.0,
             was_active: active_on_line,
             _subscriptions: subscriptions,
         }
@@ -151,14 +151,6 @@ impl LineDialog {
 
     pub fn focus_handle(&self, cx: &App) -> FocusHandle {
         self.text.read(cx).focus_handle(cx)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.typing.reset();
-        self.text
-            .update(cx, |state, cx| state.set_value(text, window, cx));
-        cx.notify();
     }
 
     fn toggle_input_mode(&mut self, cx: &mut Context<Self>) {
@@ -238,7 +230,7 @@ impl LineDialog {
         let Some(audio) = snapshot.audio else {
             return;
         };
-        let start = self.pre_play_position;
+        let start = audio.duration.mul_f32(self.pre_play_percent);
         self.player.update(cx, |player, cx| {
             player.toggle_play_pause(self.index, audio.path, audio.duration, start, cx);
         });
@@ -252,37 +244,25 @@ impl LineDialog {
         }) else {
             return;
         };
-        let Some(duration) = self
-            .app
-            .read_with(cx, |app, _| {
-                app.line_dialog_snapshot(self.index)
-                    .and_then(|snapshot| snapshot.audio.map(|audio| audio.duration))
-            })
-            .ok()
-            .flatten()
-        else {
-            return;
-        };
-        let percent = (percent / 100.0).clamp(0.0, 1.0);
-        let position = Duration::from_secs_f64(duration.as_secs_f64() * percent as f64);
+        let fraction = (percent / 100.0).clamp(0.0, 1.0);
         let active = self.player.read(cx).active_line() == Some(self.index);
         match event {
             SliderEvent::Change(_) => {
                 if active {
                     self.player.update(cx, |player, cx| {
-                        player.seek_preview(self.index, position, cx)
+                        player.seek_preview(self.index, fraction, cx)
                     });
                 } else {
-                    self.pre_play_position = position;
+                    self.pre_play_percent = fraction;
                 }
             }
             SliderEvent::Release(_) => {
                 if active {
                     self.player.update(cx, |player, cx| {
-                        player.seek_release(self.index, position, cx)
+                        player.seek_release(self.index, fraction, cx)
                     });
                 } else {
-                    self.pre_play_position = position;
+                    self.pre_play_percent = fraction;
                 }
             }
         }
@@ -305,7 +285,7 @@ impl LineDialog {
             });
         } else if self.was_active {
             self.was_active = false;
-            self.pre_play_position = Duration::ZERO;
+            self.pre_play_percent = 0.0;
             self.slider
                 .update(cx, |state, cx| state.set_value(0.0, window, cx));
         }
@@ -324,22 +304,15 @@ impl LineDialog {
                 .read_with(cx, |app, _| app.sinhala_input())
                 .unwrap_or(true),
         );
-        let voice = self.voice.clone().unwrap_or_else(|| "None".to_owned());
-        let text = self.text.read(cx);
+        let downloaded = self
+            .app
+            .read_with(cx, |app, _| app.downloaded_voice_names())
+            .unwrap_or_default();
+        let voice = voice_label(self.voice.as_deref(), &downloaded);
         let start = self.start.read(cx).ms();
         let end = self.end.read(cx).ms();
-        let empty = text.value().trim().is_empty();
-        let estimate = script::estimate_ms(&text.value());
-        let warning = (end > start && !empty && estimate > end - start)
-            .then(|| {
-                format!(
-                    "Needs about {:.1} s \u{2014} the line has {:.1} s.",
-                    estimate as f64 / 1_000.0,
-                    (end - start) as f64 / 1_000.0
-                )
-            })
-            .filter(|_| self.error.is_none());
-        let message = self.error.clone().or(warning);
+        let message =
+            script::feedback_message(self.error.clone(), &self.text.read(cx).value(), start, end);
         let menu_view = cx.entity();
         let menu_app = app.clone();
 
@@ -459,30 +432,32 @@ impl Render for LineDialog {
         };
         let audio = snapshot.audio.as_ref();
         let active = audio.is_some() && !snapshot.pending;
+        let duration = audio.map_or(Duration::ZERO, |audio| audio.duration);
+        let peaks = audio.map_or(&[][..], |audio| audio.peaks.as_slice());
         let player = self.player.read(cx);
         let active_line = player.active_line() == Some(self.index);
         let playing = active && active_line && player.is_playing();
         let position = if active_line {
             player.position()
         } else {
-            self.pre_play_position
+            duration.mul_f32(self.pre_play_percent)
         };
-        let duration = audio.map_or(Duration::ZERO, |audio| audio.duration);
-        let peaks = audio.map_or(&[][..], |audio| audio.peaks.as_slice());
-        let error = player.error().map(str::to_owned);
+        let error = player.error_for_line(self.index).map(str::to_owned);
         let play_view = cx.entity();
         let on_play = move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
             play_view.update(cx, |this, cx| this.toggle_play(cx));
         };
         let player = player_box(
             "line-dialog-play",
-            active,
-            playing,
-            position,
-            duration,
-            peaks,
-            &self.slider,
-            error.as_deref(),
+            PlayerView {
+                active,
+                playing,
+                position,
+                duration,
+                peaks,
+                slider: &self.slider,
+                error: error.as_deref(),
+            },
             on_play,
             cx,
         );

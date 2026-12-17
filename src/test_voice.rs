@@ -22,7 +22,7 @@ use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player};
 
 use crate::{
     app::{dialog_footer, BedubApp, BODY_WEIGHT, DIALOG_PADDING, SINHALA_FONT, STATUS_FONT},
-    player::{self, player_box},
+    player::{self, player_box, PlayerView},
     synthesis::{self, JobState},
     wav,
 };
@@ -591,13 +591,15 @@ impl TestVoice {
         };
         player_box(
             "test-voice-play",
-            active,
-            self.playing,
-            position,
-            duration,
-            peaks,
-            &self.slider,
-            self.audio_error.as_deref(),
+            PlayerView {
+                active,
+                playing: self.playing,
+                position,
+                duration,
+                peaks,
+                slider: &self.slider,
+                error: self.audio_error.as_deref(),
+            },
             on_play,
             cx,
         )

@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use gpui_kit::base::A11yDisabledExt as _;
 use gpui_kit::component::{ActiveTheme as _, ThemeStyled as _};
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -473,7 +474,7 @@ impl RenderOnce for TimeInput {
             root = root.child(segment_el);
         }
 
-        root
+        root.a11y_disabled(disabled)
     }
 }
 

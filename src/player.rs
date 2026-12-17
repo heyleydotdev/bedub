@@ -40,6 +40,12 @@ struct PlaybackClip {
     duration: Duration,
 }
 
+#[derive(Clone)]
+struct PlaybackError {
+    line: usize,
+    message: String,
+}
+
 /// The app's one line playback engine: at most one line is loaded at a time.
 pub struct LinePlayer {
     clip: Option<PlaybackClip>,
@@ -51,7 +57,7 @@ pub struct LinePlayer {
     player: Option<Player>,
     /// The device sink must outlive the player; dropping it stops playback.
     sink: Option<MixerDeviceSink>,
-    error: Option<String>,
+    error: Option<PlaybackError>,
 }
 
 impl LinePlayer {
@@ -90,8 +96,21 @@ impl LinePlayer {
         }
     }
 
+    /// The playback error the Editor's danger band shows, whichever line failed.
     pub fn error(&self) -> Option<&str> {
-        self.error.as_deref()
+        self.error.as_ref().map(|error| error.message.as_str())
+    }
+
+    /// The playback error `line` itself failed with, for the Line dialog's player.
+    pub fn error_for_line(&self, line: usize) -> Option<&str> {
+        self.error
+            .as_ref()
+            .filter(|error| error.line == line)
+            .map(|error| error.message.as_str())
+    }
+
+    fn set_error(&mut self, line: usize, message: String) {
+        self.error = Some(PlaybackError { line, message });
     }
 
     /// Starts `line` from its beginning, stopping any other line first.
@@ -137,13 +156,29 @@ impl LinePlayer {
                     }
                 }
                 if self.ensure_player() {
-                    if let Some(player) = &self.player {
-                        if !self.position.is_zero() {
-                            let _ = player.try_seek(self.position);
+                    let resumed = match self.player.as_ref() {
+                        Some(player) => {
+                            if self.position.is_zero() {
+                                player.play();
+                                Ok(())
+                            } else {
+                                match player.try_seek(self.position) {
+                                    Ok(()) => {
+                                        player.play();
+                                        Ok(())
+                                    }
+                                    Err(error) => Err(format!("Could not seek the audio: {error}")),
+                                }
+                            }
                         }
-                        player.play();
-                        self.playing = true;
-                        self.tick(cx);
+                        None => Err("Could not play audio.".to_owned()),
+                    };
+                    match resumed {
+                        Ok(()) => {
+                            self.playing = true;
+                            self.tick(cx);
+                        }
+                        Err(cause) => self.set_error(line, cause),
                     }
                 }
             }
@@ -194,8 +229,9 @@ impl LinePlayer {
         self.seeking = false;
     }
 
-    /// A drag in the dialog moves the playhead without seeking the decoder yet.
-    pub fn seek_preview(&mut self, line: usize, position: Duration, cx: &mut Context<Self>) {
+    /// A drag in the dialog moves the playhead to `fraction` of the clip without
+    /// seeking the decoder yet.
+    pub fn seek_preview(&mut self, line: usize, fraction: f32, cx: &mut Context<Self>) {
         let Some(duration) = self
             .clip
             .as_ref()
@@ -205,12 +241,12 @@ impl LinePlayer {
             return;
         };
         self.seeking = true;
-        self.position = position.min(duration);
+        self.position = duration.mul_f32(fraction.clamp(0., 1.));
         cx.notify();
     }
 
-    /// Releasing the dialog slider applies the seek to the decoder.
-    pub fn seek_release(&mut self, line: usize, position: Duration, cx: &mut Context<Self>) {
+    /// Releasing the dialog slider applies `fraction` of the clip as a seek.
+    pub fn seek_release(&mut self, line: usize, fraction: f32, cx: &mut Context<Self>) {
         let Some(duration) = self
             .clip
             .as_ref()
@@ -220,9 +256,13 @@ impl LinePlayer {
             return;
         };
         self.seeking = false;
-        self.position = position.min(duration);
-        if let Some(player) = &self.player {
-            let _ = player.try_seek(self.position);
+        self.position = duration.mul_f32(fraction.clamp(0., 1.));
+        let sought = self
+            .player
+            .as_ref()
+            .map(|player| player.try_seek(self.position));
+        if let Some(Err(error)) = sought {
+            self.set_error(line, format!("Could not seek the audio: {error}"));
         }
         cx.notify();
     }
@@ -237,10 +277,11 @@ impl LinePlayer {
         let Some(clip) = self.clip.clone() else {
             return false;
         };
+        let line = clip.line;
         let sink = match DeviceSinkBuilder::open_default_sink() {
             Ok(sink) => sink,
             Err(error) => {
-                self.error = Some(format!("Could not play audio: {error}"));
+                self.set_error(line, format!("Could not play audio: {error}"));
                 return false;
             }
         };
@@ -249,20 +290,23 @@ impl LinePlayer {
         let file = match File::open(&clip.path) {
             Ok(file) => file,
             Err(error) => {
-                self.error = Some(format!("Could not read the audio file: {error}"));
+                self.set_error(line, format!("Could not read the audio file: {error}"));
                 return false;
             }
         };
         let source = match Decoder::try_from(file) {
             Ok(source) => source,
             Err(error) => {
-                self.error = Some(format!("Could not decode the audio file: {error}"));
+                self.set_error(line, format!("Could not decode the audio file: {error}"));
                 return false;
             }
         };
         player.append(source);
         if !self.position.is_zero() {
-            let _ = player.try_seek(self.position.min(clip.duration));
+            if let Err(error) = player.try_seek(self.position.min(clip.duration)) {
+                self.set_error(line, format!("Could not seek the audio: {error}"));
+                return false;
+            }
         }
         self.sink = Some(sink);
         self.player = Some(player);
@@ -318,20 +362,33 @@ impl LinePlayer {
     }
 }
 
+/// The state the shared player panel renders.
+pub(crate) struct PlayerView<'a> {
+    pub active: bool,
+    pub playing: bool,
+    pub position: Duration,
+    pub duration: Duration,
+    pub peaks: &'a [f32],
+    pub slider: &'a Entity<SliderState>,
+    pub error: Option<&'a str>,
+}
+
 /// The shared Test voice / Line dialog player panel.
-#[allow(clippy::too_many_arguments)] // One call site per dialog with fixed parts.
 pub(crate) fn player_box(
     play_id: &'static str,
-    active: bool,
-    playing: bool,
-    position: Duration,
-    duration: Duration,
-    peaks: &[f32],
-    slider: &Entity<SliderState>,
-    error: Option<&str>,
+    view: PlayerView<'_>,
     on_play: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     cx: &App,
 ) -> AnyElement {
+    let PlayerView {
+        active,
+        playing,
+        position,
+        duration,
+        peaks,
+        slider,
+        error,
+    } = view;
     let progress = if duration.is_zero() {
         0.0
     } else {
@@ -440,4 +497,72 @@ pub(crate) fn player_box(
 fn time_label(duration: Duration) -> String {
     let seconds = duration.as_secs();
     format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{path::PathBuf, time::Duration};
+
+    use super::LinePlayer;
+    use gpui_kit::{AppContext as _, TestAppContext};
+
+    fn missing_clip() -> PathBuf {
+        std::env::temp_dir().join("bedub-missing-line.wav")
+    }
+
+    #[gpui_kit::test]
+    fn one_line_plays_at_a_time_and_stop_resets_the_playhead(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let player = cx.new(|_| LinePlayer::new());
+            let path = missing_clip();
+            let duration = Duration::from_secs(5);
+            player.update(cx, |player, cx| {
+                player.play_from_start(0, path.clone(), duration, cx)
+            });
+            assert_eq!(player.read(cx).active_line(), Some(0));
+
+            player.update(cx, |player, cx| {
+                player.play_from_start(1, path.clone(), duration, cx)
+            });
+            assert_eq!(
+                player.read(cx).active_line(),
+                Some(1),
+                "starting a second line stops the first"
+            );
+            assert_eq!(player.read(cx).progress_for_line(0), 0.0);
+
+            player.update(cx, |player, cx| player.seek_release(1, 0.5, cx));
+            assert!((player.read(cx).progress_for_line(1) - 0.5).abs() < 0.001);
+            player.update(cx, |player, cx| player.stop(cx));
+            assert_eq!(player.read(cx).active_line(), None);
+            assert_eq!(player.read(cx).progress_for_line(1), 0.0);
+            assert_eq!(player.read(cx).position(), Duration::ZERO);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_dialog_start_position_and_seeks_update_the_playhead(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let player = cx.new(|_| LinePlayer::new());
+            let path = missing_clip();
+            let duration = Duration::from_secs(5);
+            player.update(cx, |player, cx| {
+                player.toggle_play_pause(0, path, duration, Duration::from_secs(2), cx)
+            });
+            assert_eq!(player.read(cx).position(), Duration::from_secs(2));
+            assert!((player.read(cx).progress_for_line(0) - 0.4).abs() < 0.001);
+
+            player.update(cx, |player, cx| player.seek_preview(0, 0.8, cx));
+            assert!(
+                (player.read(cx).position().as_secs_f32() - 4.0).abs() < 0.001,
+                "a preview moves the playhead"
+            );
+            player.update(cx, |player, cx| player.seek_release(0, 1.5, cx));
+            assert_eq!(
+                player.read(cx).position(),
+                duration,
+                "the player clamps a seek past the end"
+            );
+        });
+    }
 }

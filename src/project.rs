@@ -204,12 +204,14 @@ impl Store {
         fs::remove_dir_all(self.folder(id)?).map_err(|e| e.to_string())
     }
 
+    /// The Project-relative label a line's rendered WAV shows, numbered from 1.
+    pub(crate) fn line_audio_label(index: usize) -> String {
+        format!("audio/{:04}.wav", index + 1)
+    }
+
     /// The path a line's rendered WAV occupies, numbered from 1.
     pub(crate) fn line_audio_path(&self, id: &str, index: usize) -> Result<PathBuf, String> {
-        Ok(self
-            .folder(id)?
-            .join("audio")
-            .join(format!("{:04}.wav", index + 1)))
+        Ok(self.folder(id)?.join(Self::line_audio_label(index)))
     }
 
     /// Reads a line's rendered WAV, or `None` when it was never written.
@@ -238,11 +240,12 @@ impl Store {
         if old_len == 0 || removed_index >= old_len {
             return Ok(());
         }
-        let audio = self.folder(id)?.join("audio");
+        let folder = self.folder(id)?;
+        let audio = folder.join("audio");
         if !audio.is_dir() {
             return Ok(());
         }
-        let path = |index: usize| audio.join(format!("{:04}.wav", index + 1));
+        let path = |index: usize| folder.join(Self::line_audio_label(index));
         match fs::remove_file(path(removed_index)) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -263,12 +266,22 @@ impl Store {
     }
 
     /// Writes one line's audio as `<folder>/audio/<line>.wav`, numbering from 1.
+    ///
+    /// The write goes through a sibling temp file and rename, so a failed write or
+    /// re-render leaves any previous WAV intact.
     pub fn write_line_audio(&self, id: &str, index: usize, bytes: &[u8]) -> Result<(), String> {
-        let audio = self.folder(id)?.join("audio");
+        let folder = self.folder(id)?;
+        let audio = folder.join("audio");
         fs::create_dir_all(&audio)
             .map_err(|error| format!("Could not create the audio folder: {error}"))?;
-        fs::write(audio.join(format!("{:04}.wav", index + 1)), bytes)
-            .map_err(|error| format!("Could not write the line's audio: {error}"))
+        let label = Self::line_audio_label(index);
+        let target = folder.join(&label);
+        let temp = folder.join(format!("{label}.tmp"));
+        let written = fs::write(&temp, bytes).and_then(|()| fs::rename(&temp, &target));
+        if written.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+        written.map_err(|error| format!("Could not write the line's audio: {error}"))
     }
 
     /// The folder holding the project with `id`, searched across every known location.
@@ -544,6 +557,24 @@ mod tests {
             "the last line moved down one slot"
         );
         assert_eq!(store.read_line_audio(&project.id, 2).unwrap(), b"four");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_failed_line_audio_write_keeps_the_previous_wav() {
+        let (store, dir) = temp_store("failed-line-audio-write");
+        let project = store.create("Episode 1", &dir).unwrap();
+        store.write_line_audio(&project.id, 0, b"old").unwrap();
+        let audio = dir.join(&project.id).join("audio");
+        fs::create_dir(audio.join("0001.wav.tmp")).unwrap();
+
+        let cause = store.write_line_audio(&project.id, 0, b"new").unwrap_err();
+
+        assert!(
+            cause.contains("Could not write"),
+            "the cause names the write: {cause}"
+        );
+        assert_eq!(fs::read(audio.join("0001.wav")).unwrap(), b"old");
         let _ = fs::remove_dir_all(dir);
     }
 

@@ -7,7 +7,7 @@ use std::{
 
 use mp3lame_encoder::{Bitrate, Builder, FlushNoGap, MonoPcm, Quality};
 
-use crate::wav;
+use crate::{project::Store, wav};
 
 /// Silence inserted between rendered lines in the joined file.
 const GAP_MS: u32 = 250;
@@ -107,7 +107,7 @@ pub(crate) fn write(
     let mut pcm = Vec::new();
     let mut sample_rate = 0;
     for (n, &index) in lines.iter().enumerate() {
-        let path = project.join("audio").join(format!("{:04}.wav", index + 1));
+        let path = project.join(Store::line_audio_label(index));
         let bytes = fs::read(&path)
             .map_err(|error| format!("Could not read line {}: {error}", index + 1))?;
         let (line, rate) = wav::read_i16(&bytes)
@@ -176,7 +176,7 @@ mod tests {
     use std::{fs, path::PathBuf};
 
     use super::*;
-    use crate::project::now_millis;
+    use crate::project::{now_millis, Store};
 
     const RATE: u32 = 22_050;
 
@@ -188,7 +188,7 @@ mod tests {
             let samples = vec![0.2; length];
             let mut bytes = Vec::new();
             wav::write_wav(&mut bytes, &samples, RATE).unwrap();
-            fs::write(root.join("audio").join(format!("{:04}.wav", n + 1)), bytes).unwrap();
+            fs::write(root.join(Store::line_audio_label(n)), bytes).unwrap();
         }
         root
     }
