@@ -1,170 +1,186 @@
 # Design Standards
 
-Bedub's dark desktop interface for writing and voicing Sinhala speech. Covers look, language and behaviour; terms under Language or `GLOSSARY.md`, values under Binding.
+Bedub's dark desktop component library and style rules. Entry: rule, use, semantics; values in Binding.
 
-## Principles
-
-1. **Dark only, one palette.** All colour comes from the theme; the palette is closed.
-2. **Chrome recedes; content leads.** Title bar, sidebar and Page header stay quiet against the page body.
-3. **One frame across screens.** Page headers share fixed zones, so controls stay put across screens.
-4. **One main action per surface.** At most one primary button per Page header; the rest is secondary or in More actions.
-5. **Feedback stays beside its cause.** Page errors in the Danger band, dialog errors inline, refused Drafts in the Composer line — never in Page header or another modal.
-6. **Sinhala is first-class.** Speech text uses the Sinhala face; every speech field accepts Transliteration.
-7. **Every control has a keyboard path and a spoken name.** Focus visible; icon-only controls carry tooltips/labels; Escape/Enter match the surface.
-
-## Language
-
-### Frame and controls
-
-- **Identity zone** — Page header fixed left: Page title + optional muted count/status. Avoid: title area
-- **Search zone** — Page header flexible middle: search field. Avoid: search bar
-- **Controls zone** — Page header fixed right: filters, sort, Main action, More actions. Avoid: toolbar
-- **Main action** — Page header's primary button. Avoid: CTA
-- **More actions** — Page header's ellipsis button + menu. Avoid: overflow
-- **Segmented group** — adjacent buttons forming one single/multi-choice control. Avoid: pills
-- **Filter popover** — funnel button + filter-family panel ending in Footer band. Avoid: filter drawer
-- **Footer band** — `secondary` strip at dialog/popover bottom holding actions. Avoid: action bar
-- **Danger band** — full-width danger strip under Page header for errors. Avoid: banner
-- **Cause box** — bordered muted box with verbatim cause in Geist Mono. Avoid: code box
-
-### Editor
-
-- **Draft** — Composer contents before commit as a Script line. Avoid: input
-- **Meta line** — muted Start → End · Voice above Script line text. Avoid: caption
-- **Time field** — Composer's four-segment HH:MM:SS.mmm control. Avoid: time picker
-- **Composer line** — danger line in Composer under controls (Refusal or Advisory). Avoid: error message
-- **Refusal** — why a Draft was rejected as Script line. Avoid: validation error
-- **Advisory** — estimate Draft speech outruns slot; still commits. Avoid: warning
-
-### Type roles
-
-- **Heading** — 15px/530; screen titles, cards, sections.
-- **Body** — 13.125px/440; everything not Heading/Status.
-- **Status** — text_xs/440; Download queue status lines only.
-
-## Standards
-
-### Frame
-
-- Dark only: canvas ground; colours only from the theme.
-- Window draws its own title bar; native hidden. App name, Back/Forward, Title-bar menus; Download queue trigger at end beside window controls.
-- Back/Forward reuse window-control chrome: square, flush, filled only under pointer.
-- Title bar, sidebar, status bar share chrome surface.
-
-### Page header
-
-- Band at top of screen content: full width on Project Browser, Editor, Logs; content-column top on Settings beside sidebar. Every screen draws the shared one, never a look-alike.
-- 48px tall, title-bar surface, 1px bottom border; one line, never wraps or stacks a second toolbar.
-- Left to right: **Identity zone** — fixed 360px, flush left; Heading Page title + optional muted Body count/status (`Projects 12`); long titles ellipsize. **Search zone** — searchable screens only; flexible middle, 24px side padding, field max 480px centred; equal fixed outer zones centre it. **Controls zone** — fixed 360px, flush end, equal to Identity; slots filters, sort, Main action, More actions; unused slots omitted, never disabled/empty; default medium size.
-- Sort, when offered: compact Segmented group beside filters. Main action: single primary button or none. More actions: ellipsis icon button, tooltip/label "More actions", or none; other actions live there — items, separator, destructive items as danger.
-
-### Filters
-
-- Inline only when the whole family fits the 360px Controls zone at 1024px minimum window: one Segmented group in sort style, single/multiple choice, no loose toggles or labels.
-- Otherwise (or several families, as on Logs): a Filter popover. Funnel icon button labelled `Filters`, reading `Filters (N)`, selected while N filters off defaults. One column per family under a muted Body heading. Changes live; Escape or outside click closes. Footer band with `Reset` outline button at end edge, disabled while nothing active.
-- Logs Source is a multi-select Combobox instead of a Segmented group: non-searchable, `All sources` when empty, comma-joined selected labels when narrowed, cleanable, dropdown stays open while toggling. Empty selects every Log source; a proper non-empty subset counts as one active filter; selecting all four counts as none. Reset clears the selection.
-
-### Errors
-
-Errors never sit in the Page header. Page-level errors show in a Danger band directly beneath it, above the page body.
-
-### Editor
-
-- Stack: Page header, optional Danger band, Script lines, Composer pinned bottom; only Script line list scrolls. Empty Script: centred muted Body `No lines yet. Type below and press Enter.`
-- Script line: full-bleed, no column header, 16px×12px padding, muted Meta line above, 1px bottom border; wrapped Body text in Sinhala face; hover fills full width with pointer fill.
-- Composer: no surface or divider; 16px padding around one muted box, 1px border, kit radius. Box stacks borderless transparent 3-row textarea over a controls row: Start/End Time fields and Voice selector in same field chrome, compact `සිං`/`EN` toggle, circular primary up-arrow button at end; Voice menu opens upwards.
-- Time field: one tab stop, four segments (hours, minutes, seconds, milliseconds) split by `:` and `.`. Click/Left/Right selects; Up/Down step one unit with carry into neighbours; sideways drag steps per pixel with same carry; digits fill and advance when full; Backspace/Delete zero; Tab leaves.
-- `සිං`/`EN` toggles Draft Transliteration/plain Latin; shared with Test voice field and remembered.
-- Up-arrow disabled while trimmed Draft empty; tooltip/label `Add line`/`Update line`. Enter/button commits Draft (append or update loaded line); Escape clears. Refusal shows in Composer line, cleared by next submit or Time field edit. Speech estimated over Start → End shows Advisory `Needs about 2.8 s — the line has 2.0 s.` — recomputed live, never blocks commit.
-- A Script line is one line: committing collapses breaks/repeated spaces to one space, never storing a break.
-
-### Typography
-
-- Geist is the family, set once. Base 15px: Heading 15px, Body 13.125px; Body smallest except Status.
-- Noto Sans Sinhala alongside Geist only for Sinhala speech: Test voice field, Editor Script line text, `සිං`/`EN` toggle. Geist lacks Sinhala glyphs.
-- Two weights only: Heading 530, Body 440. Never 700.
-- Geist Mono alongside Geist only for: Download queue progress % (tabular); Cause box cause text (failed-download dialog, Test voice failure box); Test voice player elapsed/total; Logs datetime (aligned). All other labels — including byte readout and Models prose — stay Geist.
-- Status is the only role below Body, only on Download queue status lines: bytes/percentage under progress bar and `Removing…`.
+## Foundations
 
 ### Colour
 
-Colours come only from the theme, never a literal.
+- **Theme** — Tokens only. Use: UI. Sem: closed palette.
+- **Ground** — background, foreground, muted_foreground. Use: canvas/text/meta. Sem: text levels.
+- **Surfaces** — secondary → popover → muted → accent. Use: depth. Sem: elevation.
+- **Emphasis** — button_primary*; darker hover/press. Use: Main action. Sem: primary.
+- **Lines** — 1px border/ring; never 3px; caret; selection. Use: edges/focus/edit. Sem: separator/focus.
+- **Feedback** — danger error/destructive; warning pause; info download; danger_foreground close hover. Use: status. Sem: tone.
 
-- **Ground** — near-black canvas; light default text/icons; secondary text (times, counts, empty states) dimmer.
-- **Surfaces**, low to high: **Chrome** (title bar, sidebar, status bar, Footer band) → **Dialog/popover** → **Filled control** (project cards, inputs, search field, Composer box, Segmented groups) → **Pointer/active** (hovered card/Script line, selected Segmented segment, pressed Back/Forward).
-- **Emphasis** — primary buttons use button-primary: active fill at rest, darker hovered/pressed, default text.
-- **Lines/selection** — 1px borders/dividers use border colour; focused controls show 1px ring at tuned alpha, never kit's 3px; caret near-white; selection blue half opacity.
-- **Feedback** — danger is kit default red for error text/destructive buttons; hovered title bar close mark uses dark danger foreground.
+### Typography
 
-### Dialogs
+- **Family** — Geist. Use: all text. Sem: default.
+- **Roles** — Heading 15/530; Body 13.125/440; Status text_xs/440 queue only; never 700. Use: hierarchy. Sem: roles.
+- **Sinhala** — SINHALA_FONT: Test voice, Script text, සිං/EN. Use: speech. Sem: language face.
+- **Mono** — STATUS_FONT: queue %, Cause box, player times, Logs time. Use: fixed data. Sem: tabular; rest Geist.
 
-- Actions live in Footer band, never body. Dialog surfaces: popover body, `secondary` Footer band.
-- Alert dialog splits Footer band equally, buttons side by side full width; Cancel first as standard button (no variant/outline), focused on open; destructive danger button at end edge.
-- Form dialog focuses first field on open; Edit Project Name preselected.
-- Dialog reports failure inline, never stacks another modal; failure causes use Cause box.
-- While dialog runs owned work, dismiss paths (Escape, backdrop, header X) disabled; `Cancel` stays in Footer band until work stops; unlocks on worker confirm.
+### Spacing and Interaction
+
+- **Spacing/Shape** — 4px grid; kit classes/radius; circular Composer up-arrow; medium default, compact/small density. Use: layout. Sem: scale/shape.
+- **Keyboard** — reachable, visible focus; Enter submits, Escape clears/closes. Use: controls. Sem: keyboard path.
+- **Naming** — icon-only tooltip+label; inputs aria label/placeholder. Use: controls. Sem: accessible.
+- **States** — disabled while impossible, visible; one primary per surface; chrome recedes. Use: frame. Sem: states.
+- **Feedback** — Danger band, dialog inline, Composer line; never header/other modal. Use: errors. Sem: adjacent.
+
+## Components
+
+### Button
+
+- **Primary** — button_primary; one per surface. Use: Main action. Sem: button; label.
+- **Standard/Outline** — default; Cancel no variant; Outline bordered. Use: Cancel/Reset. Sem: button.
+- **Ghost** — hover fill; selected while toggled. Use: filters/menus/Voice/More. Sem: button; selected.
+- **Danger** — destructive only. Use: Delete. Sem: destructive; consequence label.
+- **Icon-only** — tooltip+label. Use: Back/Forward/Filters/More/Add line. Sem: button; required name.
+- **States** — disabled while unavailable; compact/small density. Use: empty Draft/active segment. Sem: disabled/size.
+
+### Segmented group
+
+- **Group** — single/multi buttons on muted; selected pointer fill; no loose toggles. Use: Sort/log levels. Sem: group; selected.
+- **Fit** — inline only if family fits 360px Controls at 1024px; else Filter popover. Use: filters. Sem: responsive choice.
+
+### Input
+
+- **Text** — filled chrome; placeholder; single line. Use: name/location/path. Sem: textbox; accessible name.
+- **Search** — Search zone; muted bg; icon prefix; max 480px. Use: Projects/Logs. Sem: search textbox.
+- **Time field** — HH:MM:SS.mmm; one tab stop; keys/drag per Binding. Use: Start/End. Sem: composite; labelled; max 99:59:59.999.
+- **Combobox** — multi-select; non-searchable; All sources; comma labels; cleanable; stays open. Use: Logs Source. Sem: combobox; multiple.
+
+### Textarea
+
+- **Composer field** — transparent 3-row in Composer box; SINHALA_FONT; Type the line; Enter submits; aria Text. Use: Draft. Sem: textbox.
+- **Test voice field** — Sinhala field + Input mode toggle. Use: Test voice. Sem: textbox; labelled Text.
+- **Script text** — one line; collapses breaks/spaces. Use: line commit. Sem: one-line speech.
+
+### Dropdown and Menu
+
+- **Dropdown** — label+caret field; Voice opens upward. Use: Voice. Sem: button+menu; label.
+- **More actions** — ghost ellipsis; More actions tooltip/label; TopRight; separator; danger item. Use: secondary actions. Sem: menu button.
+- **Title-bar menu** — File/Edit/Help; availability on press; unavailable visible+disabled. Use: app actions. Sem: menu; disabled.
+- **Context** — item actions; destructive last. Use: line/card menus. Sem: menu.
+
+### Dialog
+
+- **Surface** — popover body; 500px; 16px pad; title/description. Use: forms/info/confirm. Sem: dialog; title; focus trap.
+- **Form** — first field focused; Edit Project Name preselected; inline error; Cause box. Use: create/edit/export. Sem: dialog.
+- **Alert** — footer split equal; Cancel first focused; danger last. Use: delete/cancel/clear. Sem: alertdialog; safe focus.
+- **Footer/Busy** — secondary Footer band, actions only; owned work locks Escape/backdrop/X, Cancel stays, unlocks on confirm. Use: dialog actions; Render/save/delete. Sem: footer; busy.
+- **Cause box** — muted bordered; verbatim cause in STATUS_FONT. Use: failed download/Synthesis. Sem: error detail.
+
+### Popover
+
+- **Trigger** — ghost; selected while active; label reports count. Use: Filters/Download queue. Sem: trigger; expanded/selected.
+- **Panel** — popover surface; 12px pad; TopRight; live; Escape/outside closes; one column per family; Reset outline disabled when none. Use: filters/queue. Sem: popover; Reset.
+
+### Field, Switch and Tag
+
+- **Field/Switch** — label+description left, control right; label above in forms; switch checked. Use: settings/dialogs. Sem: labelled; switch.
+- **Tag** — secondary outline chip. Use: Model facts. Sem: static metadata.
+
+### Progress and Player
+
+- **Progress** — bar 0–100: danger Failed, warning Paused, default download; circle in active button. Use: downloads. Sem: progressbar.
+- **Status line** — Status bytes left, Mono percent right; Removing…. Use: queue only. Sem: status.
+- **Player** — muted box; waveform; ghost Play/Pause; slider Playback position; Mono times; dim unused. Use: Take. Sem: playback; disabled.
+
+### Sidebar and Frame
+
+- **Settings sidebar** — chrome; 240px; icon items, active state; content beside. Use: Settings. Sem: nav.
+- **Window** — dark; native hidden; TitleBar; app name, Back/Forward, menus, queue trigger at end. Use: frame. Sem: title bar; named controls.
+- **Nav** — square flush TITLE_BAR_HEIGHT; ButtonRounded::None; pointer fill; Back/Forward tooltip+label; disabled at ends. Use: history. Sem: button; disabled.
+- **Separator** — hairline between groups. Use: popovers/menus. Sem: separator.
+
+### Label
+
+- **Label** — Heading/Body/Status only; muted secondary; no ad hoc sizes. Use: all text. Sem: text role.
+
+## Patterns
+
+### Page header
+
+- **Frame** — shared page_header(cx); 48px one line; title_bar + 1px bottom border; full width Browser/Editor/Logs, content top Settings; never wraps/look-alike. Use: screens. Sem: header.
+- **Zones** — Identity 360px left: Heading + muted count/status, ellipsize. Search middle: max 480px, searchable only. Controls 360px right: filters/sort/Main/More; omit unused; medium. Use: frame. Sem: regions.
+- **Actions** — one primary or none; More actions ellipsis menu with separator/danger. Use: actions. Sem: primary; menu.
+
+### Filters
+
+- **Inline** — only if family fits 360px Controls at 1024px; one Segmented group; no loose toggles. Use: single-family. Sem: choice group.
+- **Popover** — otherwise; funnel Filters/Filters (N), selected off defaults; one column per family; live; Escape/outside closes; Reset disabled when none. Use: Logs. Sem: count; grouped.
+- **Logs Source** — multi Combobox; non-searchable; All sources; comma labels; cleanable; stays open. Empty=all; subset=one; all four=none; Reset clears. Use: source. Sem: combobox; multiple.
+
+### Errors
+
+- **Danger band** — under Page header; 16×8px; Body danger; no fill/border; never header. Use: page errors. Sem: adjacent alert.
+
+### Editor
+
+- **Stack** — Page header, Danger band, Script lines, Composer pinned; only list scrolls. Empty: `No lines yet. Type below and press Enter.` muted Body. Use: Editor. Sem: regions.
+- **Script line** — full bleed; no header; 16×12px; 1px bottom border; muted Meta (Start → End · Voice, —, (not downloaded)) above wrapped Sinhala Body; hover fill; click loads; Delete danger. Use: line. Sem: list item.
+- **Composer** — no outer surface; 16px pad; muted box, 1px border, kit radius; 3-row textarea over controls: Start/End Time, Voice, compact සිං/EN, circular primary up-arrow; Voice upward. Use: write. Sem: form.
+- **Submit** — arrow disabled while trimmed Draft empty; Add line/Update line; Enter/button appends/updates; Escape clears. Use: add/update. Sem: submit.
+- **Composer line** — danger; Refusal (rejected Draft, cause) or Advisory (Needs about 2.8 s — the line has 2.0 s., live, non-blocking); clears on submit/Time edit. Use: Draft feedback. Sem: inline feedback.
+- **Input mode** — සිං/EN toggles Transliteration/Latin; shared Test voice, remembered; label Input mode; keeps focus. Use: speech. Sem: toggle; pressed.
+
+### Download queue
+
+- **Queue** — trigger tone danger Failed / info Downloading / warning Paused; hidden when none unfinished; rows: voice, actions, Progress, Status; Separator; Removing…. Use: downloads. Sem: popover; progressbar.
 
 ## Binding
 
 Bare names = cx.theme() tokens.
 
-### GPUI
+### GPUI and theme
 
-- gpui-kit patterns + @gpui-kit skill; kit classes (p_3, gap_4, rounded, text_sm) over raw px; 4px spacing; focused reusable components, existing states.
-- src/theme.rs: Theme::change(ThemeMode::Dark, None, cx); Theme::update palette.
-- src/assets.rs: icon_assets! layers Funnel, Download over default Assets; fallback kit bundle; only named icons bundled, full catalogue never registered; never copy SVGs. https://gpui-kit.com/docs/assets.md
+- gpui-kit patterns + @gpui-kit skill; kit classes p_3/gap_4/rounded/text_sm; 4px spacing.
+- src/theme.rs: Theme::change(ThemeMode::Dark, None, cx); Theme::update(cx, apply); colors = *ThemeColor::dark(), font_size px(15.), focus_ring false; overrides in apply(), button_primary* explicit.
+- Fonts (src/main.rs): Geist[wght].ttf, GeistMono[wght].ttf, NotoSansSinhala[wdth,wght].ttf; font_family Geist; text_base 15, text_sm 13.125, text_xs Status; headings HEADING_WEIGHT 530, body BODY_WEIGHT 440, SINHALA_FONT, STATUS_FONT.
+- src/assets.rs: icon_assets! layers Funnel, Download over default Assets; fallback kit bundle; named icons only; no SVGs. https://gpui-kit.com/docs/assets.md
+
+### Button, Input and Menu
+
+- Button: .primary() (button_primary*), default, .outline(), .ghost(), .danger(), .selected/.disabled, .compact/.small(), ButtonCustomVariant; up-arrow .primary().rounded_full_style(cx), IconName::ArrowUp; icon-only .tooltip+.accessibility_label.
+- Segmented: ButtonGroup bg(muted) rounded(radius), buttons .ghost().selected(...); logs ButtonGroup::new("log-levels").multiple(true).w_full().bg(muted).
+- Input: .bg(muted), IconName::Search prefix; Search…/Search logs…. TimeInput (src/time_input.rs): h_8, px_2p5, text_sm, input_background()/input, rounded(theme.radius), Role::TimeInput; keys Up/Down/Left/Right/Backspace/Delete/Enter (SubmitLine); max 99:59:59.999.
+- Textarea: Composer aria_label("Text"), appearance(false), bordered(false), SINHALA_FONT; state placeholder("Type the line"), rows(3), submit_on_enter(true); Test voice h(px(76.)), disabled(busy), SINHALA_FONT, bg(muted).
+- Menus: Voice Anchor::BottomLeft, VOICE_COLUMN_WIDTH 160.0; More actions IconName::Ellipsis, Anchor::TopRight, min_w 180, separator()/.danger(); Title-bar File/Edit/Help, MenuItem disabled(!state.can_*), MenuState on press, MENU_WIDTH 200.0, Undo/Redo shortcut note.
 
 ### Frame
 
-- Window options: TitleBar::window_options() (native bar hidden).
-- TitleBar: app name (Heading), Back/Forward, Title-bar menus, Download queue trigger; secondary bg, border.
-- Back/Forward: nav_button_style (foreground; hover secondary_hover; active secondary_active), square TITLE_BAR_HEIGHT (ButtonRounded::None), tooltips/labels Back/Forward.
+- TitleBar::window_options() hides native bar; TitleBar bg(secondary) border_color(border); app name text_base HEADING_WEIGHT; menus; queue trigger end.
+- Nav: nav_button_style(cx) foreground, hover secondary_hover, active secondary_active; .small().w/h(TITLE_BAR_HEIGHT).rounded(ButtonRounded::None).occlude(); Back/Forward tooltip+label, disabled at ends.
 
-### Page header
+### Page header and Filters
 
-- page_header(cx) (src/app.rs): HEADER_HEIGHT = 48.0, px_4, bg(title_bar), border_b_1 border.
-- page_identity(cx, title, detail): HEADER_SIDE_WIDTH = 360.0, min_w(0.), overflow_hidden; title Label text_base() HEADING_WEIGHT text_ellipsis(), detail text_sm() muted_foreground.
-- page_search(field): flex_1, min_w(0.), px_6, centred, cap SEARCH_WIDTH = 480.0.
-- page_controls(children): HEADER_SIDE_WIDTH, justify_end, gap_3.
-- Sort: ButtonGroup, bg(muted), rounded(radius). More actions: ghost button, IconName::Ellipsis, Anchor::TopRight; items, separator(), destructive .danger().
+- page_header(cx) (src/app.rs): HEADER_HEIGHT 48.0, px_4, bg(title_bar), border_b_1 border; HEADER_SIDE_WIDTH 360.0; identity min_w(0.) overflow_hidden, title text_base HEADING_WEIGHT text_ellipsis(), detail text_sm muted_foreground; search flex_1 px_6, SEARCH_WIDTH 480.0; controls gap_3.
+- Sort ButtonGroup bg(muted) rounded(radius); More actions ghost Button, IconName::Ellipsis, Anchor::TopRight, separator(), .danger().
+- Filters inline ButtonGroup like sort, .multiple(true); LOG_SOURCES App/Project/Download/Synthesis. Popover TopRight, FILTERS_WIDTH 300.0, POPOVER_PADDING 12.0; trigger ghost Button, IconName::Funnel, Filters/Filters (N).
+- Panel: text_sm muted_foreground headings; Logs Source Combobox SearchableVec, multiple/not searchable, All sources, cleanable, wrapper h_8(). Footer bg(secondary), border_t_1 border, negative POPOVER_PADDING margins, rounded_b, px_4 py_3; Reset outline.
 
-### Filters
+### Errors and Editor
 
-- Inline: ButtonGroup like sort_group (muted bg, kit radius); .multiple(true) multi, else single.
-- Popover: Popover, Anchor::TopRight, FILTERS_WIDTH = 300.0, POPOVER_PADDING = 12.0; trigger ghost Button, IconName::Funnel, label Filters / Filters ({active}), .selected(active > 0).
-- Sections: one column, text_sm muted_foreground headings. Logs Source: Combobox over SearchableVec of the source labels, .multiple(true).searchable(false) on ComboboxState, placeholder `All sources`, cleanable, full width inside an explicit-height wrapper; menu width matches trigger. Footer: bg(secondary), border_t_1 border, mx(-POPOVER_PADDING), mb(-POPOVER_PADDING), rounded_b, px_4 py_3; Reset .outline().
-
-### Errors
-
-- page_error(cx, error): px_4 py_2 text_sm text_color(danger); no fill/border.
-
-### Editor
-
-- editor_view: Page header, optional page_error, flex_1 editor-script, Composer.
-- Script line: px_4 py_3 gap_1, border_b_1 border, hover bg(accent), cursor_pointer, menu Delete .danger(); Meta text_sm muted_foreground (—, (not downloaded)); text text_sm SINHALA_FONT.
-- Composer: px_4 py_4; box bg(muted), border_1 border, rounded(radius); Textarea appearance(false) bordered(false), 3 rows, placeholder "Type the line", submit_on_enter(true), SINHALA_FONT; controls row px_2 pb_2 gap_1.
-- Controls: Time TIME_COLUMN_WIDTH = 150.0; Voice VOICE_COLUMN_WIDTH = 160.0, Anchor::BottomLeft; toggle compact SINHALA_FONT; up-arrow .primary(), IconName::ArrowUp, rounded_full_style(cx).
-- Composer line: px_2 pb_2 text_sm danger; Advisory format `Needs about {:.1} s — the line has {:.1} s.` (`\u{2014}`); clears on TimeEdited.
-- Time field (src/time_input.rs): TimeInput, h_8, px_2p5, text_sm, tabular figures, input_background()/input, rounded(theme.radius); Hours/Minutes/Seconds/Millis, context composer-time; Up/Down/Left/Right/Backspace/Delete/Enter (SubmitLine); max 99:59:59.999.
-- settings.sinhala_input shared; input_mode_toggle in Composer + Test voice.
-- script::line_from_fields validates/collapses; Escape resets (clear_composer).
-
-### Typography
-
-- Fonts (src/main.rs): Geist[wght].ttf, GeistMono[wght].ttf, NotoSansSinhala[wdth,wght].ttf; theme.font_family = "Geist"; theme.font_size = px(15.) (text_base 15, text_sm 13.125, text_xs Status).
-- src/app.rs: HEADING_WEIGHT = FontWeight(530.), BODY_WEIGHT = FontWeight(440.), SINHALA_FONT = "Noto Sans Sinhala", STATUS_FONT = "Geist Mono".
-- SINHALA_FONT / STATUS_FONT: places named under Standards only.
-
-### Colour
-
-src/theme.rs: colors = *ThemeColor::dark(), font_size = px(15.), focus_ring = false, overrides: background neutral-900; foreground neutral-200; muted_foreground neutral-400; secondary/sidebar/title_bar/status_bar #1f1f1f; popover neutral-800; muted #292929; accent neutral-700; secondary_active #404040; button_primary/primary neutral-700; button_primary_hover/button_primary_active/primary_hover/primary_active #333333; button_primary_foreground/primary_foreground neutral-200; border #ffffff0d; ring #d4d4d459; caret neutral-50; selection blue-500 50%; danger kit default; danger_foreground neutral-900.
-
-Notes: overrides kit dark palette in place; token names kit's; unlisted roles keep defaults. Derived tokens don't recompute, so button_primary* is set explicitly, not via primary. focus_ring = false. caret/selection pinned (kit defaults derive from near-black primary). Reference: GPUI Kit 17 tokens — https://gpui-kit.com/shell/styling.md#colours; surface = popover, destructive = danger, rest match Rust fields.
+- page_error: px_4 py_2 text_sm danger.
+- editor_view: Page header, page_error, flex_1 editor-script, Composer.
+- Script line: px_4 py_3 gap_1, border_b_1 border, hover bg(accent), cursor_pointer, Delete danger; Meta text_sm muted_foreground; text SINHALA_FONT.
+- Composer: px_4 py_4; box bg(muted) border_1 border rounded(radius); controls px_2 pb_2 gap_1; TIME_COLUMN_WIDTH 150.0; VOICE_COLUMN_WIDTH 160.0; up-arrow primary() IconName::ArrowUp rounded_full_style(cx).
+- Composer line: px_2 pb_2 text_sm danger; Advisory needs-format, clears on TimeEdited.
+- settings.sinhala_input shared; input_mode_toggle; script::line_from_fields; Escape resets (clear_composer).
 
 ### Dialogs
 
-- Bodies bg(popover); DIALOG_WIDTH = 500.0; forms open_dialog, alerts open_alert_dialog.
-- dialog_footer(cx): DialogFooter::new(), mx(px(-DIALOG_PADDING)), bg(secondary), BODY_WEIGHT, px_4 py_3; callers add mb(px(-DIALOG_PADDING)); DIALOG_PADDING = 16.0 (kit padding fixed; shortcut: upgrade note).
-- Alert actions .flex_1(); destructive .danger().
-- Edit Project Name: select_all.
+- Bodies bg(popover); DIALOG_WIDTH 500.0; open_dialog/open_alert_dialog; alert .pb(px(0.)).
+- dialog_footer(cx): DialogFooter::new(), mx(px(-DIALOG_PADDING)), bg(secondary), BODY_WEIGHT, px_4 py_3; callers mb(px(-DIALOG_PADDING)); DIALOG_PADDING 16.0 (kit fixed; shortcut note).
+- Alert actions .flex_1(); danger destructive; Cancel focused first; Edit Project Name select_all.
 - Cause box bg(muted), border_1 border, rounded(radius), p_3, text_sm, STATUS_FONT.
+
+### Field, Progress and Sidebar
+
+- Fields: setting_row Field label_fn; Form / horizontal label_width(px(360.)); Switch::new(id).checked(checked); Tag::secondary().outline().
+- Progress::value(percent), .color(danger/warning); ProgressCircle; Separator::horizontal(); status text_xs muted, percent STATUS_FONT; REMOVING_LABEL "Removing…".
+- Player: Slider playback label; ghost Play/Pause; times text_sm STATUS_FONT; box p_3 bg(muted), inactive opacity(0.5).
+- Sidebar::new("settings-sidebar") collapsible(false) w(px(SETTINGS_SIDEBAR_WIDTH)) 240.0; SidebarMenu/SidebarMenuItem icon+active.
+- Queue trigger ghost small TITLE_BAR_HEIGHT; popover Anchor::TopRight QUEUE_WIDTH 340.0; tone danger/info/warning.
