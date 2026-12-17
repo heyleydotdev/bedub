@@ -62,6 +62,7 @@ Bedub's dark desktop interface for writing and voicing Sinhala speech. Covers lo
 
 - Inline only when the whole family fits the 360px Controls zone at 1024px minimum window: one Segmented group in sort style, single/multiple choice, no loose toggles or labels.
 - Otherwise (or several families, as on Logs): a Filter popover. Funnel icon button labelled `Filters`, reading `Filters (N)`, selected while N filters off defaults. One column per family under a muted Body heading. Changes live; Escape or outside click closes. Footer band with `Reset` outline button at end edge, disabled while nothing active.
+- Logs Source is a multi-select Combobox instead of a Segmented group: non-searchable, `All sources` when empty, comma-joined selected labels when narrowed, cleanable, dropdown stays open while toggling. Empty selects every Log source; a proper non-empty subset counts as one active filter; selecting all four counts as none. Reset clears the selection.
 
 ### Errors
 
@@ -131,7 +132,7 @@ Bare names = cx.theme() tokens.
 
 - Inline: ButtonGroup like sort_group (muted bg, kit radius); .multiple(true) multi, else single.
 - Popover: Popover, Anchor::TopRight, FILTERS_WIDTH = 300.0, POPOVER_PADDING = 12.0; trigger ghost Button, IconName::Funnel, label Filters / Filters ({active}), .selected(active > 0).
-- Sections: one column, text_sm muted_foreground headings. Footer: bg(secondary), border_t_1 border, mx(-POPOVER_PADDING), mb(-POPOVER_PADDING), rounded_b, px_4 py_3; Reset .outline().
+- Sections: one column, text_sm muted_foreground headings. Logs Source: Combobox over SearchableVec of the source labels, .multiple(true).searchable(false) on ComboboxState, placeholder `All sources`, cleanable, full width inside an explicit-height wrapper; menu width matches trigger. Footer: bg(secondary), border_t_1 border, mx(-POPOVER_PADDING), mb(-POPOVER_PADDING), rounded_b, px_4 py_3; Reset .outline().
 
 ### Errors
 
