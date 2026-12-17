@@ -341,6 +341,7 @@ pub struct TimeInput {
     id: &'static str,
     state: Entity<TimeInputState>,
     label: &'static str,
+    disabled: bool,
 }
 
 impl TimeInput {
@@ -349,7 +350,13 @@ impl TimeInput {
             id,
             state: state.clone(),
             label,
+            disabled: false,
         }
+    }
+
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
     }
 }
 
@@ -359,7 +366,8 @@ impl RenderOnce for TimeInput {
         let editor = state.editor;
         let focus_handle = state.focus_handle.clone();
         let field = self.id;
-        let focused = focus_handle.is_focused(window);
+        let disabled = self.disabled;
+        let focused = !disabled && focus_handle.is_focused(window);
         let theme = cx.theme();
         let selected = theme.selection;
 
@@ -369,26 +377,10 @@ impl RenderOnce for TimeInput {
             .role(Role::TimeInput)
             .aria_label(self.label)
             .aria_value(SharedString::from(script::format_time(editor.ms)))
-            .track_focus(&focus_handle.clone().tab_stop(true))
-            .key_context(CONTEXT)
-            .on_action(window.listener_for(&self.state, TimeInputState::on_increment))
-            .on_action(window.listener_for(&self.state, TimeInputState::on_decrement))
-            .on_action(window.listener_for(&self.state, TimeInputState::on_next))
-            .on_action(window.listener_for(&self.state, TimeInputState::on_previous))
-            .on_action(window.listener_for(&self.state, TimeInputState::on_clear))
-            .on_mouse_up(
-                MouseButton::Left,
-                window.listener_for(&self.state, TimeInputState::on_mouse_up),
-            )
-            .on_key_down(window.listener_for(&self.state, TimeInputState::on_key_down))
-            .on_drag_move(window.listener_for(
-                &self.state,
-                move |state, event: &DragMoveEvent<ScrubDrag>, _, cx| {
-                    if event.drag(cx).0 == field {
-                        state.scrub_to(f32::from(event.event.position.x), cx);
-                    }
-                },
-            ))
+            .when(!disabled, |this| {
+                this.track_focus(&focus_handle.clone().tab_stop(true))
+                    .key_context(CONTEXT)
+            })
             .flex()
             .w_full()
             .items_center()
@@ -401,17 +393,39 @@ impl RenderOnce for TimeInput {
             .border_1()
             .border_color(theme.input)
             .rounded(theme.radius)
-            .when(focused, |this| this.focus_ring_style(window, cx))
-            .on_mouse_down(MouseButton::Left, {
-                let state = self.state.clone();
-                let focus_handle = focus_handle.clone();
-                move |_: &MouseDownEvent, window, cx| {
-                    focus_handle.focus(window, cx);
-                    state.update(cx, |state, cx| {
-                        state.select_segment(Segment::Hours, window, cx)
-                    });
-                }
-            });
+            .when(disabled, |this| this.opacity(0.5).cursor_default())
+            .when(focused, |this| this.focus_ring_style(window, cx));
+        if !disabled {
+            root = root
+                .on_action(window.listener_for(&self.state, TimeInputState::on_increment))
+                .on_action(window.listener_for(&self.state, TimeInputState::on_decrement))
+                .on_action(window.listener_for(&self.state, TimeInputState::on_next))
+                .on_action(window.listener_for(&self.state, TimeInputState::on_previous))
+                .on_action(window.listener_for(&self.state, TimeInputState::on_clear))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    window.listener_for(&self.state, TimeInputState::on_mouse_up),
+                )
+                .on_key_down(window.listener_for(&self.state, TimeInputState::on_key_down))
+                .on_drag_move(window.listener_for(
+                    &self.state,
+                    move |state, event: &DragMoveEvent<ScrubDrag>, _, cx| {
+                        if event.drag(cx).0 == field {
+                            state.scrub_to(f32::from(event.event.position.x), cx);
+                        }
+                    },
+                ))
+                .on_mouse_down(MouseButton::Left, {
+                    let state = self.state.clone();
+                    let focus_handle = focus_handle.clone();
+                    move |_: &MouseDownEvent, window, cx| {
+                        focus_handle.focus(window, cx);
+                        state.update(cx, |state, cx| {
+                            state.select_segment(Segment::Hours, window, cx)
+                        });
+                    }
+                });
+        }
 
         for (ix, segment) in Segment::ALL.iter().copied().enumerate() {
             if ix > 0 {
@@ -423,22 +437,23 @@ impl RenderOnce for TimeInput {
             }
             let state = self.state.clone();
             let focus_handle = focus_handle.clone();
-            root = root.child(
-                div()
-                    .id(ElementId::Name(
-                        format!("{}-{}", self.id, segment.name()).into(),
-                    ))
-                    .test_support()
-                    .px(px(1.))
-                    .rounded(theme.radius / 2.)
-                    .when(focused && editor.segment == segment, |this| {
-                        this.bg(selected)
-                    })
-                    .child(format!(
-                        "{:0width$}",
-                        editor.value(segment),
-                        width = segment.digits() as usize
-                    ))
+            let mut segment_el = div()
+                .id(ElementId::Name(
+                    format!("{}-{}", self.id, segment.name()).into(),
+                ))
+                .test_support()
+                .px(px(1.))
+                .rounded(theme.radius / 2.)
+                .when(focused && editor.segment == segment, |this| {
+                    this.bg(selected)
+                })
+                .child(format!(
+                    "{:0width$}",
+                    editor.value(segment),
+                    width = segment.digits() as usize
+                ));
+            if !disabled {
+                segment_el = segment_el
                     .cursor_ew_resize()
                     .on_mouse_down(
                         MouseButton::Left,
@@ -453,8 +468,9 @@ impl RenderOnce for TimeInput {
                     )
                     .on_drag(ScrubDrag(field), move |_, _, _, cx| {
                         cx.new(|_| ScrubDrag(field))
-                    }),
-            );
+                    });
+            }
+            root = root.child(segment_el);
         }
 
         root

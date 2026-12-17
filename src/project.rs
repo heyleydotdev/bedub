@@ -204,6 +204,64 @@ impl Store {
         fs::remove_dir_all(self.folder(id)?).map_err(|e| e.to_string())
     }
 
+    /// The path a line's rendered WAV occupies, numbered from 1.
+    pub(crate) fn line_audio_path(&self, id: &str, index: usize) -> Result<PathBuf, String> {
+        Ok(self
+            .folder(id)?
+            .join("audio")
+            .join(format!("{:04}.wav", index + 1)))
+    }
+
+    /// Reads a line's rendered WAV, or `None` when it was never written.
+    pub(crate) fn read_line_audio(&self, id: &str, index: usize) -> Option<Vec<u8>> {
+        fs::read(self.line_audio_path(id, index).ok()?).ok()
+    }
+
+    /// Removes one line's rendered WAV; a missing file is already not rendered.
+    pub(crate) fn remove_line_audio(&self, id: &str, index: usize) -> Result<(), String> {
+        let path = self.line_audio_path(id, index)?;
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!("Could not remove the line's audio: {error}")),
+        }
+    }
+
+    /// Drops the WAV of the deleted Script line at `removed_index` and renumbers
+    /// every later line's WAV down one slot so each remaining line keeps its audio.
+    pub(crate) fn shift_line_audio_after_delete(
+        &self,
+        id: &str,
+        removed_index: usize,
+        old_len: usize,
+    ) -> Result<(), String> {
+        if old_len == 0 || removed_index >= old_len {
+            return Ok(());
+        }
+        let audio = self.folder(id)?.join("audio");
+        if !audio.is_dir() {
+            return Ok(());
+        }
+        let path = |index: usize| audio.join(format!("{:04}.wav", index + 1));
+        match fs::remove_file(path(removed_index)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("Could not remove the line's audio: {error}")),
+        }
+        for old_index in (removed_index + 1)..old_len {
+            let source = path(old_index);
+            let target = path(old_index - 1);
+            match fs::rename(&source, &target) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(format!("Could not renumber the line's audio: {error}"));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Writes one line's audio as `<folder>/audio/<line>.wav`, numbering from 1.
     pub fn write_line_audio(&self, id: &str, index: usize, bytes: &[u8]) -> Result<(), String> {
         let audio = self.folder(id)?.join("audio");
@@ -444,6 +502,48 @@ mod tests {
         let audio = dir.join(&project.id).join("audio");
         assert_eq!(fs::read(audio.join("0001.wav")).unwrap(), b"again");
         assert_eq!(fs::read(audio.join("0012.wav")).unwrap(), b"twelfth");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn removing_a_line_audio_file_treats_a_missing_file_as_done() {
+        let (store, dir) = temp_store("remove-line-audio");
+        let project = store.create("Episode 1", &dir).unwrap();
+        let root = dir.join(&project.id);
+
+        store.remove_line_audio(&project.id, 0).unwrap();
+        store.write_line_audio(&project.id, 0, b"first").unwrap();
+        store.remove_line_audio(&project.id, 0).unwrap();
+
+        assert!(!root.join("audio").join("0001.wav").exists());
+        assert!(store.read_line_audio(&project.id, 0).is_none());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn deleting_a_line_removes_its_audio_and_shifts_later_files_down() {
+        let (store, dir) = temp_store("shift-line-audio");
+        let project = store.create("Episode 1", &dir).unwrap();
+        store.write_line_audio(&project.id, 0, b"one").unwrap();
+        store.write_line_audio(&project.id, 1, b"two").unwrap();
+        store.write_line_audio(&project.id, 3, b"four").unwrap();
+
+        store
+            .shift_line_audio_after_delete(&project.id, 1, 4)
+            .unwrap();
+
+        let audio = dir.join(&project.id).join("audio");
+        assert_eq!(fs::read(audio.join("0001.wav")).unwrap(), b"one");
+        assert!(
+            !audio.join("0002.wav").exists(),
+            "the hole left by the removed file is not filled by a stale file"
+        );
+        assert_eq!(fs::read(audio.join("0003.wav")).unwrap(), b"four");
+        assert!(
+            !audio.join("0004.wav").exists(),
+            "the last line moved down one slot"
+        );
+        assert_eq!(store.read_line_audio(&project.id, 2).unwrap(), b"four");
         let _ = fs::remove_dir_all(dir);
     }
 

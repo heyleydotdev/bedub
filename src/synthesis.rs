@@ -325,6 +325,25 @@ impl Synthesis {
         lock(&self.shared).snapshots.clone()
     }
 
+    /// The stage of one submitted job, for tracking a line's progress in a batch.
+    pub fn job_state(&self, job: u64) -> JobState {
+        let state = lock(&self.shared);
+        if let Some(running) = &state.running {
+            if running.id == job {
+                return if running.cancel.is_cancelled() {
+                    JobState::Cancelling
+                } else {
+                    running.stage
+                };
+            }
+        }
+        if state.jobs.iter().any(|queued| queued.id == job) {
+            JobState::Queued
+        } else {
+            JobState::Idle
+        }
+    }
+
     /// The oldest finished job, if any.
     pub fn take_finished(&self) -> Option<Finished> {
         lock(&self.shared).finished.pop_front()
@@ -713,6 +732,23 @@ mod tests {
 
     fn events(recorded: &Arc<Mutex<Recorded>>) -> Vec<String> {
         recorded.lock().unwrap().events.clone()
+    }
+
+    #[test]
+    fn job_state_names_the_running_and_queued_jobs() {
+        let (synthesis, _recorded, gate, _load_gate) = fake_synthesis("job-state");
+        gate.pause();
+        let running = synthesis.submit(0, "running");
+        gate.wait_entered();
+        let queued = synthesis.submit(0, "queued");
+
+        assert_eq!(synthesis.job_state(running), JobState::Running);
+        assert_eq!(synthesis.job_state(queued), JobState::Queued);
+        assert_eq!(synthesis.job_state(999), JobState::Idle);
+
+        synthesis.cancel_ids(&[running, queued]);
+        gate.resume();
+        results(&synthesis, 1);
     }
 
     #[test]
