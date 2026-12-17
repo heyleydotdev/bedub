@@ -18,4 +18,4 @@ Single-context: `GLOSSARY.md` + `docs/adr/` at the repo root. See `docs/agents/d
 
 ### Design standards
 
-Read `DESIGN_STANDARDS.md`.
+Read `DESIGN_STANDARDS.md`. To generate, refine, shorten or audit it, use the `design-standards` skill.

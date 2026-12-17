@@ -74,7 +74,7 @@ stack is Rust + GPUI (a desktop app), so web/React/API conventions do not apply 
 
 ## Design standards
 
-Read `DESIGN_STANDARDS.md`.
+Read `DESIGN_STANDARDS.md`. To generate, refine, shorten or audit it, use the `design-standards` skill.
 
 ## Tests
 
