@@ -161,7 +161,7 @@ pub(crate) fn input_mode_toggle(sinhala_input: bool) -> (&'static str, &'static 
 pub(crate) fn input_mode_button(id: impl Into<ElementId>) -> Button {
     Button::new(id)
         .compact()
-        .min_w(px(INPUT_MODE_WIDTH))
+        .w(px(INPUT_MODE_WIDTH))
         .font_family(SINHALA_FONT)
 }
 
@@ -8560,6 +8560,11 @@ mod tests {
             .map(|snapshot| snapshot.text().to_owned())
     }
 
+    /// The Voice menu's spec width: the selector width, at least 160px.
+    fn voice_menu_width(selector_width: gpui_kit::Pixels) -> gpui_kit::Pixels {
+        px(selector_width.as_f32().max(160.))
+    }
+
     /// Opens a Script line's Line dialog and lets its deferred focus settle.
     fn open_line_dialog(cx: &mut TestAppContext, window: AnyWindowHandle, index: usize) {
         cx.update_window(window, |_, window, cx| {
@@ -9243,11 +9248,7 @@ mod tests {
             window.click("line-dialog-voice", cx);
             window.render_frame(cx);
             let menu = window.find("popup-menu").bounds();
-            let menu_width = px(selector
-                .size
-                .width
-                .as_f32()
-                .max(crate::line_dialog::VOICE_TRAY_MIN_WIDTH));
+            let menu_width = voice_menu_width(selector.size.width);
             assert!(
                 (menu.size.width - menu_width).abs() <= px(0.5),
                 "the Voice menu matches the selector's width with a minimum tray width: {:?} vs {:?}",
@@ -9311,11 +9312,7 @@ mod tests {
             window.render_frame(cx);
             let selector = window.find("line-dialog-voice").bounds();
             let menu = window.find("popup-menu").bounds();
-            let expected = px(selector
-                .size
-                .width
-                .as_f32()
-                .max(crate::line_dialog::VOICE_TRAY_MIN_WIDTH));
+            let expected = voice_menu_width(selector.size.width);
             assert!(
                 (menu.size.width - expected).abs() <= px(0.5),
                 "the Voice menu matches the selector's width with a minimum tray width"
@@ -9333,11 +9330,7 @@ mod tests {
             window.click("line-dialog-voice", cx);
             window.render_frame(cx);
             let menu = window.find("popup-menu").bounds();
-            let expected = px(selector
-                .size
-                .width
-                .as_f32()
-                .max(crate::line_dialog::VOICE_TRAY_MIN_WIDTH));
+            let expected = voice_menu_width(selector.size.width);
             assert!(
                 (menu.size.width - expected).abs() <= px(0.5),
                 "the Voice menu still matches the selector after a hover re-render"
@@ -9363,11 +9356,7 @@ mod tests {
             window.click("line-dialog-voice", cx);
             window.render_frame(cx);
             let menu = window.find("popup-menu").bounds();
-            let expected = px(selector
-                .size
-                .width
-                .as_f32()
-                .max(crate::line_dialog::VOICE_TRAY_MIN_WIDTH));
+            let expected = voice_menu_width(selector.size.width);
             assert!(
                 (menu.size.width - expected).abs() <= px(0.5),
                 "the Voice menu still matches the selector after the Input mode label changes"
@@ -9435,7 +9424,7 @@ mod tests {
             let initial = window.find("line-dialog-text-field").bounds();
             assert_eq!(
                 initial.size.height,
-                px(crate::line_dialog::TEXT_MIN_HEIGHT),
+                px(96.),
                 "the text field opens at its 3-row height"
             );
 
@@ -9456,10 +9445,13 @@ mod tests {
             window.render_frame(cx);
             assert_eq!(
                 window.find("line-dialog-text-field").bounds().size.height,
-                px(crate::line_dialog::TEXT_MAX_HEIGHT),
+                px(400.),
                 "the text field height clamps at its maximum"
             );
 
+            let frame_before = window.find("surface").bounds();
+            let save_before = window.find("line-dialog-update").bounds();
+            let cancel_before = window.find("line-dialog-cancel").bounds();
             let editor_before = top_of(window, "line-dialog-editor");
             window.scroll(
                 "line-dialog-text-resize",
@@ -9471,6 +9463,24 @@ mod tests {
                 editor_after < editor_before,
                 "the resized dialog body scrolls: {editor_before} -> {editor_after}"
             );
+            let frame_after = window.find("surface").bounds();
+            let save_after = window.find("line-dialog-update").bounds();
+            let cancel_after = window.find("line-dialog-cancel").bounds();
+            assert_eq!(
+                (frame_after.left(), frame_after.top()),
+                (frame_before.left(), frame_before.top()),
+                "the Line dialog frame holding the title stays fixed while the body scrolls"
+            );
+            assert_eq!(
+                (save_after.left(), save_after.top()),
+                (save_before.left(), save_before.top()),
+                "Save Changes stays fixed while the body scrolls"
+            );
+            assert_eq!(
+                (cancel_after.left(), cancel_after.top()),
+                (cancel_before.left(), cancel_before.top()),
+                "Cancel stays fixed while the body scrolls"
+            );
 
             let handle = window.find("line-dialog-text-resize").bounds();
             let from = handle.center();
@@ -9478,8 +9488,30 @@ mod tests {
             window.render_frame(cx);
             assert_eq!(
                 window.find("line-dialog-text-field").bounds().size.height,
-                px(crate::line_dialog::TEXT_MIN_HEIGHT),
+                px(96.),
                 "the text field height clamps at its minimum"
+            );
+
+            let handle = window.find("line-dialog-text-resize").bounds();
+            let from = handle.center();
+            window.drag(from, point(from.x, from.y + px(50.)), cx);
+            window.render_frame(cx);
+            assert!(
+                (window.find("line-dialog-text-field").bounds().size.height - px(146.)).abs()
+                    <= px(1.),
+                "the text field can grow again after clamping to its minimum"
+            );
+            window.press("escape", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        open_line_dialog(cx, window, 0);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("line-dialog-text-field").bounds().size.height,
+                px(96.),
+                "the text field resets to its default height each time the dialog opens"
             );
         })
         .unwrap();

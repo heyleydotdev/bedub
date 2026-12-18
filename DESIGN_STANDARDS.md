@@ -179,7 +179,7 @@ Bare names = cx.theme() tokens.
 - Expand row button: ghost circle 28px IconName::Maximize2; opens Line dialog without row edit; all row control clicks stop propagation.
 - Composer: px_4 py_4; box bg(muted) border_1 border rounded(radius); controls px_2 pb_2 gap_1; Start/End TimeInputs flex_none at natural width (no fixed TIME_COLUMN_WIDTH); VOICE_COLUMN_WIDTH 160.0; up-arrow primary() IconName::ArrowUp rounded_full_style(cx); locked fields disabled while render active via TimeInput::disabled and Disableable.
 - Composer line: px_2 pb_2 text_sm danger; Advisory needs-format, clears on TimeEdited.
-- settings.sinhala_input shared; input_mode_toggle; input_mode_button compact min_w 41px; script::line_from_fields; Escape resets (clear_composer).
+- settings.sinhala_input shared; input_mode_toggle; input_mode_button compact w 41px; script::line_from_fields; Escape resets (clear_composer).
 - Render lifetime: render continues Settings/Logs, cancelled on Browser/Close/switch; rendering state in app `render: Option<RenderBatch>` (kind All/Line, jobs); disk-backed `rendered_lines: Vec<Option<LineAudio>>`; `last_render_failures` session-only; Store owns line WAV path/read/remove/shift.
 
 ### Dialogs

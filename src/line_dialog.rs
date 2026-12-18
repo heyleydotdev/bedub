@@ -26,10 +26,10 @@ use crate::{
     time_input::{TimeEdited, TimeInput, TimeInputState},
 };
 
-pub(crate) const TEXT_MIN_HEIGHT: f32 = 96.;
-pub(crate) const TEXT_MAX_HEIGHT: f32 = 400.;
+const TEXT_MIN_HEIGHT: f32 = 96.;
+const TEXT_MAX_HEIGHT: f32 = 400.;
 const TEXT_RESIZE_HANDLE_HEIGHT: f32 = 8.;
-pub(crate) const VOICE_TRAY_MIN_WIDTH: f32 = 160.;
+const VOICE_TRAY_MIN_WIDTH: f32 = 160.;
 
 #[derive(Clone, Copy)]
 struct TextResizeDrag;

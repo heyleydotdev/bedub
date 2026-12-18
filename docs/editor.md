@@ -124,8 +124,8 @@ the next line pinned below it.
   handle along its bottom edge (`96px`–`400px`, resetting each time the dialog opens), then
   one row with natural-width `Start` and `End` fields in Geist Mono, the Voice selector
   taking the remaining width (Model dot before the closed label and beside each menu option;
-  a long name truncates with an ellipsis; its menu drops below the selector at the selector's
-  width, with a `160px` minimum tray width), and the shared compact `සිං`/`EN` Input mode
+  a long name truncates with an ellipsis; its menu drops below the selector with a tray width
+  of `max(selector width, 160px)`), and the shared compact `සිං`/`EN` Input mode
   toggle at the end. Field labels are omitted;
   `gap_3` spacing separates the form groups, `gap_2` separates the controls in the row, and
   `gap_4` separates the form, player and details sections while accessible names remain.
