@@ -13100,6 +13100,7 @@ mod tests {
 
     #[gpui_kit::test]
     async fn a_failed_generation_stays_inline_and_can_retry(cx: &mut TestAppContext) {
+        crate::logging::ensure_test_subscriber();
         let (window, app) = open_bedub(cx);
         open_settings_from_the_file_menu(cx, window, &app).await;
         select_settings_section(cx, window, SettingsSection::Models);

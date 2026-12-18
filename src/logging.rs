@@ -308,7 +308,7 @@ where
         event.record(&mut fields);
         let (mut source, mut project, mut model) = (fields.source, fields.project, fields.model);
         if let Some(span) = ctx.event_span(event) {
-            for span in span.scope().collect::<Vec<_>>().into_iter().rev() {
+            for span in span.scope() {
                 let extensions = span.extensions();
                 let Some(span_fields) = extensions.get::<SpanFields>() else {
                     continue;
@@ -360,6 +360,7 @@ pub fn init() -> Option<WorkerGuard> {
         .json()
         .flatten_event(true)
         .with_current_span(false)
+        .with_ansi(false)
         .with_writer(non_blocking)
         .with_filter(Targets::new().with_target("bedub", LevelFilter::INFO));
     let log_layer = LogLayer::new(broadcast);
@@ -630,6 +631,7 @@ mod tests {
 
     #[test]
     fn log_layer_maps_levels_and_inherits_span_fields() {
+        ensure_test_subscriber();
         let entries = Arc::new(Mutex::new(Vec::new()));
         let subscriber = tracing_subscriber::registry().with(LogLayer::new({
             let entries = Arc::clone(&entries);
@@ -656,6 +658,7 @@ mod tests {
 
     #[test]
     fn log_layer_ignores_lower_levels_and_missing_sources() {
+        ensure_test_subscriber();
         let entries = Arc::new(Mutex::new(Vec::new()));
         let subscriber = tracing_subscriber::registry().with(LogLayer::new({
             let entries = Arc::clone(&entries);
@@ -671,6 +674,88 @@ mod tests {
         let entries = entries.lock().unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].message, "kept");
+    }
+
+    #[test]
+    fn log_layer_uses_nearest_span_and_event_overrides() {
+        ensure_test_subscriber();
+        let entries = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry().with(LogLayer::new({
+            let entries = Arc::clone(&entries);
+            move |entry| entries.lock().unwrap().push(entry)
+        }));
+        tracing::subscriber::with_default(subscriber, || {
+            let outer = tracing::info_span!(
+                "outer",
+                source = "project",
+                project = %"outer-project",
+                model = %"outer-model"
+            );
+            let _outer = outer.enter();
+            let inner = tracing::info_span!(
+                "inner",
+                source = "download",
+                project = %"inner-project",
+                model = %"inner-model"
+            );
+            let _inner = inner.enter();
+            tracing::info!("inherited");
+            tracing::info!(
+                project = "event-project",
+                model = "event-model",
+                "overridden"
+            );
+        });
+        let entries = entries.lock().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].source, Source::Download);
+        assert_eq!(entries[0].project.as_deref(), Some("inner-project"));
+        assert_eq!(entries[0].model.as_deref(), Some("inner-model"));
+        assert_eq!(entries[1].project.as_deref(), Some("event-project"));
+        assert_eq!(entries[1].model.as_deref(), Some("event-model"));
+    }
+
+    #[test]
+    fn log_layer_redacts_home_folder_in_messages() {
+        ensure_test_subscriber();
+        let Some(home) = home_dir() else {
+            return;
+        };
+        let entries = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry().with(LogLayer::new({
+            let entries = Arc::clone(&entries);
+            move |entry| entries.lock().unwrap().push(entry)
+        }));
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(source = "app", "could not write {home}/Bedub");
+        });
+        let entries = entries.lock().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].message, "could not write ~/Bedub");
+    }
+
+    #[test]
+    fn log_layer_broadcasts_to_live_feed() {
+        ensure_test_subscriber();
+        let receiver = subscribe();
+        let subscriber = tracing_subscriber::registry().with(LogLayer::new(broadcast));
+        let (message, expected) = match home_dir() {
+            Some(home) => (
+                format!("live at {home}/Bedub"),
+                "live at ~/Bedub".to_owned(),
+            ),
+            None => ("live".to_owned(), "live".to_owned()),
+        };
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(source = "app", project = "7", "{}", message);
+        });
+        let entry = receiver.try_recv().unwrap();
+        assert_eq!(entry.level, Level::Info);
+        assert_eq!(entry.source, Source::App);
+        assert_eq!(entry.project.as_deref(), Some("7"));
+        assert_eq!(entry.message, expected);
+        drop(receiver);
+        subscribers().lock().unwrap().clear();
     }
 
     #[test]
@@ -710,6 +795,7 @@ mod tests {
 
     #[test]
     fn file_layer_writes_json_lines_read_back_with_span_context_and_redaction() {
+        ensure_test_subscriber();
         let dir = temp_dir("file-layer");
         let appender = RollingFileAppender::builder()
             .rotation(Rotation::DAILY)
