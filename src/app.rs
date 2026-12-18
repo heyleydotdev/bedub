@@ -10266,12 +10266,25 @@ mod tests {
             window.click("line-dialog-end-seconds", cx);
             window.press("down", cx);
             window.press("down", cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find("line-dialog-end-error").is_none(),
+                "sitting at the End floor shows no refusal before an action"
+            );
             window.click("line-dialog-render", cx);
             window.render_frame(cx);
             assert_eq!(
                 window.find("line-dialog-end-error").description(),
                 Some("The end time must come after the start time."),
                 "an invalid draft refuses to render in the alert area"
+            );
+            assert!(
+                !drawn_under(
+                    window,
+                    "line-dialog-editor",
+                    "The end time must come after the start time."
+                ),
+                "the refusal is not also drawn inline under the fields"
             );
             assert!(
                 window.find("line-dialog-end-error").bounds().top()
@@ -10295,6 +10308,17 @@ mod tests {
                 "an invalid draft starts no render"
             );
             assert!(app.read(cx).line_dialog.is_some());
+            window.press("escape", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        open_line_dialog(cx, window, 0);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("line-dialog-end-error").is_none(),
+                "reopening the Line dialog starts without a stale refusal"
+            );
             window.press("escape", cx);
             window.render_frame(cx);
         })
@@ -10550,7 +10574,14 @@ mod tests {
             assert_eq!(window.find("line-dialog-render").disabled(), Some(true));
             window.click("line-dialog-update", cx);
             window.render_frame(cx);
-            assert!(drawn(window, "Type the line's text."));
+            assert!(
+                drawn_under(window, "line-dialog-editor", "Type the line's text."),
+                "missing text stays inline under the fields"
+            );
+            assert!(
+                window.try_find("line-dialog-end-error").is_none(),
+                "missing text does not move to the alert area"
+            );
             window.click("line-dialog-voice", cx);
             window.render_frame(cx);
             {
@@ -10970,12 +11001,37 @@ mod tests {
             window.click("line-dialog-end-seconds", cx);
             window.press("down", cx);
             window.press("down", cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find("line-dialog-end-error").is_none(),
+                "sitting at the End floor shows no refusal before Save Changes"
+            );
             window.click("line-dialog-update", cx);
             window.render_frame(cx);
             assert_eq!(
                 window.find("line-dialog-end-error").description(),
                 Some("The end time must come after the start time."),
                 "the End refusal is announced from the alert area"
+            );
+            assert!(
+                !drawn_under(
+                    window,
+                    "line-dialog-editor",
+                    "The end time must come after the start time."
+                ),
+                "the End refusal is not also drawn inline under the fields"
+            );
+            let bounds = window.find("line-dialog-end-error").bounds();
+            window.click_at(
+                "line-dialog-end-error",
+                point(bounds.size.width - px(26.), px(20.)),
+                cx,
+            );
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("line-dialog-end-error").description(),
+                Some("The end time must come after the start time."),
+                "clicking where a close action would sit leaves the refusal visible"
             );
             assert!(
                 window.try_find("line-dialog-update").is_some(),
@@ -10999,6 +11055,123 @@ mod tests {
         .unwrap();
         let stored = cx.read(|cx| app.read(cx).open.as_ref().unwrap().script[0].clone());
         assert_eq!(stored.end_ms, Some(2_000), "the refused edit is not saved");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    async fn editing_start_or_choosing_a_voice_clears_the_end_refusal(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "line-dialog-end-clear");
+        let root = std::env::temp_dir().join(format!("bedub-dialog-end-clear-{}", now_millis()));
+        store_test_voice_model(&app, &root, cx);
+        open_editor_with_script(
+            cx,
+            window,
+            &app,
+            &project,
+            &[ScriptLine {
+                text: "Hello".to_owned(),
+                start_ms: Some(0),
+                end_ms: Some(2_000),
+                voice: None,
+            }],
+        );
+        open_line_dialog(cx, window, 0);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("line-dialog-end-seconds", cx);
+            window.press("down", cx);
+            window.press("down", cx);
+            window.click("line-dialog-update", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("line-dialog-end-error").description(),
+                Some("The end time must come after the start time.")
+            );
+        })
+        .unwrap();
+
+        // Raising Start pushes End up and clears the alert immediately.
+        cx.update_window(window, |_, window, cx| {
+            window.click("line-dialog-start-seconds", cx);
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| window.press("up", cx))
+            .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("line-dialog-end-error").is_none(),
+                "editing Start clears the End refusal before saving"
+            );
+            // Start and End are now equal at the floor, so Save is refused again.
+            window.click("line-dialog-update", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("line-dialog-end-error").description(),
+                Some("The end time must come after the start time.")
+            );
+            window.click("line-dialog-voice", cx);
+            window.render_frame(cx);
+            window.within("popup-menu").click(0usize, cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            window.try_find("popup-menu").is_none()
+        })
+        .await;
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("line-dialog-end-error").is_none(),
+                "choosing a Voice clears the End refusal"
+            );
+            window.press("escape", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let stored = cx.read(|cx| app.read(cx).open.as_ref().unwrap().script[0].clone());
+        assert_eq!(stored.end_ms, Some(2_000), "the refused edit is not saved");
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[gpui_kit::test]
+    fn a_line_dialog_save_failure_stays_inline_under_the_fields(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "line-dialog-save-failure");
+        open_editor_with_script(cx, window, &app, &project, &[downloaded_line("Hello")]);
+        let audio = dir.join(&project.id).join("audio");
+        fs::create_dir_all(&audio).unwrap();
+        fs::create_dir(audio.join("0001.wav")).unwrap();
+        open_line_dialog(cx, window, 0);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.input("!", cx);
+            window.click("line-dialog-update", cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find("line-dialog-end-error").is_none(),
+                "a save failure is not an End refusal alert"
+            );
+            assert!(
+                test_support::texts(window).iter().any(|snapshot| {
+                    snapshot
+                        .text()
+                        .starts_with("Could not remove the line's audio:")
+                        && snapshot
+                            .path()
+                            .iter()
+                            .any(|id| format!("{id:?}").contains("line-dialog-editor"))
+                }),
+                "a save failure stays inline under the fields"
+            );
+            assert!(
+                window.try_find("line-dialog-update").is_some(),
+                "the failed save keeps the Line dialog open"
+            );
+            window.press("escape", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -11145,6 +11318,61 @@ mod tests {
                 .exists(),
             "a time-only edit keeps the WAV"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn the_line_dialog_alert_area_shows_only_one_alert_at_a_time(cx: &mut TestAppContext) {
+        let (window, _app, dir, _project) = open_rendered_project(
+            cx,
+            "line-overrun-shared-slot",
+            &[downloaded_line("Hello")],
+            &[test_long_wav(5)],
+        );
+        open_line_dialog(cx, window, 0);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("line-dialog-overrun").is_some());
+            assert!(window.try_find("line-dialog-end-error").is_none());
+
+            window.click("line-dialog-end-seconds", cx);
+            window.press("down", cx);
+            window.press("down", cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find("line-dialog-overrun").is_none(),
+                "an invalid draft timeframe clears the overrun warning"
+            );
+            assert!(
+                window.try_find("line-dialog-end-error").is_none(),
+                "sitting at the End floor shows no refusal until an action"
+            );
+
+            window.click("line-dialog-update", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("line-dialog-overrun").is_none());
+            assert_eq!(
+                window.find("line-dialog-end-error").description(),
+                Some("The end time must come after the start time.")
+            );
+            assert!(
+                window.find("line-dialog-end-error").bounds().top()
+                    >= window.find("line-dialog-play-box").bounds().bottom(),
+                "the End refusal shares the slot beneath the player"
+            );
+
+            window.click("line-dialog-end-seconds", cx);
+            window.press("up", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("line-dialog-end-error").is_none());
+            assert!(
+                window.try_find("line-dialog-overrun").is_some(),
+                "extending End returns the overrun warning to the slot"
+            );
+            window.press("escape", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -12604,7 +12832,7 @@ mod tests {
             end_ms: Some(1_000),
             voice: None,
         };
-        open_editor_with_script(cx, window, &app, &project, &[malformed.clone()]);
+        open_editor_with_script(cx, window, &app, &project, std::slice::from_ref(&malformed));
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.click("script-line-0", cx);
@@ -12673,12 +12901,28 @@ mod tests {
                 window.try_find("line-dialog-end-error").is_none(),
                 "opening a clamped malformed line is not an edit"
             );
+            assert!(
+                !drawn_under(
+                    window,
+                    "line-dialog-editor",
+                    "The end time must come after the start time."
+                ),
+                "the clamped malformed line shows no inline refusal"
+            );
         })
         .unwrap();
         cx.wait_for(window, UI_TIMEOUT, |window, _| {
             drawn(window, "1 line \u{00b7} 1 rendered")
         })
         .await;
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("line-dialog-end-error").is_none(),
+                "rendering without edits shows no End refusal alert"
+            );
+        })
+        .unwrap();
         let stored = cx.read(|cx| app.read(cx).open.as_ref().unwrap().script[0].clone());
         assert_eq!(
             stored, malformed,
