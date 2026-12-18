@@ -99,7 +99,11 @@ impl LineDialog {
         let (start_ms, end_ms) = script::editable_times(line);
         let initial_timed = script::timeframe(line).is_some();
         start.update(cx, |state, cx| state.set_ms(start_ms, cx));
-        end.update(cx, |state, cx| state.set_ms(end_ms, cx));
+        let start_ms = start.read(cx).ms();
+        end.update(cx, |state, cx| {
+            state.set_min_ms(start_ms, cx);
+            state.set_ms(end_ms, cx);
+        });
         let text = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder("Type the line")
@@ -131,6 +135,14 @@ impl LineDialog {
                 }),
             );
         }
+        subscriptions.push(
+            cx.subscribe_in(&start, window, |this, _, _: &TimeEdited, _, cx| {
+                let start_ms = this.start.read(cx).ms();
+                this.end
+                    .update(cx, |state, cx| state.set_min_ms(start_ms, cx));
+                cx.notify();
+            }),
+        );
         subscriptions.push(cx.subscribe_in(
             &text,
             window,

@@ -444,16 +444,6 @@ impl SettingsSection {
         }
     }
 
-    fn description(self) -> &'static str {
-        match self {
-            Self::General => "How the Project Browser opens.",
-            Self::Editor => "How the Script editor saves and edits.",
-            Self::Models => "The Model catalogue: download and manage Models.",
-            Self::Downloads => "Whether unfinished Model downloads resume at startup.",
-            Self::Advanced => "Where Bedub keeps its data.",
-        }
-    }
-
     // Only the icons bundled with the default assets.
     fn icon(self) -> IconName {
         match self {
@@ -1159,7 +1149,15 @@ fn setting_row(title: &'static str, description: &'static str, control: AnyEleme
                         .text_color(cx.theme().muted_foreground),
                 )
         })
-        .child(control)
+        .child(
+            // Field's 4px inner gap plus 20px makes the 24px label/control gap.
+            div()
+                .w_full()
+                .pl(px(20.))
+                .flex()
+                .justify_end()
+                .child(control),
+        )
 }
 
 /// The Editor's top form: the four fields of the Script line being added or updated.
@@ -1313,6 +1311,15 @@ impl BedubApp {
                 }),
             );
         }
+        composer_subs.push(
+            cx.subscribe_in(&start, window, |this, _, _: &TimeEdited, _, cx| {
+                let start_ms = this.composer.start.read(cx).ms();
+                this.composer
+                    .end
+                    .update(cx, |state, cx| state.set_min_ms(start_ms, cx));
+                cx.notify();
+            }),
+        );
         composer_subs.push(cx.subscribe_in(
             &text,
             window,
@@ -2804,9 +2811,11 @@ impl BedubApp {
         self.composer
             .start
             .update(cx, |state, cx| state.set_ms(start, cx));
-        self.composer
-            .end
-            .update(cx, |state, cx| state.set_ms(end, cx));
+        let start_ms = self.composer.start.read(cx).ms();
+        self.composer.end.update(cx, |state, cx| {
+            state.set_min_ms(start_ms, cx);
+            state.set_ms(end, cx);
+        });
         self.composer
             .text
             .update(cx, |state, cx| state.set_value(text, window, cx));
@@ -3330,25 +3339,33 @@ impl BedubApp {
             SettingsSection::Models => Vec::new(),
         };
 
+        let mut form = Form::horizontal().label_width(px(360.));
+        for (index, row) in rows.into_iter().enumerate() {
+            if index > 0 {
+                form = form.child(
+                    Field::new().label_indent(false).child(
+                        div()
+                            .id(ElementId::Name(format!("settings-divider-{index}").into()))
+                            .test_support()
+                            .w_full()
+                            .py_2()
+                            .child(Separator::horizontal().h(px(1.))),
+                    ),
+                );
+            }
+            form = form.child(row);
+        }
+
         div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .child(
-                Label::new(section.description())
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .p_4()
-                    .rounded(cx.theme().radius)
-                    .bg(cx.theme().muted)
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .child(Form::horizontal().label_width(px(360.)).children(rows)),
-            )
+            .id("settings-card")
+            .test_support()
+            .w_full()
+            .p_4()
+            .rounded(cx.theme().radius)
+            .bg(cx.theme().muted)
+            .border_1()
+            .border_color(cx.theme().border)
+            .child(form)
             .into_any_element()
     }
 
@@ -3395,28 +3412,51 @@ impl BedubApp {
 
     fn time_field_drag_speed_row(&self, cx: &mut Context<Self>) -> Field {
         let active = settings::drag_speed_stop(self.settings.time_field_drag_speed);
-        let labels = settings::DRAG_SPEEDS
-            .iter()
-            .enumerate()
-            .map(|(index, speed)| {
-                let color = if index == active {
-                    cx.theme().foreground
-                } else {
-                    cx.theme().muted_foreground
-                };
-                Label::new(time_input::drag_speed_label(*speed))
-                    .text_xs()
-                    .font_family(STATUS_FONT)
-                    .text_color(color)
-            });
+        let last = (settings::DRAG_SPEEDS.len() - 1) as f32;
+        let mut ticks = div().relative().w_full().h(px(4.));
+        let mut labels = div().relative().w_full().h(px(16.));
+        for (index, speed) in settings::DRAG_SPEEDS.iter().enumerate() {
+            let fraction = index as f32 / last;
+            let color = if index == active {
+                cx.theme().foreground
+            } else {
+                cx.theme().muted_foreground
+            };
+            ticks = ticks.child(
+                div()
+                    .absolute()
+                    .left(relative(fraction))
+                    .ml(-px(0.5))
+                    .top(px(0.))
+                    .w(px(1.))
+                    .h(px(4.))
+                    .bg(color),
+            );
+            labels = labels.child(
+                div()
+                    .absolute()
+                    .left(relative(fraction))
+                    .ml(-px(24.))
+                    .top(px(0.))
+                    .w(px(48.))
+                    .flex()
+                    .justify_center()
+                    .child(
+                        Label::new(time_input::drag_speed_label(*speed))
+                            .text_xs()
+                            .font_family(STATUS_FONT)
+                            .text_color(color),
+                    ),
+            );
+        }
         setting_row(
             "Time field drag speed",
             "How fast dragging a Start/End time segment changes its value.",
             div()
                 .flex()
                 .flex_col()
-                .gap_2()
                 .w_full()
+                .px(px(16.))
                 .child(
                     div()
                         .id("settings-time-drag-speed")
@@ -3427,7 +3467,8 @@ impl BedubApp {
                                 .accessibility_label("Time field drag speed"),
                         ),
                 )
-                .child(div().flex().justify_between().w_full().children(labels))
+                .child(ticks)
+                .child(labels)
                 .into_any_element(),
         )
     }
@@ -3458,6 +3499,7 @@ impl BedubApp {
             description,
             Switch::new(id)
                 .checked(checked)
+                .color(try_parse_color("indigo-500").expect("indigo-500 is a kit colour"))
                 .on_click(move |checked, _, cx| {
                     let checked = *checked;
                     app.update(cx, |this, cx| set(this, checked, cx));
@@ -7073,6 +7115,10 @@ mod tests {
                 window.try_find("settings-sort-modified").is_some(),
                 "the form shows the current default"
             );
+            assert!(
+                !drawn(window, "How the Project Browser opens."),
+                "the settings card shows no section description"
+            );
             window.click("settings-sort-name", cx);
         })
         .unwrap();
@@ -7084,7 +7130,47 @@ mod tests {
             window.click("settings-auto-save", cx);
             window.render_frame(cx);
             assert!(drawn(window, "Time field drag speed"));
+            assert!(
+                !drawn(window, "How the Script editor saves and edits."),
+                "the settings card shows no section description"
+            );
+            let card = window.find("settings-card").bounds();
+            let switch = window.find("settings-auto-save").bounds();
+            assert!(
+                (switch.right() - (card.right() - px(16.))).abs() <= px(1.),
+                "settings controls align to the card's right edge"
+            );
+            let divider = window.find("settings-divider-1").bounds();
+            let auto_save = text_bounds(window, "Auto-save");
+            let drag_speed = text_bounds(window, "Time field drag speed");
+            assert!(
+                auto_save.bottom() <= divider.top() && divider.bottom() <= drag_speed.top(),
+                "a divider separates adjacent settings rows"
+            );
             let slider = window.find("settings-time-drag-speed").bounds();
+            assert!(
+                (slider.left().as_f32() - (card.left().as_f32() + 16. + 360. + 24. + 16.)).abs()
+                    <= 1.,
+                "the slider sits 24px after the label column, plus its 16px inset"
+            );
+            for (index, label) in [
+                "0.25\u{00d7}",
+                "0.5\u{00d7}",
+                "1\u{00d7}",
+                "2\u{00d7}",
+                "4\u{00d7}",
+            ]
+            .iter()
+            .enumerate()
+            {
+                let bounds = text_bounds(window, label);
+                let center = bounds.left().as_f32() + bounds.size.width.as_f32() / 2.;
+                let stop = slider.left().as_f32() + slider.size.width.as_f32() * index as f32 / 4.;
+                assert!(
+                    (center - stop).abs() <= 1.,
+                    "{label} is centered on its slider stop"
+                );
+            }
             window.click_at(
                 "settings-time-drag-speed",
                 point(
@@ -12263,6 +12349,85 @@ mod tests {
         assert_eq!(script.len(), 1, "the fixed draft is added");
         assert_eq!(script[0].end_ms, Some(1_000));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn end_field_clamps_to_start_and_follows_start(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "end-floor");
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+            window.render_frame(cx);
+            window.click("composer-start-seconds", cx);
+            window.press("up", cx);
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("composer-end-seconds", cx);
+            window.press("down", cx);
+            window.press("down", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("composer-end").value(),
+                Some("00:00:01.000"),
+                "End edits clamp at Start in the Composer"
+            );
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.click("composer-start-seconds", cx);
+            window.press("up", cx);
+            window.press("up", cx);
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("composer-end").value(),
+                Some("00:00:03.000"),
+                "raising Start past End pushes End up in the Composer"
+            );
+        })
+        .unwrap();
+
+        open_editor_with_script(cx, window, &app, &project, &[downloaded_line("Hello")]);
+        open_line_dialog(cx, window, 0);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("line-dialog-start-seconds", cx);
+            window.press("up", cx);
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("line-dialog-end-seconds", cx);
+            window.press("down", cx);
+            window.press("down", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("line-dialog-end").value(),
+                Some("00:00:01.000"),
+                "End edits clamp at Start in the Line dialog"
+            );
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.click("line-dialog-start-seconds", cx);
+            window.press("up", cx);
+            window.press("up", cx);
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("line-dialog-end").value(),
+                Some("00:00:03.000"),
+                "raising Start past End pushes End up in the Line dialog"
+            );
+            window.press("escape", cx);
+        })
+        .unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 
