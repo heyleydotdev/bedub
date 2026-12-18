@@ -5900,11 +5900,20 @@ mod tests {
             .any(|snapshot| snapshot.text() == text)
     }
 
+    /// Clicks an Alert where its close (X) action sits: 26px in from the right edge, 20px down.
+    fn click_close_affordance(
+        window: &mut gpui_kit::Window,
+        id: &'static str,
+        cx: &mut gpui_kit::App,
+    ) {
+        let bounds = window.find(id).bounds();
+        let offset = point(bounds.size.width - px(26.), px(20.));
+        window.click_at(id, offset, cx);
+    }
+
     /// Clicks the overrun Alert's close (X) action, which fits the draft End.
     fn close_overrun_alert(window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
-        let bounds = window.find("line-dialog-overrun").bounds();
-        let offset = point(bounds.size.width - px(26.), px(20.));
-        window.click_at("line-dialog-overrun", offset, cx);
+        click_close_affordance(window, "line-dialog-overrun", cx);
     }
 
     /// Whether the last drawn frame paints this text under a named element.
@@ -10291,12 +10300,7 @@ mod tests {
                     >= window.find("line-dialog-play-box").bounds().bottom(),
                 "the End refusal sits in the alert area beneath the player"
             );
-            let bounds = window.find("line-dialog-end-error").bounds();
-            window.click_at(
-                "line-dialog-end-error",
-                point(bounds.size.width - px(26.), px(20.)),
-                cx,
-            );
+            click_close_affordance(window, "line-dialog-end-error", cx);
             window.render_frame(cx);
             assert_eq!(
                 window.find("line-dialog-end-error").description(),
@@ -11021,12 +11025,7 @@ mod tests {
                 ),
                 "the End refusal is not also drawn inline under the fields"
             );
-            let bounds = window.find("line-dialog-end-error").bounds();
-            window.click_at(
-                "line-dialog-end-error",
-                point(bounds.size.width - px(26.), px(20.)),
-                cx,
-            );
+            click_close_affordance(window, "line-dialog-end-error", cx);
             window.render_frame(cx);
             assert_eq!(
                 window.find("line-dialog-end-error").description(),
@@ -11059,10 +11058,9 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    async fn editing_start_or_choosing_a_voice_clears_the_end_refusal(cx: &mut TestAppContext) {
-        let (window, app, dir, project) = open_bedub_with_project(cx, "line-dialog-end-clear");
-        let root = std::env::temp_dir().join(format!("bedub-dialog-end-clear-{}", now_millis()));
-        store_test_voice_model(&app, &root, cx);
+    fn editing_start_clears_the_end_refusal(cx: &mut TestAppContext) {
+        let (window, app, dir, project) =
+            open_bedub_with_project(cx, "line-dialog-start-clears-end");
         open_editor_with_script(
             cx,
             window,
@@ -11103,7 +11101,40 @@ mod tests {
                 window.try_find("line-dialog-end-error").is_none(),
                 "editing Start clears the End refusal before saving"
             );
-            // Start and End are now equal at the floor, so Save is refused again.
+            window.press("escape", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let stored = cx.read(|cx| app.read(cx).open.as_ref().unwrap().script[0].clone());
+        assert_eq!(stored.end_ms, Some(2_000), "the refused edit is not saved");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    async fn choosing_a_voice_clears_the_end_refusal(cx: &mut TestAppContext) {
+        let (window, app, dir, project) =
+            open_bedub_with_project(cx, "line-dialog-voice-clears-end");
+        let root =
+            std::env::temp_dir().join(format!("bedub-dialog-voice-end-clear-{}", now_millis()));
+        store_test_voice_model(&app, &root, cx);
+        open_editor_with_script(
+            cx,
+            window,
+            &app,
+            &project,
+            &[ScriptLine {
+                text: "Hello".to_owned(),
+                start_ms: Some(0),
+                end_ms: Some(2_000),
+                voice: None,
+            }],
+        );
+        open_line_dialog(cx, window, 0);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("line-dialog-end-seconds", cx);
+            window.press("down", cx);
+            window.press("down", cx);
             window.click("line-dialog-update", cx);
             window.render_frame(cx);
             assert_eq!(

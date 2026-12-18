@@ -32,6 +32,11 @@ const TEXT_MAX_HEIGHT: f32 = 400.;
 const TEXT_RESIZE_HANDLE_HEIGHT: f32 = 8.;
 const VOICE_TRAY_MIN_WIDTH: f32 = 160.;
 
+/// Whether `message` is the End-after-Start refusal, which the alert area owns.
+fn is_end_time_error(message: &str) -> bool {
+    message == script::END_AFTER_START_ERROR
+}
+
 /// The smallest whole millisecond at least as long as `duration`.
 fn ceiling_ms(duration: Duration) -> u64 {
     let ms = duration.as_millis() as u64;
@@ -263,7 +268,7 @@ impl LineDialog {
     fn end_time_error(&self) -> Option<String> {
         self.error
             .as_ref()
-            .filter(|message| message.as_str() == script::END_AFTER_START_ERROR)
+            .filter(|message| is_end_time_error(message.as_str()))
             .cloned()
     }
 
@@ -585,7 +590,7 @@ impl LineDialog {
         let message = self
             .error
             .clone()
-            .filter(|message| message != script::END_AFTER_START_ERROR);
+            .filter(|message| !is_end_time_error(message));
         let menu_view = cx.entity();
         let menu_app = app.clone();
         let danger = cx.theme().danger;
