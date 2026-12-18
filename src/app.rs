@@ -7119,6 +7119,16 @@ mod tests {
                 !drawn(window, "How the Project Browser opens."),
                 "the settings card shows no section description"
             );
+            let card = window.find("settings-card").bounds();
+            let sort = window.find("settings-sort-name").bounds();
+            assert!(
+                (sort.right() - (card.right() - px(16.))).abs() <= px(1.5),
+                "compact sort choices align to the card's right edge"
+            );
+            assert!(
+                window.try_find("settings-divider-1").is_none(),
+                "no divider sits before the only row"
+            );
             window.click("settings-sort-name", cx);
         })
         .unwrap();
@@ -7141,6 +7151,15 @@ mod tests {
                 "settings controls align to the card's right edge"
             );
             let divider = window.find("settings-divider-1").bounds();
+            assert!(
+                (divider.left() - (card.left() + px(16.))).abs() <= px(1.5)
+                    && (divider.right() - (card.right() - px(16.))).abs() <= px(1.5),
+                "the divider is inset to the card's content padding"
+            );
+            assert!(
+                window.try_find("settings-divider-2").is_none(),
+                "no divider follows the last row"
+            );
             let auto_save = text_bounds(window, "Auto-save");
             let drag_speed = text_bounds(window, "Time field drag speed");
             assert!(
@@ -7202,8 +7221,18 @@ mod tests {
                 "the form names the data folder"
             );
             assert!(
+                !drawn(window, "Where Bedub keeps its data."),
+                "the settings card shows no section description"
+            );
+            assert!(
                 window.try_find("settings-open-data").is_some(),
                 "the folder can be opened"
+            );
+            let card = window.find("settings-card").bounds();
+            let open_data = window.find("settings-open-data").bounds();
+            assert!(
+                (open_data.right() - (card.right() - px(16.))).abs() <= px(1.5),
+                "the Open folder button aligns to the card's right edge"
             );
         })
         .unwrap();
@@ -12480,7 +12509,11 @@ mod tests {
         let script = cx.read(|cx| app.read(cx).open.as_ref().unwrap().script.clone());
         assert_eq!(script.len(), 1, "Enter in a time field submits the draft");
         assert_eq!(script[0].start_ms, Some(0));
-        assert_eq!(script[0].end_ms, Some(2_000));
+        assert_eq!(
+            script[0].end_ms,
+            Some(30_000),
+            "End stays where raising Start past it pushed it"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
