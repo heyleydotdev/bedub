@@ -50,6 +50,63 @@ pub(crate) fn player_key(event: &KeyDownEvent) -> Option<PlayerKey> {
     }
 }
 
+/// Whether a player shortcut should act: not typing, and the player is focused
+/// or audio is playing.
+pub(crate) fn player_key_active(typing: bool, focused: bool, playing: bool) -> bool {
+    !typing && (focused || playing)
+}
+
+/// Maps a player shortcut to its seek delta, or `None` to toggle Play/Pause.
+pub(crate) fn player_key_seek(key: PlayerKey) -> Option<f32> {
+    match key {
+        PlayerKey::Toggle => None,
+        PlayerKey::Back => Some(-SEEK_SECONDS),
+        PlayerKey::Forward => Some(SEEK_SECONDS),
+    }
+}
+
+/// Consumes a handled player shortcut so the focused control does not also act.
+pub(crate) fn consume_player_key(window: &mut Window, cx: &mut App) {
+    cx.stop_propagation();
+    window.prevent_default();
+}
+
+/// Seeks the loaded audio player to `target`, resuming only if it was playing.
+pub(crate) fn seek_player(
+    player: Option<&Player>,
+    target: Duration,
+    playing: &mut bool,
+) -> Result<(), String> {
+    let Some(player) = player else {
+        return Ok(());
+    };
+    match player.try_seek(target) {
+        Ok(()) => {
+            if *playing {
+                player.play();
+            }
+            Ok(())
+        }
+        Err(cause) => {
+            *playing = false;
+            Err(format!("Could not seek the audio: {cause}"))
+        }
+    }
+}
+
+/// Pauses a playing clip on the first slider-drag change, marking the drag active.
+pub(crate) fn pause_during_seek_drag(player: Option<&Player>, playing: bool, seeking: &mut bool) {
+    if *seeking {
+        return;
+    }
+    if playing {
+        if let Some(player) = player {
+            player.pause();
+        }
+    }
+    *seeking = true;
+}
+
 /// One line's rendered audio, as loaded from the Project's `audio` folder.
 #[derive(Clone, Debug)]
 pub(crate) struct LineAudio {
@@ -254,25 +311,29 @@ impl LinePlayer {
         self.seeking = false;
     }
 
-    /// A drag in the dialog pauses audio and moves the playhead to `fraction` of
-    /// the clip without seeking the decoder yet.
-    pub fn seek_preview(&mut self, line: usize, fraction: f32, cx: &mut Context<Self>) {
-        let Some(duration) = self
-            .clip
+    fn clip_duration(&self, line: usize) -> Option<Duration> {
+        self.clip
             .as_ref()
             .filter(|clip| clip.line == line)
             .map(|clip| clip.duration)
-        else {
+    }
+
+    /// Moves the playhead and decoder to `target`, keeping the playback state.
+    fn seek_to(&mut self, line: usize, target: Duration, cx: &mut Context<Self>) {
+        self.position = target;
+        if let Err(message) = seek_player(self.player.as_ref(), target, &mut self.playing) {
+            self.set_error(line, message);
+        }
+        cx.notify();
+    }
+
+    /// A drag in the dialog pauses audio and moves the playhead to `fraction` of
+    /// the clip without seeking the decoder yet.
+    pub fn seek_preview(&mut self, line: usize, fraction: f32, cx: &mut Context<Self>) {
+        let Some(duration) = self.clip_duration(line) else {
             return;
         };
-        if !self.seeking {
-            if self.playing {
-                if let Some(player) = &self.player {
-                    player.pause();
-                }
-            }
-            self.seeking = true;
-        }
+        pause_during_seek_drag(self.player.as_ref(), self.playing, &mut self.seeking);
         self.position = duration.mul_f32(fraction.clamp(0., 1.));
         cx.notify();
     }
@@ -283,69 +344,24 @@ impl LinePlayer {
         if self.seeking {
             return;
         }
-        let Some(duration) = self
-            .clip
-            .as_ref()
-            .filter(|clip| clip.line == line)
-            .map(|clip| clip.duration)
-        else {
+        let Some(duration) = self.clip_duration(line) else {
             return;
         };
         let target = Duration::from_secs_f64(
             (self.position.as_secs_f64() + seconds as f64).clamp(0., duration.as_secs_f64()),
         );
-        self.position = target;
-        let mut error = None;
-        if let Some(player) = &self.player {
-            match player.try_seek(target) {
-                Ok(()) => {
-                    if self.playing {
-                        player.play();
-                    }
-                }
-                Err(cause) => {
-                    self.playing = false;
-                    error = Some(format!("Could not seek the audio: {cause}"));
-                }
-            }
-        }
-        if let Some(error) = error {
-            self.set_error(line, error);
-        }
-        cx.notify();
+        self.seek_to(line, target, cx);
     }
 
     /// Releasing the dialog slider applies `fraction` of the clip as a seek,
     /// resuming playback if the drag paused it.
     pub fn seek_release(&mut self, line: usize, fraction: f32, cx: &mut Context<Self>) {
-        let Some(duration) = self
-            .clip
-            .as_ref()
-            .filter(|clip| clip.line == line)
-            .map(|clip| clip.duration)
-        else {
+        let Some(duration) = self.clip_duration(line) else {
             return;
         };
         self.seeking = false;
-        self.position = duration.mul_f32(fraction.clamp(0., 1.));
-        let mut error = None;
-        if let Some(player) = &self.player {
-            match player.try_seek(self.position) {
-                Ok(()) => {
-                    if self.playing {
-                        player.play();
-                    }
-                }
-                Err(cause) => {
-                    self.playing = false;
-                    error = Some(format!("Could not seek the audio: {cause}"));
-                }
-            }
-        }
-        if let Some(error) = error {
-            self.set_error(line, error);
-        }
-        cx.notify();
+        let target = duration.mul_f32(fraction.clamp(0., 1.));
+        self.seek_to(line, target, cx);
     }
 
     /// Opens the device and loads the clip on first Play, or after it ended.
@@ -526,29 +542,36 @@ pub(crate) fn player_box(
             (index, peak)
         })
         .collect();
-    let played_count = if active {
-        ((progress * WAVEFORM_POINTS as f32) + 0.5)
-            .floor()
-            .clamp(0., WAVEFORM_POINTS as f32) as usize
-    } else {
-        0
-    };
-    let waveform =
-        div()
-            .relative()
-            .w_full()
-            .h(px(WAVEFORM_HEIGHT))
-            .child(div().absolute().size_full().child(waveform_chart(
-                ElementId::Name(format!("{play_id}-waveform").into()),
-                points.clone(),
-                cx.theme().foreground.opacity(0.2),
-            )));
-    let waveform = if played_count > 0 {
-        waveform.child(div().absolute().size_full().child(waveform_chart(
-            ElementId::Name(format!("{play_id}-waveform-progress").into()),
-            points[..played_count].to_vec(),
-            cx.theme().foreground,
-        )))
+    let waveform = div()
+        .id(ElementId::Name(format!("{play_id}-waveform").into()))
+        .test_support()
+        .relative()
+        .w_full()
+        .h(px(WAVEFORM_HEIGHT))
+        .child(div().absolute().size_full().child(waveform_chart(
+            ElementId::Name(format!("{play_id}-waveform-line").into()),
+            points.clone(),
+            cx.theme().foreground.opacity(0.2),
+        )));
+    let waveform = if active && progress > 0.0 {
+        waveform.child(
+            div()
+                .id(ElementId::Name(
+                    format!("{play_id}-waveform-progress").into(),
+                ))
+                .test_support()
+                .absolute()
+                .size_full()
+                .child(PrefixClip::new(
+                    progress,
+                    waveform_chart(
+                        ElementId::Name(format!("{play_id}-waveform-progress-line").into()),
+                        points,
+                        cx.theme().foreground,
+                    )
+                    .into_any_element(),
+                )),
+        )
     } else {
         waveform
     };
@@ -587,9 +610,9 @@ pub(crate) fn player_box(
                         .items_center()
                         .gap_2()
                         .child(div().flex_1().child(
-                            Slider::new(slider).disabled(!active).accessibility_label(
-                                "Playback position \u{2014} Left and Right seek 5 seconds",
-                            ),
+                            Slider::new(slider).disabled(!active).accessibility_label(format!(
+                                "Playback position \u{2014} Left and Right seek {SEEK_SECONDS} seconds",
+                            )),
                         ))
                         .child(
                             Label::new(format!(
@@ -630,6 +653,78 @@ pub(crate) fn player_box(
         );
     }
     player.into_any_element()
+}
+
+/// Paints its child clipped to the leading `fraction` of its own bounds, so the
+/// played waveform keeps the full curve's exact x-domain and geometry.
+struct PrefixClip {
+    fraction: f32,
+    child: AnyElement,
+}
+
+impl PrefixClip {
+    fn new(fraction: f32, child: AnyElement) -> Self {
+        Self {
+            fraction: fraction.clamp(0., 1.),
+            child,
+        }
+    }
+}
+
+impl Element for PrefixClip {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        self.child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        _: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if self.fraction >= 1.0 {
+            self.child.paint(window, cx);
+            return;
+        }
+        let right = bounds.left() + bounds.size.width * self.fraction;
+        let mask = ContentMask {
+            bounds: Bounds::from_corners(bounds.origin, gpui_kit::point(right, bounds.bottom())),
+        };
+        window.with_content_mask(Some(mask), |window| self.child.paint(window, cx));
+    }
 }
 
 /// One layer of the player's waveform: a fixed-scale smooth curve over the peaks.

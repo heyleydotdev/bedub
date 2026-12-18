@@ -57,6 +57,8 @@ pub struct TestVoice {
     slider: Entity<SliderState>,
     /// Keyboard focus for the player panel's Space and Left/Right shortcuts.
     player_focus: FocusHandle,
+    /// Focus for the footer's Open file button, so shortcuts work over it.
+    footer_focus: FocusHandle,
     audio_error: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
@@ -171,6 +173,7 @@ impl TestVoice {
             ticking: false,
             slider,
             player_focus: cx.focus_handle().tab_stop(true),
+            footer_focus: cx.focus_handle(),
             audio_error: None,
             _subscriptions: subscriptions,
         }
@@ -178,6 +181,12 @@ impl TestVoice {
 
     pub fn focus_handle(&self, cx: &App) -> FocusHandle {
         self.text.read(cx).focus_handle(cx)
+    }
+
+    /// The footer Open file button's focus handle, for the app's window tests.
+    #[cfg(test)]
+    pub fn footer_focus(&self) -> FocusHandle {
+        self.footer_focus.clone()
     }
 
     fn toggle_input_mode(&mut self, cx: &mut Context<Self>) {
@@ -210,6 +219,19 @@ impl TestVoice {
     #[cfg(test)]
     pub fn text_disabled(&self, cx: &App) -> bool {
         self.text.read(cx).presentation().is_disabled()
+    }
+
+    /// Seeds a playable Take in a playing state without opening an audio device.
+    #[cfg(test)]
+    pub fn test_seed_playing(&mut self, duration: Duration, position: Duration) {
+        self.take = Some(Take {
+            path: PathBuf::new(),
+            duration,
+            peaks: vec![0.5; player::WAVEFORM_POINTS],
+        });
+        self.phase = Phase::Done;
+        self.playing = true;
+        self.position = position;
     }
 
     /// The footer reads this to keep every control in step with the job.
@@ -365,32 +387,23 @@ impl TestVoice {
             return;
         };
         let percent = (percent / 100.0).clamp(0.0, 1.0);
-        self.position = Duration::from_secs_f64(take.duration.as_secs_f64() * percent as f64);
+        let duration = take.duration;
+        self.position = Duration::from_secs_f64(duration.as_secs_f64() * percent as f64);
         match event {
             SliderEvent::Change(_) => {
-                if !self.seeking {
-                    if self.playing {
-                        if let Some(player) = &self.player {
-                            player.pause();
-                        }
-                    }
-                    self.seeking = true;
-                }
+                player::pause_during_seek_drag(
+                    self.player.as_ref(),
+                    self.playing,
+                    &mut self.seeking,
+                );
             }
             SliderEvent::Release(_) => {
                 self.seeking = false;
-                if let Some(player) = &self.player {
-                    match player.try_seek(self.position) {
-                        Ok(()) => {
-                            if self.playing {
-                                player.play();
-                            }
-                        }
-                        Err(error) => {
-                            self.playing = false;
-                            self.audio_error = Some(format!("Could not seek the audio: {error}"));
-                        }
-                    }
+                let position = self.position;
+                if let Err(error) =
+                    player::seek_player(self.player.as_ref(), position, &mut self.playing)
+                {
+                    self.audio_error = Some(error);
                 }
             }
         }
@@ -412,21 +425,7 @@ impl TestVoice {
             (self.position.as_secs_f64() + seconds as f64).clamp(0., duration.as_secs_f64()),
         );
         self.position = target;
-        let mut error = None;
-        if let Some(player) = &self.player {
-            match player.try_seek(target) {
-                Ok(()) => {
-                    if self.playing {
-                        player.play();
-                    }
-                }
-                Err(cause) => {
-                    self.playing = false;
-                    error = Some(format!("Could not seek the audio: {cause}"));
-                }
-            }
-        }
-        if let Some(error) = error {
+        if let Err(error) = player::seek_player(self.player.as_ref(), target, &mut self.playing) {
             self.audio_error = Some(error);
         }
         let percent = target.as_secs_f32() / duration.as_secs_f32() * 100.0;
@@ -445,16 +444,14 @@ impl TestVoice {
         }
         let typing = self.text.read(cx).focus_handle(cx).is_focused(window);
         let player_focused = self.player_focus.contains_focused(window, cx);
-        if typing || !(player_focused || self.playing) {
+        if !player::player_key_active(typing, player_focused, self.playing) {
             return;
         }
-        match key {
-            player::PlayerKey::Toggle => self.toggle_play(cx),
-            player::PlayerKey::Back => self.seek_by(-player::SEEK_SECONDS, window, cx),
-            player::PlayerKey::Forward => self.seek_by(player::SEEK_SECONDS, window, cx),
+        match player::player_key_seek(key) {
+            Some(seconds) => self.seek_by(seconds, window, cx),
+            None => self.toggle_play(cx),
         }
-        cx.stop_propagation();
-        window.prevent_default();
+        player::consume_player_key(window, cx);
     }
 
     fn toggle_play(&mut self, cx: &mut Context<Self>) {
@@ -773,6 +770,7 @@ impl Render for TestVoiceActions {
         let cancelling = view.cancelling();
         let has_take = view.take.is_some();
         let can_generate = view.can_generate(cx);
+        let footer_focus = view.footer_focus.clone();
         let open_view = self.view.clone();
         let cancel_view = self.view.clone();
         let generate_view = self.view.clone();
@@ -783,6 +781,7 @@ impl Render for TestVoiceActions {
             left = left.child(
                 Button::new("test-voice-open-file")
                     .label("Open file")
+                    .track_focus(&footer_focus)
                     .disabled(busy)
                     .on_click(move |_, _, cx| {
                         open_view.update(cx, |view, cx| view.open_file(cx));

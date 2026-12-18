@@ -118,24 +118,29 @@ the next line pinned below it.
   audio playback remain available.
 - The player carries the row's 28px **Render line** icon control before the 28px circular
   Play/Pause button: `AudioLines` while renderable, a busy ring while the line waits in a
-  batch render, and a `Square` cancel control while this line renders. It is disabled
-  without a usable Voice or while another render is active. Clicking it with edited fields
+  batch render, and a `Square` cancel control while this line renders. It is disabled with
+  `No Voice`, `Voice not downloaded` or `Wait for the render to finish` when unavailable,
+  and while this line waits in a batch it shows its pending status with a muted ring. Its
+  availability follows the draft Voice, so choosing a downloaded Voice for a previously
+  unrenderable line enables Render line before Save Changes. Clicking it with edited fields
   validates and commits the draft first without closing the dialog (invalid fields show
-  inline and start nothing); with no edits it renders the saved line again. A finished
-  render leaves the dialog open with the new audio playable.
-- The player reuses the Test voice player look — smooth curved waveform, 28px circular
-  ghost Play/Pause, seek bar and mono times. Dragging the seek bar pauses audio and, on
-  release, seeks and resumes if playback was running; seeking a paused player stays paused.
-  The player panel is focusable: `Space` toggles Play/Pause and `Left`/`Right` seek
-  back/forward 5 seconds
-  clamped to the clip, keeping the play/pause state. The shortcuts work while the player is
-  focused or while its audio is playing and focus is not in a text field; an inactive player
-  ignores them. Before first Play, `Left`/`Right` move the same preview start point as the
-  seek bar. The row Play/Stop button and the dialog player share one per-line playback
-  state: opening the dialog while the line plays shows its current position, seeking updates
-  the row ring, and closing the dialog stops playback. A line with no audio, or one still
-  queued/rendering, has an inactive player. Playback errors show inline in the dialog player
-  when open, or in the Editor danger band when closed.
+  inline and start nothing); with no edits it renders the saved line again without
+  rewriting the saved line. A finished render leaves the dialog open with the new audio
+  playable and never auto-plays it.
+- The player reuses the Test voice player look — smooth curved 56-point waveform (a faint
+  full curve under a foreground played prefix), 28px circular ghost Play/Pause, seek bar
+  and mono times. Dragging the seek bar pauses audio and, on release, seeks and resumes if
+  playback was running; seeking a paused player stays paused. The player panel is focusable
+  with a visible focus ring: `Space` toggles Play/Pause and `Left`/`Right` seek back/forward
+  5 seconds clamped to the clip, keeping the play/pause state. The shortcuts work while the
+  player is focused or while its audio is playing and focus is not in a text field; an
+  inactive player ignores them. Before first Play, `Left`/`Right` move the same preview start point as the seek
+  bar. The row Play/Stop button and the dialog player share one per-line playback state:
+  opening the dialog while the line plays shows its current position, seeking moves the
+  shared playhead (the row ring stays visible only while that playback is active), and
+  closing the dialog stops playback and hides the row ring. A line with no audio, or one
+  still queued/rendering, has an inactive player. Playback errors show inline in the
+  dialog player when open, or in the Editor danger band when closed.
 - The details block lists labelled rows: `Line` (`3 of 12`), `Start`, `End`, `Duration`
   (End − Start, `HH:MM:SS.mmm`), `Needs` (speaking-time estimate, e.g. `about 2.8 s`),
   `Voice` (with `(not downloaded)` when missing), `Render` (`Not rendered`,

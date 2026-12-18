@@ -657,7 +657,12 @@ fn export_section(app: &Entity<BedubApp>, export: &RenderExport, cx: &App) -> An
 
 /// The Model that speaks a Script line, or why Render must skip it.
 fn line_target(line: &ScriptLine, downloaded: &[&str]) -> Result<usize, &'static str> {
-    let Some(voice) = line.voice.as_deref() else {
+    voice_target(line.voice.as_deref(), downloaded)
+}
+
+/// The Model that speaks `voice`, or why Render must skip it.
+fn voice_target(voice: Option<&str>, downloaded: &[&str]) -> Result<usize, &'static str> {
+    let Some(voice) = voice else {
         return Err("No Voice");
     };
     match models::CATALOGUE
@@ -2232,20 +2237,33 @@ impl BedubApp {
     }
 
     /// Stops the batch: queued jobs never run and their lines settle as Cancelled.
-    pub(crate) fn cancel_render(&mut self, cx: &mut Context<Self>) {
+    fn cancel_render_batch(&mut self) -> bool {
         let Some(render) = self.render.as_mut() else {
-            return;
+            return false;
         };
         if render.jobs.is_empty() {
-            return;
+            return false;
         }
         self.synthesis.cancel_ids(&render.jobs);
         let jobs = std::mem::take(&mut render.jobs);
         for job in jobs {
             render.settle(job, RenderedState::Cancelled);
         }
-        self.notify_line_dialog(cx);
-        cx.notify();
+        true
+    }
+
+    pub(crate) fn cancel_render(&mut self, cx: &mut Context<Self>) {
+        if self.cancel_render_batch() {
+            self.notify_line_dialog(cx);
+            cx.notify();
+        }
+    }
+
+    /// Cancels from inside the Line dialog, which notifies its own view.
+    pub(crate) fn cancel_render_from_dialog(&mut self, cx: &mut Context<Self>) {
+        if self.cancel_render_batch() {
+            cx.notify();
+        }
     }
 
     /// Drops the batch and stops its jobs when the Editor leaves its Project.
@@ -4029,6 +4047,23 @@ impl BedubApp {
         self.line_dialog = None;
     }
 
+    /// Renders one line for the Line dialog, committing an edited draft first.
+    pub(crate) fn render_line_from_dialog(
+        &mut self,
+        index: usize,
+        draft: Option<ScriptLine>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if self.render_active() {
+            return Err("Wait for the render to finish".to_owned());
+        }
+        if let Some(line) = draft {
+            self.update_line_from_dialog(index, line, cx)?;
+        }
+        self.start_render_line(index, cx);
+        Ok(())
+    }
+
     /// Commits an edit made in the Line dialog, invalidating audio only when text or Voice changed.
     pub(crate) fn update_line_from_dialog(
         &mut self,
@@ -4059,13 +4094,13 @@ impl BedubApp {
         Ok(())
     }
 
-    /// The Script line as currently saved in the open Project.
-    pub(crate) fn saved_line(&self, index: usize) -> Option<&ScriptLine> {
-        self.open.as_ref()?.script.get(index)
-    }
-
     /// The Line dialog's details and current audio, or `None` when the line is gone.
-    pub(crate) fn line_dialog_snapshot(&self, index: usize) -> Option<LineDialogSnapshot> {
+    /// `draft_voice` lets the render action reflect an unsaved Voice choice.
+    pub(crate) fn line_dialog_snapshot(
+        &self,
+        index: usize,
+        draft_voice: Option<&str>,
+    ) -> Option<LineDialogSnapshot> {
         let project = self.open.as_ref()?;
         let line = project.script.get(index)?;
         let total = project.script.len();
@@ -4089,7 +4124,7 @@ impl BedubApp {
         );
         let voice = voice_label(line.voice.as_deref(), &downloaded);
         let render = self.line_render_status(index, line, &downloaded);
-        let render_action = self.render_line_action(index, line, &downloaded);
+        let render_action = self.render_line_action(index, draft_voice, &downloaded);
         let audio_duration = audio
             .as_ref()
             .map(|audio| script::format_time(audio.duration.as_millis() as u64))
@@ -4725,11 +4760,11 @@ impl BedubApp {
             .into_any_element()
     }
 
-    /// What the Render line control offers for one Script line.
+    /// What the Render line control offers for one Script line and Voice choice.
     pub(crate) fn render_line_action(
         &self,
         index: usize,
-        line: &ScriptLine,
+        voice: Option<&str>,
         downloaded: &[&str],
     ) -> RenderLineAction {
         let active = self.render_active();
@@ -4744,7 +4779,7 @@ impl BedubApp {
         if let Some(status) = self.line_pending_status(index) {
             return RenderLineAction::Pending(status);
         }
-        match (line_target(line, downloaded), active) {
+        match (voice_target(voice, downloaded), active) {
             (Err(reason), _) => RenderLineAction::Disabled(reason),
             (Ok(_), true) => RenderLineAction::Disabled("Wait for the render to finish"),
             (Ok(_), false) => RenderLineAction::Render,
@@ -4764,7 +4799,7 @@ impl BedubApp {
         render_line_button(
             ElementId::Name(format!("script-line-{index}-render").into()),
             ElementId::Name(format!("script-line-{index}-render-progress").into()),
-            self.render_line_action(index, line, downloaded),
+            self.render_line_action(index, line.voice.as_deref(), downloaded),
             cx,
             move |_, _, cx| {
                 app.update(cx, |app, cx| app.start_render_line(index, cx));
@@ -8200,6 +8235,12 @@ mod tests {
                 drawn(window, "Not rendered \u{2014} No Voice"),
                 "the first line explains it has no Voice"
             );
+            assert_eq!(
+                window.find("line-dialog-render").label(),
+                Some("No Voice"),
+                "the dialog Render line names the missing Voice"
+            );
+            assert_eq!(window.find("line-dialog-render").disabled(), Some(true));
             window.press("escape", cx);
             window.render_frame(cx);
             window.click("script-line-1-expand", cx);
@@ -8211,6 +8252,12 @@ mod tests {
                 drawn(window, "Not rendered \u{2014} Voice not downloaded"),
                 "the second line explains its Voice is not downloaded"
             );
+            assert_eq!(
+                window.find("line-dialog-render").label(),
+                Some("Voice not downloaded"),
+                "the dialog Render line names the undownloaded Voice"
+            );
+            assert_eq!(window.find("line-dialog-render").disabled(), Some(true));
             window.press("escape", cx);
             window.render_frame(cx);
         })
@@ -9137,21 +9184,16 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    async fn the_line_dialog_renders_edited_drafts_and_keeps_the_dialog_open(
+    async fn the_line_dialog_render_line_commits_an_edited_draft_and_stays_open(
         cx: &mut TestAppContext,
     ) {
-        let (window, app, dir, project) = open_bedub_with_project(cx, "dialog-render");
-        let root = std::env::temp_dir().join(format!("bedub-dialog-render-{}", now_millis()));
+        let (window, app, dir, project) = open_bedub_with_project(cx, "dialog-render-edit");
+        let root = std::env::temp_dir().join(format!("bedub-dialog-render-edit-{}", now_millis()));
         store_test_voice_model(&app, &root, cx);
         open_editor_with_script(cx, window, &app, &project, &[downloaded_line("Hello")]);
         open_line_dialog(cx, window, 0);
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
-            assert_eq!(
-                window.find("line-dialog-render").label(),
-                Some("Render line")
-            );
-            assert_ne!(window.find("line-dialog-render").disabled(), Some(true));
             window.input("!", cx);
             window.click("line-dialog-render", cx);
             window.render_frame(cx);
@@ -9159,21 +9201,6 @@ mod tests {
             assert!(
                 app.read(cx).line_dialog.is_some(),
                 "rendering keeps the dialog open"
-            );
-            assert_eq!(
-                window.find("line-dialog-render").label(),
-                Some("Cancel render line"),
-                "the dialog render control becomes Cancel while this line renders"
-            );
-            assert_eq!(
-                window.find("line-dialog-update").disabled(),
-                Some(true),
-                "Save Changes is locked while rendering"
-            );
-            assert_eq!(
-                window.find("line-dialog-start").disabled(),
-                Some(true),
-                "the dialog form is read-only while rendering"
             );
         })
         .unwrap();
@@ -9198,6 +9225,123 @@ mod tests {
             );
             assert_ne!(window.find("line-dialog-update").disabled(), Some(true));
             assert!(window.try_find("line-dialog-render-progress").is_none());
+            assert_ne!(
+                window.find("line-dialog-play").disabled(),
+                Some(true),
+                "the finished render's audio is playable"
+            );
+            assert!(
+                !app.read(cx).line_player.read(cx).is_playing(),
+                "a finished render does not auto-play"
+            );
+            window.press("escape", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[gpui_kit::test]
+    async fn the_line_dialog_render_line_locks_the_dialog_and_becomes_cancel(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "dialog-render-cancel");
+        let root =
+            std::env::temp_dir().join(format!("bedub-dialog-render-cancel-{}", now_millis()));
+        store_test_voice_model(&app, &root, cx);
+        let gate = Arc::new(Gate::default());
+        let _resume = ResumeOnDrop(Arc::clone(&gate));
+        gate.pause();
+        {
+            let gate = Arc::clone(&gate);
+            app.update(cx, move |app, _| {
+                app.synthesis = Synthesis::with_runner(
+                    PathBuf::from("synthesis"),
+                    Box::new(GatedEngine {
+                        gate,
+                        cause: "Synthesis failed: injected",
+                    }),
+                );
+            });
+        }
+        open_editor_with_script(cx, window, &app, &project, &[downloaded_line("Hello")]);
+        open_line_dialog(cx, window, 0);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("line-dialog-render", cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| {
+            app.read(cx).synthesis.snapshots()[0].state == JobState::Running
+        })
+        .await;
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("line-dialog-render").label(),
+                Some("Cancel render line"),
+                "the dialog render control becomes Cancel while this line renders"
+            );
+            assert!(
+                window.try_find("line-dialog-render-progress").is_some(),
+                "cancelling shows the foreground loading ring"
+            );
+            assert_eq!(
+                window.find("line-dialog-update").disabled(),
+                Some(true),
+                "Save Changes is locked while rendering"
+            );
+            assert_eq!(
+                window.find("line-dialog-start").disabled(),
+                Some(true),
+                "the dialog form is read-only while rendering"
+            );
+            window.click("line-dialog-render", cx);
+            window.render_frame(cx);
+            assert!(
+                !app.read(cx).render_active(),
+                "Cancel stops this line's render"
+            );
+            assert!(
+                app.read(cx).line_dialog.is_some(),
+                "cancelling keeps the dialog open"
+            );
+            assert_eq!(
+                window.find("line-dialog-render").label(),
+                Some("Render line")
+            );
+            assert!(window.try_find("line-dialog-render-progress").is_none());
+            assert_ne!(window.find("line-dialog-update").disabled(), Some(true));
+            window.press("escape", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        gate.resume();
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| !app.read(cx).render_active())
+            .await;
+        assert!(
+            !dir.join(&project.id)
+                .join("audio")
+                .join("0001.wav")
+                .exists(),
+            "a cancelled dialog render writes no WAV"
+        );
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[gpui_kit::test]
+    fn the_line_dialog_render_line_refuses_an_invalid_draft_inline(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "dialog-render-invalid");
+        let root =
+            std::env::temp_dir().join(format!("bedub-dialog-render-invalid-{}", now_millis()));
+        store_test_voice_model(&app, &root, cx);
+        open_editor_with_script(cx, window, &app, &project, &[downloaded_line("Hello")]);
+        open_line_dialog(cx, window, 0);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
             window.click("line-dialog-end-seconds", cx);
             window.press("down", cx);
             window.press("down", cx);
@@ -9211,51 +9355,244 @@ mod tests {
                 !app.read(cx).render_active(),
                 "an invalid draft starts no render"
             );
+            assert!(app.read(cx).line_dialog.is_some());
+            window.press("escape", cx);
+            window.render_frame(cx);
         })
         .unwrap();
+        let stored = cx.read(|cx| app.read(cx).open.as_ref().unwrap().script[0].clone());
+        assert_eq!(stored.end_ms, Some(2_000), "the refused edit is not saved");
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&root);
     }
 
     #[gpui_kit::test]
-    fn the_player_shortcuts_seek_and_toggle_unless_typing(cx: &mut TestAppContext) {
+    async fn the_line_dialog_render_line_with_no_edits_keeps_the_saved_line(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "dialog-render-unchanged");
+        let root =
+            std::env::temp_dir().join(format!("bedub-dialog-render-unchanged-{}", now_millis()));
+        store_test_voice_model(&app, &root, cx);
+        let saved = ScriptLine {
+            text: "  Hello   world  ".to_owned(),
+            start_ms: None,
+            end_ms: None,
+            voice: Some(models::CATALOGUE[0].voice.name.to_owned()),
+        };
+        open_editor_with_script(cx, window, &app, &project, std::slice::from_ref(&saved));
+        open_line_dialog(cx, window, 0);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_ne!(window.find("line-dialog-render").disabled(), Some(true));
+            window.click("line-dialog-render", cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            drawn(window, "1 line \u{00b7} 1 rendered")
+        })
+        .await;
+        let stored = cx.read(|cx| app.read(cx).open.as_ref().unwrap().script[0].clone());
+        assert_eq!(
+            stored, saved,
+            "an untouched legacy line is rendered as saved, not rewritten"
+        );
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[gpui_kit::test]
+    async fn the_line_dialog_render_action_follows_the_draft_voice(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "dialog-render-voice");
+        let root = std::env::temp_dir().join(format!("bedub-dialog-render-voice-{}", now_millis()));
+        store_test_voice_model(&app, &root, cx);
+        open_editor_with_script(
+            cx,
+            window,
+            &app,
+            &project,
+            &[ScriptLine {
+                text: "Hello".to_owned(),
+                start_ms: Some(0),
+                end_ms: Some(2_000),
+                voice: None,
+            }],
+        );
+        open_line_dialog(cx, window, 0);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("line-dialog-render").label(), Some("No Voice"));
+            assert_eq!(window.find("line-dialog-render").disabled(), Some(true));
+            window.click("line-dialog-voice", cx);
+            window.render_frame(cx);
+            window.within("popup-menu").click(0usize, cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("line-dialog-render").label(),
+                Some("Render line"),
+                "choosing a downloaded Voice enables Render line before Save Changes"
+            );
+            assert_ne!(window.find("line-dialog-render").disabled(), Some(true));
+            window.click("line-dialog-render", cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            drawn(window, "1 line \u{00b7} 1 rendered")
+        })
+        .await;
+        let stored = cx.read(|cx| app.read(cx).open.as_ref().unwrap().script[0].clone());
+        assert_eq!(
+            stored.voice.as_deref(),
+            Some(models::CATALOGUE[0].voice.name),
+            "rendering from the dialog commits the draft Voice"
+        );
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[gpui_kit::test]
+    async fn the_line_dialog_render_line_shows_pending_in_a_batch(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "dialog-render-pending");
+        let root =
+            std::env::temp_dir().join(format!("bedub-dialog-render-pending-{}", now_millis()));
+        store_test_voice_model(&app, &root, cx);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let load_gate = Arc::new(Gate::default());
+        let synth_gate = Arc::new(Gate::default());
+        let _resume_load = ResumeOnDrop(Arc::clone(&load_gate));
+        let _resume_synth = ResumeOnDrop(Arc::clone(&synth_gate));
+        load_gate.pause();
+        synth_gate.pause();
+        {
+            let calls = Arc::clone(&calls);
+            let load_gate = Arc::clone(&load_gate);
+            let synth_gate = Arc::clone(&synth_gate);
+            app.update(cx, move |app, _| {
+                app.synthesis = Synthesis::with_runner(
+                    PathBuf::from("synthesis"),
+                    Box::new(StagedEngine {
+                        calls,
+                        load_gate,
+                        synth_gate,
+                    }),
+                );
+            });
+        }
+        open_editor_with_script(
+            cx,
+            window,
+            &app,
+            &project,
+            &[downloaded_line("First"), downloaded_line("Second")],
+        );
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("render-all", cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| {
+            app.read(cx).synthesis.snapshots()[0].state == JobState::Loading
+        })
+        .await;
+        open_line_dialog(cx, window, 1);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("line-dialog-render").label(),
+                Some("Waiting"),
+                "a line waiting in a batch shows its pending status"
+            );
+            assert_eq!(window.find("line-dialog-render").disabled(), Some(true));
+            assert!(
+                window.try_find("line-dialog-render-progress").is_some(),
+                "the pending dialog render control shows its loading ring"
+            );
+            window.press("escape", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        load_gate.resume();
+        synth_gate.resume();
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| !app.read(cx).render_active())
+            .await;
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[gpui_kit::test]
+    async fn the_line_dialog_render_line_waits_for_another_render(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "dialog-render-wait");
+        let root = std::env::temp_dir().join(format!("bedub-dialog-render-wait-{}", now_millis()));
+        store_test_voice_model(&app, &root, cx);
+        let gate = Arc::new(Gate::default());
+        let _resume = ResumeOnDrop(Arc::clone(&gate));
+        gate.pause();
+        {
+            let gate = Arc::clone(&gate);
+            app.update(cx, move |app, _| {
+                app.synthesis = Synthesis::with_runner(
+                    PathBuf::from("synthesis"),
+                    Box::new(GatedEngine {
+                        gate,
+                        cause: "Synthesis failed: injected",
+                    }),
+                );
+            });
+        }
+        open_editor_with_script(
+            cx,
+            window,
+            &app,
+            &project,
+            &[downloaded_line("First"), downloaded_line("Second")],
+        );
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            app.update(cx, |app, cx| app.start_render_line(0, cx));
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| {
+            app.read(cx).synthesis.snapshots()[0].state == JobState::Running
+        })
+        .await;
+        open_line_dialog(cx, window, 1);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("line-dialog-render").label(),
+                Some("Wait for the render to finish"),
+                "another active render disables the dialog's Render line with the wait reason"
+            );
+            assert_eq!(window.find("line-dialog-render").disabled(), Some(true));
+            assert!(window.try_find("line-dialog-render-progress").is_none());
+            window.press("escape", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let result = app.update(cx, |app, cx| app.render_line_from_dialog(1, None, cx));
+        assert_eq!(
+            result,
+            Err("Wait for the render to finish".to_owned()),
+            "the model rule refuses a dialog render while another render is active"
+        );
+        gate.resume();
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| !app.read(cx).render_active())
+            .await;
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[gpui_kit::test]
+    fn the_line_dialog_player_shortcuts_keep_text_and_time_field_keys(cx: &mut TestAppContext) {
         let (window, app, dir, project) = open_rendered_project(
             cx,
-            "player-keys",
+            "player-keys-typing",
             &[downloaded_line("Hello")],
             &[test_long_wav(12)],
         );
         let path = dir.join(&project.id).join("audio").join("0001.wav");
         open_line_dialog(cx, window, 0);
         cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            assert!(drawn(window, "0:00 / 0:12"));
-            window.press("right", cx);
-            window.render_frame(cx);
-            assert!(
-                drawn(window, "0:00 / 0:12"),
-                "a focused text field keeps arrow keys"
-            );
-            window.click_at(
-                ElementId::Name("line-dialog-play-box".into()),
-                point(px(6.), px(6.)),
-                cx,
-            );
-            window.render_frame(cx);
-            window.press("right", cx);
-            window.render_frame(cx);
-            assert!(
-                drawn(window, "0:05 / 0:12"),
-                "Right seeks before Play from the focused player"
-            );
-            window.press("right", cx);
-            window.press("right", cx);
-            window.render_frame(cx);
-            assert!(drawn(window, "0:12 / 0:12"), "seeking clamps to the end");
-            window.press("left", cx);
-            window.render_frame(cx);
-            assert!(drawn(window, "0:07 / 0:12"), "Left seeks back 5 seconds");
-
             app.update(cx, |app, cx| {
                 app.line_player.update(cx, |player, _| {
                     player.test_seed(
@@ -9268,25 +9605,130 @@ mod tests {
                 });
             });
             window.render_frame(cx);
-            assert!(
-                drawn(window, "0:02 / 0:12"),
-                "the dialog follows the shared player"
-            );
-            let view = app
-                .read(cx)
-                .line_dialog
-                .clone()
-                .expect("the dialog is open");
-            window.focus(&view.read(cx).focus_handle(cx), cx);
+            assert!(drawn(window, "0:02 / 0:12"));
             window.press("space", cx);
             window.press("right", cx);
             window.render_frame(cx);
             assert!(
                 app.read(cx).line_player.read(cx).is_playing(),
-                "typing Space does not pause playback"
+                "typing Space in the Text field does not pause playback"
             );
-            assert!(drawn(window, "0:02 / 0:12"), "typing arrows does not seek");
+            assert!(
+                drawn(window, "0:02 / 0:12"),
+                "typing arrows in the Text field does not seek"
+            );
+            window.click("line-dialog-start-seconds", cx);
+            window.render_frame(cx);
+            window.press("space", cx);
+            window.press("right", cx);
+            window.render_frame(cx);
+            assert!(
+                app.read(cx).line_player.read(cx).is_playing(),
+                "the Start field keeps Space"
+            );
+            assert!(drawn(window, "0:02 / 0:12"), "the Start field keeps arrows");
+            window.click("line-dialog-end-seconds", cx);
+            window.render_frame(cx);
+            window.press("space", cx);
+            window.press("right", cx);
+            window.render_frame(cx);
+            assert!(
+                app.read(cx).line_player.read(cx).is_playing(),
+                "the End field keeps Space"
+            );
+            assert!(drawn(window, "0:02 / 0:12"), "the End field keeps arrows");
+            window.press("escape", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
 
+    #[gpui_kit::test]
+    fn the_line_dialog_player_shortcuts_seek_before_play_and_show_the_focused_waveform(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, _app, dir, _project) = open_rendered_project(
+            cx,
+            "player-keys-before",
+            &[downloaded_line("Hello")],
+            &[test_long_wav(12)],
+        );
+        open_line_dialog(cx, window, 0);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(drawn(window, "0:00 / 0:12"));
+            let waveform = window.find("line-dialog-play-waveform").bounds();
+            assert!(
+                window
+                    .try_find("line-dialog-play-waveform-progress")
+                    .is_none(),
+                "no played prefix shows at the start"
+            );
+            window.click_at(
+                ElementId::Name("line-dialog-play-box".into()),
+                point(px(6.), px(6.)),
+                cx,
+            );
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("line-dialog-play-box").focused(),
+                Some(true),
+                "the player panel takes keyboard focus"
+            );
+            window.press("right", cx);
+            window.render_frame(cx);
+            assert!(
+                drawn(window, "0:05 / 0:12"),
+                "Right seeks before Play from the focused player"
+            );
+            assert_eq!(
+                window.find("line-dialog-play-waveform-progress").bounds(),
+                waveform,
+                "the played prefix keeps the full waveform geometry"
+            );
+            window.press("right", cx);
+            window.press("right", cx);
+            window.render_frame(cx);
+            assert!(drawn(window, "0:12 / 0:12"), "seeking clamps to the end");
+            window.press("left", cx);
+            window.render_frame(cx);
+            assert!(drawn(window, "0:07 / 0:12"), "Left seeks back 5 seconds");
+            window.press("escape", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn the_line_dialog_player_shortcuts_toggle_and_seek_while_playing(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_rendered_project(
+            cx,
+            "player-keys-playing",
+            &[downloaded_line("Hello")],
+            &[test_long_wav(12)],
+        );
+        let path = dir.join(&project.id).join("audio").join("0001.wav");
+        open_line_dialog(cx, window, 0);
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                app.line_player.update(cx, |player, _| {
+                    player.test_seed(
+                        0,
+                        path.clone(),
+                        Duration::from_secs(12),
+                        true,
+                        Duration::from_secs(2),
+                    );
+                });
+            });
+            window.render_frame(cx);
+            assert!(drawn(window, "0:02 / 0:12"));
+            assert_eq!(
+                window.find("line-dialog-play").label(),
+                Some("Pause (Space)")
+            );
             window.click_at(
                 ElementId::Name("line-dialog-play-box".into()),
                 point(px(6.), px(6.)),
@@ -9305,6 +9747,68 @@ mod tests {
             assert!(
                 !app.read(cx).line_player.read(cx).is_playing(),
                 "Space toggles the focused player"
+            );
+            assert_eq!(
+                window.find("line-dialog-play").label(),
+                Some("Play (Space)")
+            );
+            window.press("right", cx);
+            window.render_frame(cx);
+            assert!(
+                !app.read(cx).line_player.read(cx).is_playing(),
+                "seeking while paused stays paused"
+            );
+            assert!(drawn(window, "0:12 / 0:12"));
+            window.press("escape", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn the_line_dialog_player_shortcuts_work_from_a_footer_button(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_rendered_project(
+            cx,
+            "player-keys-footer",
+            &[downloaded_line("Hello")],
+            &[test_long_wav(12)],
+        );
+        let path = dir.join(&project.id).join("audio").join("0001.wav");
+        open_line_dialog(cx, window, 0);
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                app.line_player.update(cx, |player, _| {
+                    player.test_seed(
+                        0,
+                        path.clone(),
+                        Duration::from_secs(12),
+                        true,
+                        Duration::from_secs(2),
+                    );
+                });
+            });
+            window.render_frame(cx);
+            let footer_focus = app
+                .read(cx)
+                .line_dialog
+                .as_ref()
+                .expect("the dialog is open")
+                .read(cx)
+                .footer_focus();
+            window.focus(&footer_focus, cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("line-dialog-update").focused(),
+                Some(true),
+                "the footer Save Changes button holds focus"
+            );
+            assert!(app.read(cx).line_player.read(cx).is_playing());
+            window.press("space", cx);
+            window.render_frame(cx);
+            assert!(
+                !app.read(cx).line_player.read(cx).is_playing(),
+                "Space works while a footer button has focus and audio is playing"
             );
             window.press("escape", cx);
             window.render_frame(cx);
@@ -10423,10 +10927,12 @@ mod tests {
                 .1
                 .clone()
         });
+        let mut mode_width = None;
         cx.update_window(window, |_, window, cx| {
             view.update(cx, |view, cx| view.set_text("", window, cx));
             window.focus(&view.read(cx).focus_handle(cx), cx);
             window.render_frame(cx);
+            mode_width = Some(window.find("test-voice-input-mode").bounds().size.width);
             window.click("test-voice-input-mode", cx);
         })
         .unwrap();
@@ -10443,6 +10949,11 @@ mod tests {
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
+            assert_eq!(
+                window.find("test-voice-input-mode").bounds().size.width,
+                mode_width.unwrap(),
+                "switching labels does not change the Test voice Input mode toggle's width"
+            );
             assert!(
                 view.read(cx).focus_handle(cx).is_focused(window),
                 "the click leaves the caret in the text field"
@@ -12041,14 +12552,16 @@ mod tests {
         let _ = fs::remove_dir_all(cleanup);
     }
 
-    #[gpui_kit::test]
-    async fn test_voice_player_shortcuts_seek_when_focused(cx: &mut TestAppContext) {
+    /// Opens the first Model's Test voice dialog and generates a one-second Take.
+    async fn open_test_voice_with_one_second_take(
+        cx: &mut TestAppContext,
+        label: &str,
+    ) -> (AnyWindowHandle, Entity<BedubApp>, PathBuf) {
         let (window, app, _engine) = open_bedub_with_engine(cx);
         open_settings_from_the_file_menu(cx, window, &app).await;
         select_settings_section(cx, window, SettingsSection::Models);
 
-        let root = std::env::temp_dir().join(format!("bedub-test-keys-{}", now_millis()));
-        let cleanup = root.clone();
+        let root = std::env::temp_dir().join(format!("bedub-test-keys-{label}-{}", now_millis()));
         store_test_voice_model(&app, &root, cx);
         let gate = Arc::new(Gate::default());
         app.update(cx, move |app, _| {
@@ -12068,14 +12581,18 @@ mod tests {
                 .is_some()
         })
         .await;
-
         cx.update_window(window, |_, window, cx| {
             window.click("test-voice-generate", cx);
         })
         .unwrap();
         cx.wait_for(window, UI_TIMEOUT, |window, _| drawn(window, "Done"))
             .await;
+        (window, app, root)
+    }
 
+    #[gpui_kit::test]
+    async fn test_voice_player_shortcuts_keep_text_field_keys(cx: &mut TestAppContext) {
+        let (window, app, root) = open_test_voice_with_one_second_take(cx, "typing").await;
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             assert!(drawn(window, "0:00 / 0:01"));
@@ -12089,10 +12606,30 @@ mod tests {
             window.focus(&view.read(cx).focus_handle(cx), cx);
             window.render_frame(cx);
             window.press("right", cx);
+            window.press("space", cx);
             window.render_frame(cx);
             assert!(
                 drawn(window, "0:00 / 0:01"),
-                "a focused text field keeps arrow keys"
+                "a focused text field keeps arrow and Space keys"
+            );
+            window.press("escape", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[gpui_kit::test]
+    async fn test_voice_player_shortcuts_seek_when_focused(cx: &mut TestAppContext) {
+        let (window, _app, root) = open_test_voice_with_one_second_take(cx, "seek").await;
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let waveform = window.find("test-voice-play-waveform").bounds();
+            assert!(
+                window
+                    .try_find("test-voice-play-waveform-progress")
+                    .is_none(),
+                "no played prefix shows at the start"
             );
             window.click_at(
                 ElementId::Name("test-voice-play-box".into()),
@@ -12100,19 +12637,111 @@ mod tests {
                 cx,
             );
             window.render_frame(cx);
+            assert_eq!(
+                window.find("test-voice-play-box").focused(),
+                Some(true),
+                "the Test voice player panel takes keyboard focus"
+            );
             window.press("right", cx);
             window.render_frame(cx);
             assert!(
                 drawn(window, "0:01 / 0:01"),
                 "Right seeks the focused Test voice player"
             );
+            assert_eq!(
+                window.find("test-voice-play-waveform-progress").bounds(),
+                waveform,
+                "the played prefix keeps the full waveform geometry"
+            );
             window.press("left", cx);
             window.render_frame(cx);
             assert!(drawn(window, "0:00 / 0:01"), "Left seeks back 5 seconds");
             window.press("escape", cx);
+            window.render_frame(cx);
         })
         .unwrap();
-        let _ = fs::remove_dir_all(cleanup);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[gpui_kit::test]
+    async fn test_voice_player_shortcuts_toggle_space_when_focused(cx: &mut TestAppContext) {
+        let (window, app, root) = open_test_voice_with_one_second_take(cx, "space").await;
+        cx.update_window(window, |_, window, cx| {
+            let view = app
+                .read(cx)
+                .test_voice
+                .as_ref()
+                .expect("the dialog is open")
+                .1
+                .clone();
+            view.update(cx, |view, _| {
+                view.test_seed_playing(Duration::from_secs(12), Duration::from_secs(3));
+            });
+            window.render_frame(cx);
+            assert!(drawn(window, "0:03 / 0:12"));
+            assert_eq!(
+                window.find("test-voice-play").label(),
+                Some("Pause (Space)")
+            );
+            window.click_at(
+                ElementId::Name("test-voice-play-box".into()),
+                point(px(6.), px(6.)),
+                cx,
+            );
+            window.render_frame(cx);
+            window.press("space", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("test-voice-play").label(),
+                Some("Play (Space)"),
+                "Space pauses the focused Test voice player"
+            );
+            window.press("escape", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[gpui_kit::test]
+    async fn test_voice_player_shortcuts_work_from_a_footer_button(cx: &mut TestAppContext) {
+        let (window, app, root) = open_test_voice_with_one_second_take(cx, "space-footer").await;
+        cx.update_window(window, |_, window, cx| {
+            let view = app
+                .read(cx)
+                .test_voice
+                .as_ref()
+                .expect("the dialog is open")
+                .1
+                .clone();
+            view.update(cx, |view, _| {
+                view.test_seed_playing(Duration::from_secs(12), Duration::from_secs(3));
+            });
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("test-voice-play").label(),
+                Some("Pause (Space)")
+            );
+            let footer_focus = view.read(cx).footer_focus();
+            window.focus(&footer_focus, cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("test-voice-open-file").focused(),
+                Some(true),
+                "the footer Open file button holds focus"
+            );
+            window.press("space", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("test-voice-play").label(),
+                Some("Play (Space)"),
+                "Space works while a footer button has focus and audio is playing"
+            );
+            window.press("escape", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let _ = fs::remove_dir_all(root);
     }
 
     #[gpui_kit::test]

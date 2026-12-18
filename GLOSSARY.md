@@ -49,9 +49,20 @@ for the next line pinned below it.
 _Avoid_: Text view, writer, transcript view, subtitle editor
 
 **Line dialog**:
-The modal opened by a Script line's Expand action or by double-clicking the line: it edits that line's text, times and
-Voice, renders and plays its audio and lists its details.
+The modal opened by a Script line's Expand action or by double-clicking the line: its standard scrollable dialog body
+holds an unlabeled, spaced vertical form for the line's text, times and Voice, the shared **Player** with a leading
+**Render line** control, and the line's details; its footer offers Cancel and **Save Changes**.
 _Avoid_: Expand dialog, details dialog, drawer, inspector
+
+**Save Changes**:
+The primary save action when editing an existing Script line in the Composer or Line dialog; the Composer's action for
+a new line reads Add line instead.
+_Avoid_: Update, Save, Apply, Submit
+
+**Script row control**:
+One of the 28px circular ghost icon controls at the right end of a Script line's meta row: Play/Stop, Render line and
+Expand. Its progress ring sits at the button edge and shows only while that control's playback or render is active.
+_Avoid_: Row button, toolbar icon, action button
 
 **Composer**:
 The Editor's single rounded box for writing the next Script line: the line's text at the top,
@@ -68,6 +79,18 @@ _Avoid_: Phonetic font, conversion, IME, Singlish input
 Whether a Sinhala text field transliterates typed Latin into Sinhala or inserts the Latin as
 typed. Each field shows a `සිං`/`EN` toggle, and both fields share one remembered Input mode.
 _Avoid_: Keyboard, layout, language
+
+**Player**:
+The shared audio panel used by Test voice and the Line dialog: a focusable muted panel with a visible focus ring, a
+curved 56-point waveform (a faint full curve under a foreground played prefix), a 28px circular Play/Pause button (and,
+in the Line dialog, a leading 28px Render line button), a seek slider and mono times. Dragging the seek slider pauses
+playback and releasing seeks, resuming only if playback was running.
+_Avoid_: Audio widget, transport control, waveform box
+
+**Player shortcut**:
+Unmodified Space toggles Play/Pause and unmodified Left/Right seek back or forward 5 seconds in a **Player** that is
+focused or playing; text fields keep their keys, and an inactive player ignores them.
+_Avoid_: Hotkey, keybinding, media key
 
 **Model**:
 A speech-synthesis model Bedub can run locally: one Voice, its ONNX network and its config, taken from the Model catalogue. Its identity is the assets repository the app downloads it from; the upstream Hugging Face repository is provenance. Downloading a Model stores its files on the user's machine.

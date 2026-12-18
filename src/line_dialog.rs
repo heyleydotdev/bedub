@@ -21,7 +21,7 @@ use crate::{
         voice_label, BedubApp, SubmitLine, BODY_WEIGHT, DIALOG_PADDING, SINHALA_FONT,
         VOICE_COLUMN_WIDTH,
     },
-    player::{player_box, player_key, LinePlayer, PlayerKey, PlayerView, SEEK_SECONDS},
+    player::{self, player_box, player_key, LinePlayer, PlayerView},
     script::{self, ScriptLine},
     time_input::{TimeEdited, TimeInput, TimeInputState},
 };
@@ -31,6 +31,11 @@ pub struct LineDialog {
     app: WeakEntity<BedubApp>,
     player: Entity<LinePlayer>,
     index: usize,
+    /// The draft when the dialog opened, so an untouched legacy line is not rewritten.
+    initial_text: String,
+    initial_start_ms: u64,
+    initial_end_ms: u64,
+    initial_voice: Option<String>,
     text: Entity<TextareaState>,
     typing: crate::transliterate::LatinTyping,
     start: Entity<TimeInputState>,
@@ -39,9 +44,11 @@ pub struct LineDialog {
     error: Option<String>,
     slider: Entity<SliderState>,
     /// The playhead a seek made before playback starts in this dialog sets.
-    pre_play: Duration,
+    pre_play_start: Duration,
     /// Keyboard focus for the player panel's Space and Left/Right shortcuts.
     player_focus: FocusHandle,
+    /// Focus for the footer's Save Changes button, so shortcuts work over it.
+    footer_focus: FocusHandle,
     /// Whether the shared player was last seen on this line, so its end resets the slider.
     was_active: bool,
     _subscriptions: Vec<Subscription>,
@@ -139,6 +146,10 @@ impl LineDialog {
             app,
             player,
             index,
+            initial_text: line.text.clone(),
+            initial_start_ms: start_ms,
+            initial_end_ms: end_ms,
+            initial_voice: line.voice.clone(),
             text,
             typing: crate::transliterate::LatinTyping::default(),
             start,
@@ -146,15 +157,40 @@ impl LineDialog {
             voice: line.voice.clone(),
             error: None,
             slider,
-            pre_play: Duration::ZERO,
+            pre_play_start: Duration::ZERO,
             player_focus: cx.focus_handle().tab_stop(true),
+            footer_focus: cx.focus_handle(),
             was_active: active_on_line,
             _subscriptions: subscriptions,
         }
     }
 
+    /// The app's facts for this dialog, with the draft Voice for its render action.
+    fn snapshot(&self, cx: &App) -> Option<crate::app::LineDialogSnapshot> {
+        let index = self.index;
+        let voice = self.voice.as_deref();
+        self.app
+            .read_with(cx, |app, _| app.line_dialog_snapshot(index, voice))
+            .ok()
+            .flatten()
+    }
+
+    /// Whether the user changed any field from the values the dialog opened with.
+    fn draft_edited(&self, cx: &App) -> bool {
+        self.text.read(cx).value().as_ref() != self.initial_text
+            || self.start.read(cx).ms() != self.initial_start_ms
+            || self.end.read(cx).ms() != self.initial_end_ms
+            || self.voice != self.initial_voice
+    }
+
     pub fn focus_handle(&self, cx: &App) -> FocusHandle {
         self.text.read(cx).focus_handle(cx)
+    }
+
+    /// The footer Save Changes button's focus handle, for the app's window tests.
+    #[cfg(test)]
+    pub fn footer_focus(&self) -> FocusHandle {
+        self.footer_focus.clone()
     }
 
     fn toggle_input_mode(&mut self, cx: &mut Context<Self>) {
@@ -180,12 +216,7 @@ impl LineDialog {
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let snapshot = self
-            .app
-            .read_with(cx, |app, _| app.line_dialog_snapshot(self.index))
-            .ok()
-            .flatten();
-        if snapshot.as_ref().is_some_and(|snapshot| snapshot.read_only) {
+        if self.snapshot(cx).is_some_and(|snapshot| snapshot.read_only) {
             return;
         }
         let start = self.start.read(cx).ms();
@@ -219,19 +250,23 @@ impl LineDialog {
         }
     }
 
-    /// Validates the draft, commits it when it changed, and renders this line
-    /// without closing the dialog.
+    /// Validates an edited draft and asks the app to render this line without
+    /// closing the dialog; no edits render the saved line again.
     fn render_line(&mut self, cx: &mut Context<Self>) {
-        let start = self.start.read(cx).ms();
-        let end = self.end.read(cx).ms();
-        let text = self.text.read(cx).value().to_string();
-        let line = match script::line_from_fields(start, end, &text, self.voice.clone()) {
-            Ok(line) => line,
-            Err(message) => {
-                self.error = Some(message);
-                cx.notify();
-                return;
+        let draft = if self.draft_edited(cx) {
+            let start = self.start.read(cx).ms();
+            let end = self.end.read(cx).ms();
+            let text = self.text.read(cx).value().to_string();
+            match script::line_from_fields(start, end, &text, self.voice.clone()) {
+                Ok(line) => Some(line),
+                Err(message) => {
+                    self.error = Some(message);
+                    cx.notify();
+                    return;
+                }
             }
+        } else {
+            None
         };
         let Some(app) = self.app.upgrade() else {
             self.error = Some("The app is no longer open.".to_owned());
@@ -239,17 +274,7 @@ impl LineDialog {
             return;
         };
         let index = self.index;
-        let result = app.update(cx, |app, cx| {
-            if app.render_active() {
-                return Err("Wait for the render to finish before editing.".to_owned());
-            }
-            let changed = app.saved_line(index).is_some_and(|old| *old != line);
-            if changed {
-                app.update_line_from_dialog(index, line, cx)?;
-            }
-            app.start_render_line(index, cx);
-            Ok(())
-        });
+        let result = app.update(cx, |app, cx| app.render_line_from_dialog(index, draft, cx));
         match result {
             Ok(()) => self.error = None,
             Err(cause) => self.error = Some(cause),
@@ -259,18 +284,13 @@ impl LineDialog {
 
     fn cancel_render(&mut self, cx: &mut Context<Self>) {
         if let Some(app) = self.app.upgrade() {
-            app.update(cx, |app, cx| app.cancel_render(cx));
+            app.update(cx, |app, cx| app.cancel_render_from_dialog(cx));
         }
         cx.notify();
     }
 
     fn seek_by(&mut self, seconds: f32, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(snapshot) = self
-            .app
-            .read_with(cx, |app, _| app.line_dialog_snapshot(self.index))
-            .ok()
-            .flatten()
-        else {
+        let Some(snapshot) = self.snapshot(cx) else {
             return;
         };
         if snapshot.pending {
@@ -286,11 +306,11 @@ impl LineDialog {
             self.player
                 .update(cx, |player, cx| player.seek_by(self.index, seconds, cx));
         } else {
-            self.pre_play = Duration::from_secs_f64(
-                (self.pre_play.as_secs_f64() + seconds as f64)
+            self.pre_play_start = Duration::from_secs_f64(
+                (self.pre_play_start.as_secs_f64() + seconds as f64)
                     .clamp(0., audio.duration.as_secs_f64()),
             );
-            let percent = self.pre_play.as_secs_f32() / audio.duration.as_secs_f32() * 100.0;
+            let percent = self.pre_play_start.as_secs_f32() / audio.duration.as_secs_f32() * 100.0;
             self.slider
                 .update(cx, |state, cx| state.set_value(percent, window, cx));
         }
@@ -303,12 +323,7 @@ impl LineDialog {
         let Some(key) = player_key(event) else {
             return;
         };
-        let Some(snapshot) = self
-            .app
-            .read_with(cx, |app, _| app.line_dialog_snapshot(self.index))
-            .ok()
-            .flatten()
-        else {
+        let Some(snapshot) = self.snapshot(cx) else {
             return;
         };
         if snapshot.pending || snapshot.audio.is_none() {
@@ -322,25 +337,18 @@ impl LineDialog {
             let player = self.player.read(cx);
             player.active_line() == Some(self.index) && player.is_playing()
         };
-        if typing || !(player_focused || playing) {
+        if !player::player_key_active(typing, player_focused, playing) {
             return;
         }
-        match key {
-            PlayerKey::Toggle => self.toggle_play(cx),
-            PlayerKey::Back => self.seek_by(-SEEK_SECONDS, window, cx),
-            PlayerKey::Forward => self.seek_by(SEEK_SECONDS, window, cx),
+        match player::player_key_seek(key) {
+            Some(seconds) => self.seek_by(seconds, window, cx),
+            None => self.toggle_play(cx),
         }
-        cx.stop_propagation();
-        window.prevent_default();
+        player::consume_player_key(window, cx);
     }
 
     fn toggle_play(&mut self, cx: &mut Context<Self>) {
-        let Some(snapshot) = self
-            .app
-            .read_with(cx, |app, _| app.line_dialog_snapshot(self.index))
-            .ok()
-            .flatten()
-        else {
+        let Some(snapshot) = self.snapshot(cx) else {
             return;
         };
         if snapshot.pending {
@@ -349,7 +357,7 @@ impl LineDialog {
         let Some(audio) = snapshot.audio else {
             return;
         };
-        let start = self.pre_play;
+        let start = self.pre_play_start;
         self.player.update(cx, |player, cx| {
             player.toggle_play_pause(self.index, audio.path, audio.duration, start, cx);
         });
@@ -390,14 +398,11 @@ impl LineDialog {
 
     fn set_pre_play(&mut self, fraction: f32, cx: &App) {
         let duration = self
-            .app
-            .read_with(cx, |app, _| app.line_dialog_snapshot(self.index))
-            .ok()
-            .flatten()
+            .snapshot(cx)
             .and_then(|snapshot| snapshot.audio)
             .map(|audio| audio.duration);
         if let Some(duration) = duration {
-            self.pre_play =
+            self.pre_play_start =
                 Duration::from_secs_f64(duration.as_secs_f64() * fraction.clamp(0., 1.) as f64);
         }
     }
@@ -418,7 +423,7 @@ impl LineDialog {
             });
         } else if self.was_active {
             self.was_active = false;
-            self.pre_play = Duration::ZERO;
+            self.pre_play_start = Duration::ZERO;
             self.slider
                 .update(cx, |state, cx| state.set_value(0.0, window, cx));
         }
@@ -548,12 +553,7 @@ impl LineDialog {
 
 impl Render for LineDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(snapshot) = self
-            .app
-            .read_with(cx, |app, _| app.line_dialog_snapshot(self.index))
-            .ok()
-            .flatten()
-        else {
+        let Some(snapshot) = self.snapshot(cx) else {
             return div().into_any_element();
         };
         let audio = snapshot.audio.as_ref();
@@ -566,7 +566,7 @@ impl Render for LineDialog {
         let position = if active_line {
             player.position()
         } else {
-            self.pre_play
+            self.pre_play_start
         };
         let error = player.error_for_line(self.index).map(str::to_owned);
         let play_view = cx.entity();
@@ -661,10 +661,8 @@ impl LineDialogActions {
 impl Render for LineDialogActions {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = self.view.read(cx);
-        let read_only = view
-            .app
-            .read_with(cx, |app, _| app.render_active())
-            .unwrap_or(true);
+        let read_only = view.snapshot(cx).is_none_or(|snapshot| snapshot.read_only);
+        let footer_focus = view.footer_focus.clone();
         let cancel_view = self.view.clone();
         let update_view = self.view.clone();
         let key_view = self.view.clone();
@@ -688,6 +686,7 @@ impl Render for LineDialogActions {
                     Button::new("line-dialog-update")
                         .primary()
                         .label("Save Changes")
+                        .track_focus(&footer_focus)
                         .disabled(read_only)
                         .on_click(move |_, window, cx| {
                             update_view.update(cx, |view, cx| view.submit(window, cx));
