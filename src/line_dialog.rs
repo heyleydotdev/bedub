@@ -60,6 +60,7 @@ pub struct LineDialog {
     initial_text: String,
     initial_start_ms: u64,
     initial_end_ms: u64,
+    initial_timed: bool,
     initial_voice: Option<String>,
     text: Entity<TextareaState>,
     text_height: f32,
@@ -96,6 +97,7 @@ impl LineDialog {
         let start = cx.new(|cx| TimeInputState::new(window, cx).with_drag_speed(drag_speed));
         let end = cx.new(|cx| TimeInputState::new(window, cx).with_drag_speed(drag_speed));
         let (start_ms, end_ms) = script::editable_times(line);
+        let initial_timed = script::timeframe(line).is_some();
         start.update(cx, |state, cx| state.set_ms(start_ms, cx));
         end.update(cx, |state, cx| state.set_ms(end_ms, cx));
         let text = cx.new(|cx| {
@@ -122,6 +124,9 @@ impl LineDialog {
             subscriptions.push(
                 cx.subscribe_in(field, window, |this, _, _: &TimeEdited, _, cx| {
                     this.error = None;
+                    if let Some(app) = this.app.upgrade() {
+                        app.update(cx, |_, cx| cx.notify());
+                    }
                     cx.notify();
                 }),
             );
@@ -179,6 +184,7 @@ impl LineDialog {
             initial_text: line.text.clone(),
             initial_start_ms: start_ms,
             initial_end_ms: end_ms,
+            initial_timed,
             initial_voice: line.voice.clone(),
             text,
             text_height: TEXT_MIN_HEIGHT,
@@ -216,15 +222,16 @@ impl LineDialog {
             || self.voice != self.initial_voice
     }
 
+    /// Whether this dialog edits Script line `index`.
+    pub(crate) fn edits_line(&self, index: usize) -> bool {
+        self.index == index
+    }
+
     /// The draft's Start-to-End span, when the line is timed or its times were edited.
-    fn draft_timeframe(
-        &self,
-        snapshot: &crate::app::LineDialogSnapshot,
-        cx: &App,
-    ) -> Option<Duration> {
+    pub(crate) fn draft_timeframe(&self, cx: &App) -> Option<Duration> {
         let start = self.start.read(cx).ms();
         let end = self.end.read(cx).ms();
-        if !snapshot.timed && start == self.initial_start_ms && end == self.initial_end_ms {
+        if !self.initial_timed && start == self.initial_start_ms && end == self.initial_end_ms {
             return None;
         }
         (end > start).then(|| Duration::from_millis(end - start))
@@ -235,7 +242,7 @@ impl LineDialog {
         let Some(audio) = snapshot.audio.as_ref() else {
             return Duration::ZERO;
         };
-        self.draft_timeframe(snapshot, cx)
+        self.draft_timeframe(cx)
             .map_or(audio.duration, |slot| audio.duration.min(slot))
     }
 
@@ -246,7 +253,7 @@ impl LineDialog {
         cx: &App,
     ) -> Option<(String, u64)> {
         let audio = snapshot.audio.as_ref()?;
-        let slot = self.draft_timeframe(snapshot, cx)?;
+        let slot = self.draft_timeframe(cx)?;
         if audio.duration <= slot {
             return None;
         }
@@ -303,7 +310,7 @@ impl LineDialog {
         self.typing.reset();
         self.player.update(cx, |player, cx| player.stop(cx));
         if let Some(app) = self.app.upgrade() {
-            app.update(cx, |app, _| app.clear_line_dialog());
+            app.update(cx, |app, cx| app.clear_line_dialog(cx));
         }
         cx.notify();
     }
@@ -748,7 +755,7 @@ impl Render for LineDialog {
 
         let read_only = snapshot.read_only;
         let overrun = self.overrun(&snapshot, cx).map(|(message, end_ms)| {
-            let alert = Alert::warning("line-dialog-overrun-alert", message);
+            let alert = Alert::warning("line-dialog-overrun-alert", message.clone());
             let alert = if read_only {
                 alert
             } else {
@@ -760,6 +767,7 @@ impl Render for LineDialog {
             div()
                 .id("line-dialog-overrun")
                 .test_support()
+                .aria_description(message)
                 .w_full()
                 .child(alert)
         });

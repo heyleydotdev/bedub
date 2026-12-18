@@ -46,7 +46,7 @@ the next line pinned below it.
   Render line is disabled with `No Voice` or `Voice not downloaded` as its tooltip when the
   line cannot render, and while another render is active. A failed attempt adds one
   clamped danger line under the row reading `Last render failed: <cause>`, with the full
-  cause in its tooltip and the Line dialog; the extra height is fixed, never measured.
+  cause in its tooltip; the extra height is fixed, never measured.
 - The composer has no surface of its own: `px_4 py_4` around one `muted` box with a 1px
   border and the kit radius. The box stacks a borderless, transparent three-row Text field in
   Noto Sans Sinhala over one row: the Start and End fields at their natural Geist Mono
@@ -58,6 +58,8 @@ the next line pinned below it.
   Dragging horizontally on a Start or End segment scrubs it at the **Time field drag speed**
   chosen in Settings > Editor (0.25×, 0.5×, 1×, 2×, 4×; default 1× moves the pressed
   segment one unit per pixel). The Line dialog's Start/End fields use the same speed.
+  The choice persists as `time_field_drag_speed`; older settings files default to 1× and
+  invalid or non-finite stored values snap to the nearest allowed stop.
 
 ## Rendering and rendered audio
 
@@ -92,10 +94,11 @@ the next line pinned below it.
   longer than its timeframe (`End − Start`) is an **overrun**: its **Expand** icon turns
   warning yellow and its tooltip and accessibility label name the overrun, and the Line
   dialog shows a warning alert beneath the Player naming the audio duration, timeframe and
-  target End; closing the warning sets the draft End to `Start + audio duration`. While the
+  target End; closing the warning sets the draft End to `Start + audio duration`. The
+  warning and yellow Expand clear as soon as the draft End fits, before saving. While the
   dialog is read-only the alert shows no close action and says playback and Export trim the
-  end to fit. Saving that End clears the alert
-  and yellow Expand without re-rendering. The full generated WAV stays on disk; row and Line
+  end to fit. Saving that End clears the alert and yellow Expand after save and Project
+  reopen without re-rendering. The full generated WAV stays on disk; row and Line
   dialog playback and Export stop at the timeframe, and the Line dialog player's times,
   slider and waveform reflect the trimmed length. Untimed lines have no warning or trim.
   Editing Start or End re-evaluates the overrun without re-rendering; the Line dialog

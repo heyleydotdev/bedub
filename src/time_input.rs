@@ -11,50 +11,20 @@ use gpui_kit::{
     MouseUpEvent, Render, RenderOnce, Role, SharedString, TestSupportExt as _, Window,
 };
 
-use crate::{app::STATUS_FONT, script};
+use crate::{app::STATUS_FONT, script, settings};
 
 /// The key context of a time field's own bindings.
 pub const CONTEXT: &str = "composer-time";
 
 const MAX_MS: u64 = 99 * 3_600_000 + 59 * 60_000 + 59_000 + 999;
 
-/// The Time field drag speed stops, as units moved per pixel of horizontal drag.
-pub const DRAG_SPEEDS: [f32; 5] = [0.25, 0.5, 1.0, 2.0, 4.0];
-
-/// The speed stop index for a stored multiplier, defaulting to 1x.
-pub fn drag_speed_stop(speed: f32) -> usize {
-    if !speed.is_finite() || speed <= 0.0 {
-        return 2;
-    }
-    let mut best = 0;
-    let mut best_distance = f32::INFINITY;
-    for (index, stop) in DRAG_SPEEDS.iter().enumerate() {
-        let distance = (speed - stop).abs();
-        if distance < best_distance {
-            best = index;
-            best_distance = distance;
-        }
-    }
-    best
-}
-
-/// The speed multiplier for a slider stop index.
-pub fn drag_speed_at(index: usize) -> f32 {
-    DRAG_SPEEDS[index.min(DRAG_SPEEDS.len() - 1)]
-}
-
-/// Snaps a loaded or chosen speed to a stop so dragging cannot stall or reverse.
-pub fn normalize_drag_speed(speed: f32) -> f32 {
-    drag_speed_at(drag_speed_stop(speed))
-}
-
 /// The speed shown beside the slider, numbers only.
 pub fn drag_speed_label(speed: f32) -> String {
-    format!("{}\u{00d7}", normalize_drag_speed(speed))
+    format!("{}\u{00d7}", settings::normalize_drag_speed(speed))
 }
 
 /// Whole segment units moved by a pointer drag of `pixels` at `speed`.
-fn scrub_delta(pixels: f32, speed: f32) -> i64 {
+pub(crate) fn scrub_delta(pixels: f32, speed: f32) -> i64 {
     (pixels * speed).trunc() as i64
 }
 
@@ -273,19 +243,19 @@ impl TimeInputState {
             focus_handle: cx.focus_handle().tab_stop(true),
             editor: Editor::new(),
             scrub: None,
-            drag_speed: 1.0,
+            drag_speed: settings::DEFAULT_DRAG_SPEED,
         }
     }
 
     /// Scale horizontal drags by `speed` units per pixel.
     pub fn with_drag_speed(mut self, speed: f32) -> Self {
-        self.drag_speed = normalize_drag_speed(speed);
+        self.drag_speed = settings::normalize_drag_speed(speed);
         self
     }
 
     /// Change how fast drags scrub without resetting the field's value.
     pub fn set_drag_speed(&mut self, speed: f32, cx: &mut Context<Self>) {
-        let speed = normalize_drag_speed(speed);
+        let speed = settings::normalize_drag_speed(speed);
         if self.drag_speed != speed {
             self.drag_speed = speed;
             cx.notify();
@@ -545,6 +515,7 @@ impl RenderOnce for TimeInput {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::normalize_drag_speed;
 
     fn at(ms: u64) -> Editor {
         let mut editor = Editor::new();
@@ -677,8 +648,16 @@ mod tests {
         assert_eq!(drag_speed_label(1.0), "1\u{00d7}");
         assert_eq!(drag_speed_label(2.0), "2\u{00d7}");
         assert_eq!(drag_speed_label(4.0), "4\u{00d7}");
-        assert_eq!(normalize_drag_speed(0.0), 1.0);
+        assert_eq!(drag_speed_label(0.0), "0.25\u{00d7}");
+        assert_eq!(drag_speed_label(f32::NAN), "1\u{00d7}");
+        assert_eq!(normalize_drag_speed(0.0), 0.25);
+        assert_eq!(normalize_drag_speed(-2.0), 0.25);
+        assert_eq!(normalize_drag_speed(f32::NEG_INFINITY), 0.25);
         assert_eq!(normalize_drag_speed(f32::NAN), 1.0);
+        assert_eq!(normalize_drag_speed(f32::INFINITY), 4.0);
+        assert_eq!(normalize_drag_speed(0.3), 0.25);
+        assert_eq!(normalize_drag_speed(0.4), 0.5);
         assert_eq!(normalize_drag_speed(3.0), 2.0);
+        assert_eq!(normalize_drag_speed(10.0), 4.0);
     }
 }

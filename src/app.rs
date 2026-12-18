@@ -128,6 +128,8 @@ const QUEUE_WIDTH: f32 = 340.;
 const REMOVING_LABEL: &str = "Removing…";
 /// The title bar's dropdown panels; the kit's default fits the short labels too tightly.
 const MENU_WIDTH: f32 = 200.;
+/// Width of the compact action menus (More actions, model actions, row and Render menus).
+const ACTION_MENU_WIDTH: f32 = 180.;
 /// The download status readout mixes numbers with labels, so its digits must be tabular;
 /// Geist Mono also keeps the player's times and cause boxes aligned. Loaded in `main.rs`.
 pub(crate) const STATUS_FONT: &str = "Geist Mono";
@@ -601,7 +603,6 @@ pub(crate) struct LineDialogSnapshot {
     pub audio: Option<LineAudio>,
     pub pending: bool,
     pub read_only: bool,
-    pub timed: bool,
     pub render_action: RenderLineAction,
 }
 
@@ -698,11 +699,6 @@ fn any_renderable_line(lines: &[ScriptLine], downloaded: &[&str]) -> bool {
 /// The rendered audio's playback and export length, cut to the line's timeframe.
 fn audio_in_timeframe(audio: &LineAudio, line: &ScriptLine) -> Duration {
     script::timeframe(line).map_or(audio.duration, |slot| audio.duration.min(slot))
-}
-
-/// Whether rendered audio is longer than the line's timeframe.
-fn audio_overruns_frame(audio: &LineAudio, line: &ScriptLine) -> bool {
-    script::timeframe(line).is_some_and(|slot| audio.duration > slot)
 }
 
 /// A Voice's label: its name, `(not downloaded)` when missing, or `None`.
@@ -963,6 +959,24 @@ impl MenuState {
     fn can_select_all(self) -> bool {
         self.text
             .is_some_and(|text| text.has_text && !text.all_selected)
+    }
+}
+
+/// The Editor header's Render availability, captured when its caret trigger is pressed.
+#[derive(Clone, Copy, Default)]
+struct RenderMenuState {
+    has_lines: bool,
+    has_renderable_line: bool,
+    has_missing: bool,
+}
+
+impl RenderMenuState {
+    fn can_force_rerender(self) -> bool {
+        self.has_lines && self.has_renderable_line
+    }
+
+    fn can_render(self) -> bool {
+        self.can_force_rerender() && self.has_missing
     }
 }
 
@@ -1238,6 +1252,8 @@ pub struct BedubApp {
     /// The field's text capabilities from the same press, so Edit availability
     /// and its action refer to the same field.
     menu_text: Option<TextFieldSnapshot>,
+    /// The Editor header's Render availability captured when its caret trigger is pressed.
+    render_menu: RenderMenuState,
     error: Option<String>,
     _search_sub: Subscription,
     _composer_subs: Vec<Subscription>,
@@ -1263,9 +1279,9 @@ impl BedubApp {
         let settings_drag_speed = cx.new(|_| {
             SliderState::new()
                 .min(0.0)
-                .max((time_input::DRAG_SPEEDS.len() - 1) as f32)
+                .max((settings::DRAG_SPEEDS.len() - 1) as f32)
                 .step(1.0)
-                .default_value(time_input::drag_speed_stop(drag_speed) as f32)
+                .default_value(settings::drag_speed_stop(drag_speed) as f32)
         });
         let settings_drag_speed_sub =
             cx.subscribe(&settings_drag_speed, |this, _, event: &SliderEvent, cx| {
@@ -1276,9 +1292,9 @@ impl BedubApp {
                 };
                 let index = value
                     .round()
-                    .clamp(0.0, (time_input::DRAG_SPEEDS.len() - 1) as f32)
+                    .clamp(0.0, (settings::DRAG_SPEEDS.len() - 1) as f32)
                     as usize;
-                this.set_time_field_drag_speed(time_input::drag_speed_at(index), cx);
+                this.set_time_field_drag_speed(settings::drag_speed_at(index), cx);
             });
         let start = cx.new(|cx| TimeInputState::new(window, cx).with_drag_speed(drag_speed));
         let end = cx.new(|cx| TimeInputState::new(window, cx).with_drag_speed(drag_speed));
@@ -1457,6 +1473,7 @@ impl BedubApp {
             editor_scroll: VirtualListScrollHandle::new(),
             menu_focus: None,
             menu_text: None,
+            render_menu: RenderMenuState::default(),
             error: None,
             _search_sub: search_sub,
             _composer_subs: composer_subs,
@@ -1511,7 +1528,7 @@ impl BedubApp {
 
     /// Changes how fast Start/End time segments scrub while dragging.
     fn set_time_field_drag_speed(&mut self, speed: f32, cx: &mut Context<Self>) {
-        let speed = time_input::normalize_drag_speed(speed);
+        let speed = settings::normalize_drag_speed(speed);
         if self.settings.time_field_drag_speed == speed {
             return;
         }
@@ -1538,6 +1555,33 @@ impl BedubApp {
         MenuState {
             has_project: self.open.is_some(),
             text: self.menu_text,
+        }
+    }
+
+    /// The Editor header's Render availability at this moment.
+    fn render_menu_state(&self) -> RenderMenuState {
+        let has_lines = self
+            .open
+            .as_ref()
+            .is_some_and(|project| !project.script.is_empty());
+        let downloaded = self.downloaded_voice_names();
+        let has_renderable_line = self
+            .open
+            .as_ref()
+            .is_some_and(|project| any_renderable_line(&project.script, &downloaded));
+        let has_missing = self.open.as_ref().is_some_and(|project| {
+            project.script.iter().enumerate().any(|(index, line)| {
+                line_target(line, &downloaded).is_ok()
+                    && self
+                        .rendered_lines
+                        .get(index)
+                        .is_none_or(|audio| audio.is_none())
+            })
+        });
+        RenderMenuState {
+            has_lines,
+            has_renderable_line,
+            has_missing,
         }
     }
 
@@ -3350,8 +3394,8 @@ impl BedubApp {
     }
 
     fn time_field_drag_speed_row(&self, cx: &mut Context<Self>) -> Field {
-        let active = time_input::drag_speed_stop(self.settings.time_field_drag_speed);
-        let labels = time_input::DRAG_SPEEDS
+        let active = settings::drag_speed_stop(self.settings.time_field_drag_speed);
+        let labels = settings::DRAG_SPEEDS
             .iter()
             .enumerate()
             .map(|(index, speed)| {
@@ -3667,7 +3711,7 @@ impl BedubApp {
             // The trigger is the last control on the bar, so the menu grows leftwards.
             .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
                 let open = app.clone();
-                menu.min_w(px(180.))
+                menu.min_w(px(ACTION_MENU_WIDTH))
                     .item(PopupMenuItem::new("Open folder").on_click(move |_, _, cx| {
                         open.update(cx, |this, _| this.open_log_folder());
                     }))
@@ -4017,15 +4061,13 @@ impl BedubApp {
                 .menu_accessibility_label("Model options")
                 .dropdown_menu(move |menu, _, _| {
                     let info_app = app.clone();
-                    let mut menu =
-                        menu.min_w(px(180.))
-                            .item(PopupMenuItem::new("Model Info").on_click(
-                                move |_, window, cx| {
-                                    info_app.update(cx, |this, cx| {
-                                        this.open_model_info_dialog(index, window, cx)
-                                    });
-                                },
-                            ));
+                    let mut menu = menu.min_w(px(ACTION_MENU_WIDTH)).item(
+                        PopupMenuItem::new("Model Info").on_click(move |_, window, cx| {
+                            info_app.update(cx, |this, cx| {
+                                this.open_model_info_dialog(index, window, cx)
+                            });
+                        }),
+                    );
 
                     if state == DownloadState::Downloaded {
                         let test_app = app.clone();
@@ -4245,8 +4287,9 @@ impl BedubApp {
         window.defer(cx, move |window, cx| window.focus(&focus, cx));
     }
 
-    pub(crate) fn clear_line_dialog(&mut self) {
+    pub(crate) fn clear_line_dialog(&mut self, cx: &mut Context<Self>) {
         self.line_dialog = None;
+        cx.notify();
     }
 
     /// Renders one line for the Line dialog, committing an edited draft first.
@@ -4296,12 +4339,21 @@ impl BedubApp {
         Ok(())
     }
 
-    /// Whether a Script line's rendered audio overruns its timeframe.
-    pub(crate) fn overrun_warning(&self, index: usize, line: &ScriptLine) -> bool {
-        self.rendered_lines
-            .get(index)
-            .and_then(Option::as_ref)
-            .is_some_and(|audio| audio_overruns_frame(audio, line))
+    /// Whether a Script line's rendered audio overruns its timeframe, including
+    /// an unsaved draft timeframe while its Line dialog is open.
+    pub(crate) fn overrun_warning(&self, index: usize, line: &ScriptLine, cx: &App) -> bool {
+        let Some(audio) = self.rendered_lines.get(index).and_then(Option::as_ref) else {
+            return false;
+        };
+        let draft = self.line_dialog.as_ref().and_then(|dialog| {
+            let dialog = dialog.read(cx);
+            dialog.edits_line(index).then(|| dialog.draft_timeframe(cx))
+        });
+        let timeframe = match draft {
+            Some(timeframe) => timeframe,
+            None => script::timeframe(line),
+        };
+        timeframe.is_some_and(|slot| audio.duration > slot)
     }
 
     /// The Line dialog's current audio, or `None` when the line is gone.
@@ -4312,13 +4364,12 @@ impl BedubApp {
         draft_voice: Option<&str>,
     ) -> Option<LineDialogSnapshot> {
         let project = self.open.as_ref()?;
-        let line = project.script.get(index)?;
+        project.script.get(index)?;
         let downloaded = self.downloaded_voice_names();
         Some(LineDialogSnapshot {
             audio: self.rendered_lines.get(index).and_then(Clone::clone),
             pending: self.line_pending(index),
             read_only: self.render_active(),
-            timed: script::timeframe(line).is_some(),
             render_action: self.render_line_action(index, draft_voice, &downloaded),
         })
     }
@@ -4333,54 +4384,50 @@ impl BedubApp {
                 .on_click(cx.listener(|this, _, _, cx| this.cancel_render(cx)))
                 .into_any_element();
         }
-        let total = self.open.as_ref().map_or(0, |project| project.script.len());
-        let downloaded = self.downloaded_voice_names();
-        let any_renderable = self
-            .open
-            .as_ref()
-            .is_some_and(|project| any_renderable_line(&project.script, &downloaded));
-        let has_missing = self.open.as_ref().is_some_and(|project| {
-            project.script.iter().enumerate().any(|(index, line)| {
-                line_target(line, &downloaded).is_ok()
-                    && self
-                        .rendered_lines
-                        .get(index)
-                        .is_none_or(|audio| audio.is_none())
-            })
-        });
-        let force_disabled = total == 0 || !any_renderable;
-        let render_disabled = force_disabled || !has_missing;
-        let tooltip = if total == 0 {
+        let state = self.render_menu_state();
+        let force_disabled = !state.can_force_rerender();
+        let render_disabled = !state.can_render();
+        let tooltip = if !state.has_lines {
             "Add a line to render"
-        } else if !any_renderable {
+        } else if !state.has_renderable_line {
             "No lines have a usable Voice"
-        } else if !has_missing {
+        } else if !state.has_missing {
             "All lines with a usable Voice are rendered"
         } else {
             "Render lines without audio"
         };
         let app = cx.entity();
-        DropdownButton::new("render-actions")
-            .disabled(force_disabled)
-            .menu_accessibility_label("Render options")
-            .button(
-                Button::new("render")
-                    .label("Render")
-                    .tooltip(tooltip)
-                    .accessibility_label("Render")
-                    .disabled(render_disabled)
-                    .on_click(cx.listener(|this, _, _, cx| this.start_render(false, cx))),
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, _, _| {
+                this.render_menu = this.render_menu_state();
+            }))
+            .child(
+                DropdownButton::new("render-actions")
+                    .disabled(force_disabled)
+                    .menu_accessibility_label("Render options")
+                    .button(
+                        Button::new("render")
+                            .label("Render")
+                            .tooltip(tooltip)
+                            .accessibility_label("Render")
+                            .disabled(render_disabled)
+                            .on_click(cx.listener(|this, _, _, cx| this.start_render(false, cx))),
+                    )
+                    .dropdown_menu(move |menu, _, cx| {
+                        let state = app.read_with(cx, |app, _| app.render_menu);
+                        let force_app = app.clone();
+                        menu.min_w(px(ACTION_MENU_WIDTH)).item(
+                            PopupMenuItem::new("Force re-render")
+                                .disabled(!state.can_force_rerender())
+                                .on_click(move |_, _, cx| {
+                                    force_app.update(cx, |this, cx| this.start_render(true, cx));
+                                }),
+                        )
+                    }),
             )
-            .dropdown_menu(move |menu, _, _| {
-                let force_app = app.clone();
-                menu.min_w(px(180.)).item(
-                    PopupMenuItem::new("Force re-render")
-                        .disabled(force_disabled)
-                        .on_click(move |_, _, cx| {
-                            force_app.update(cx, |this, cx| this.start_render(true, cx));
-                        }),
-                )
-            })
             .into_any_element()
     }
 
@@ -5072,7 +5119,7 @@ impl BedubApp {
         let tooltip_text = text.clone();
         let play = self.play_control(index, cx);
         let render = self.render_line_control(index, line, downloaded, cx);
-        let overrun = self.overrun_warning(index, line);
+        let overrun = self.overrun_warning(index, line, cx);
         let expand_tip = if overrun {
             "Expand \u{2014} audio is longer than its timeframe"
         } else {
@@ -5127,7 +5174,7 @@ impl BedubApp {
             .when(!selected, |this| this.hover(move |style| style.bg(hover)))
             .context_menu(move |menu, _, _| {
                 let app = menu_app.clone();
-                menu.min_w(px(180.)).item(
+                menu.min_w(px(ACTION_MENU_WIDTH)).item(
                     PopupMenuItem::new("Delete")
                         .danger()
                         .disabled(locked)
@@ -10789,6 +10836,19 @@ mod tests {
                 window.try_find("line-dialog-overrun-fit").is_none(),
                 "the alert uses its close action instead of a separate button"
             );
+            let alert_message = window
+                .find("line-dialog-overrun")
+                .description()
+                .unwrap_or_default()
+                .to_owned();
+            assert!(
+                alert_message.contains("Audio is 00:00:05.000 \u{2014} the line has 00:00:02.000."),
+                "the alert names the audio duration and timeframe: {alert_message}"
+            );
+            assert!(
+                alert_message.contains("Close this warning to set End to 00:00:05.000."),
+                "the alert names the target End and explains its close action: {alert_message}"
+            );
             assert!(
                 drawn(window, "0:00 / 0:02"),
                 "the player shows the timeframe"
@@ -10866,6 +10926,16 @@ mod tests {
                 window.try_find("line-dialog-overrun").is_none(),
                 "extending the draft End clears the alert before saving"
             );
+            assert_eq!(
+                window.find("script-line-0-expand").label(),
+                Some("Expand"),
+                "extending the draft End clears the yellow Expand before saving"
+            );
+            assert_eq!(
+                window.find("script-line-0-expand").description(),
+                Some("Expand"),
+                "the row's overrun accessibility label clears before saving"
+            );
             assert!(
                 drawn(window, "0:00 / 0:05"),
                 "the draft timeframe exposes the full audio"
@@ -10884,6 +10954,149 @@ mod tests {
                 .join("0001.wav")
                 .exists(),
             "a time-only edit keeps the WAV"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    async fn a_read_only_overrun_alert_has_no_close_action_and_explains_trimming(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, app, dir, _project) = open_rendered_project(
+            cx,
+            "line-overrun-read-only",
+            &[downloaded_line("Hello")],
+            &[test_long_wav(5)],
+        );
+        let root = std::env::temp_dir().join(format!("bedub-overrun-readonly-{}", now_millis()));
+        store_test_voice_model(&app, &root, cx);
+        let gate = Arc::new(Gate::default());
+        let _resume = ResumeOnDrop(Arc::clone(&gate));
+        gate.pause();
+        {
+            let gate = Arc::clone(&gate);
+            app.update(cx, move |app, _| {
+                app.synthesis = Synthesis::with_runner(
+                    PathBuf::from("synthesis"),
+                    Box::new(GatedEngine {
+                        gate,
+                        cause: "Synthesis failed: injected",
+                    }),
+                );
+            });
+        }
+        open_line_dialog(cx, window, 0);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("line-dialog-overrun").is_some());
+            window.click("line-dialog-render", cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| {
+            app.read(cx).synthesis.snapshots()[0].state == JobState::Running
+        })
+        .await;
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let alert_message = window
+                .find("line-dialog-overrun")
+                .description()
+                .unwrap_or_default()
+                .to_owned();
+            assert!(
+                alert_message.contains(
+                    "Audio is 00:00:05.000 \u{2014} the line has 00:00:02.000. Playback and Export trim the end to fit."
+                ),
+                "the read-only alert explains the trim: {alert_message}"
+            );
+            assert!(
+                !alert_message.contains("Close this warning"),
+                "the read-only alert offers no fit action: {alert_message}"
+            );
+            assert!(drawn(window, "0:00 / 0:02"));
+            let end_before = window.find("line-dialog-end").value().map(str::to_owned);
+            close_overrun_alert(window, cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find("line-dialog-overrun").is_some(),
+                "clicking where the close action would be leaves the read-only alert"
+            );
+            assert_eq!(
+                window.find("line-dialog-end").value().map(str::to_owned),
+                end_before,
+                "the read-only alert does not change the draft End"
+            );
+            assert_eq!(window.find("line-dialog-start").disabled(), Some(true));
+            assert_eq!(window.find("line-dialog-end").disabled(), Some(true));
+        })
+        .unwrap();
+
+        gate.resume();
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| !app.read(cx).render_active())
+            .await;
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Opens a dialog with motion enabled and asserts it is at rest on its first frame.
+    fn assert_opens_without_entrance_animation(
+        cx: &mut TestAppContext,
+        window: AnyWindowHandle,
+        open: impl FnOnce(&mut gpui_kit::Window, &mut gpui_kit::App),
+        surface: impl Fn(&mut gpui_kit::Window) -> gpui_kit::Bounds<gpui_kit::Pixels>,
+    ) {
+        cx.update(|cx| cx.set_reduce_motion(false));
+        let first = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                open(window, cx);
+                window.render_frame(cx);
+                surface(window)
+            })
+            .unwrap();
+        cx.executor().advance_clock(Duration::from_secs(1));
+        let settled = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                surface(window)
+            })
+            .unwrap();
+        assert_eq!(
+            first, settled,
+            "the dialog opens at its resting position without sliding in"
+        );
+        assert!(
+            first.top() > px(0.),
+            "the dialog is at its resting position, not the window top"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn the_line_dialog_opens_without_an_entrance_animation(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "dialog-entrance-line");
+        open_editor_with_script(cx, window, &app, &project, &[downloaded_line("One")]);
+        assert_opens_without_entrance_animation(
+            cx,
+            window,
+            |window, cx| window.click("script-line-0-expand", cx),
+            |window| window.find("line-dialog-body").bounds(),
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn alert_dialogs_open_without_an_entrance_animation(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "dialog-entrance-alert");
+        assert_opens_without_entrance_animation(
+            cx,
+            window,
+            |window, cx| {
+                app.update(cx, |app, cx| {
+                    app.open_delete_dialog(&project.id, window, cx);
+                });
+            },
+            |window| window.find("surface").bounds(),
         );
         let _ = fs::remove_dir_all(&dir);
     }

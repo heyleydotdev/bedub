@@ -150,13 +150,15 @@ _Avoid_: Slot, window, interval
 **Time field drag speed**:
 How far one pixel of horizontal drag moves the pressed Start or End time segment, as a
 multiplier chosen in Settings > Editor (0.25×, 0.5×, 1×, 2×, 4×; default 1× = one unit per
-pixel). It applies to the Composer and the Line dialog.
+pixel). It applies to the Composer and the Line dialog. Invalid or non-finite stored values
+snap to the nearest allowed stop, with NaN falling back to 1×.
 _Avoid_: Drag threshold, scrub speed, sensitivity
 
 **Overrun**:
 Rendered audio longer than its line's Timeframe. The Script line marks Expand as a warning
 and the Line dialog alerts to it with a warning whose close action fits the Timeframe to the
-audio. Playback and Export still trim the audio to the Timeframe.
+audio. Both the warning and yellow Expand clear as soon as the draft End fits, before
+saving. Playback and Export still trim the audio to the Timeframe.
 _Avoid_: Too long, overflow, clipping
 
 **Rendered**:

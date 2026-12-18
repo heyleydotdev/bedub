@@ -783,11 +783,11 @@ mod tests {
     fn clipping_peaks_keeps_the_opening_of_the_waveform() {
         let peaks = [0.1, 0.2, 0.3, 0.4];
         assert_eq!(
-            super::clip_peaks(&peaks, Duration::from_secs(4), Duration::from_secs(2)),
+            crate::player::clip_peaks(&peaks, Duration::from_secs(4), Duration::from_secs(2)),
             vec![0.1, 0.1, 0.2, 0.2]
         );
         assert_eq!(
-            super::clip_peaks(&peaks, Duration::from_secs(4), Duration::from_secs(4)),
+            crate::player::clip_peaks(&peaks, Duration::from_secs(4), Duration::from_secs(4)),
             peaks
         );
     }
