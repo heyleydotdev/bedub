@@ -3424,6 +3424,10 @@ impl BedubApp {
             };
             ticks = ticks.child(
                 div()
+                    .id(ElementId::Name(
+                        format!("settings-time-drag-speed-tick-{index}").into(),
+                    ))
+                    .test_support()
                     .absolute()
                     .left(relative(fraction))
                     .ml(-px(0.5))
@@ -7172,6 +7176,35 @@ mod tests {
                     <= 1.,
                 "the slider sits 24px after the label column, plus its 16px inset"
             );
+            assert!(
+                (slider.right().as_f32() - (card.right().as_f32() - 16. - 16.)).abs() <= 1.,
+                "the slider keeps the card padding and 16px inset on the right"
+            );
+            let mut tick_centers = Vec::new();
+            for index in 0..5 {
+                let tick = window
+                    .find(ElementId::Name(
+                        format!("settings-time-drag-speed-tick-{index}").into(),
+                    ))
+                    .bounds();
+                assert_eq!(
+                    (tick.size.width, tick.size.height),
+                    (px(1.), px(4.)),
+                    "tick {index} is 1x4px"
+                );
+                assert!(
+                    tick.top() >= slider.bottom() - px(1.),
+                    "tick {index} sits under the slider track"
+                );
+                let stop =
+                    slider.left().as_f32() + slider.size.width.as_f32() * index as f32 / 4.;
+                let center = tick.left().as_f32() + tick.size.width.as_f32() / 2.;
+                assert!(
+                    (center - stop).abs() <= 1.,
+                    "tick {index} sits at its slider stop"
+                );
+                tick_centers.push(center);
+            }
             for (index, label) in [
                 "0.25\u{00d7}",
                 "0.5\u{00d7}",
@@ -7188,6 +7221,14 @@ mod tests {
                 assert!(
                     (center - stop).abs() <= 1.,
                     "{label} is centered on its slider stop"
+                );
+                assert!(
+                    (center - tick_centers[index]).abs() <= 1.,
+                    "{label} is centered under its tick"
+                );
+                assert!(
+                    bounds.left() >= card.left() && bounds.right() <= card.right(),
+                    "{label} stays fully visible inside the card"
                 );
             }
             window.click_at(
