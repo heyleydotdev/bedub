@@ -449,7 +449,7 @@ impl LineDialog {
             .app
             .read_with(cx, |app, _| app.downloaded_voice_names())
             .unwrap_or_default();
-        let voice = voice_select_label(self.voice.as_deref(), &downloaded);
+        let voice = voice_select_label("line-dialog-voice-dot", self.voice.as_deref(), &downloaded);
         let start = self.start.read(cx).ms();
         let end = self.end.read(cx).ms();
         let message =

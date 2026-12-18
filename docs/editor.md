@@ -48,8 +48,8 @@ the next line pinned below it.
   border and the kit radius. The box stacks a borderless, transparent three-row Text field in
   Noto Sans Sinhala over one row: the Start and End fields at their natural Geist Mono
   width, the Voice selector (160px) in the same bordered field chrome with its Model dot
-  before the selected name, a compact `සිං`/`EN` toggle beside them, and a circular
-  up-arrow button on the end edge.
+  before the selected name and a menu that opens upward, a compact `සිං`/`EN` toggle beside
+  them, and a circular up-arrow button on the end edge.
   The button is disabled while the draft is empty or a render is active; its tooltip and
   accessibility label read Add line, or Save Changes while a line is loaded.
 

@@ -60,7 +60,7 @@ Bedub's dark desktop component library and style rules. Entry: rule, use, semant
 
 ### Dropdown and Menu
 
-- **Dropdown** — label+caret field; Voice opens upward. Use: Voice. Sem: button+menu; label.
+- **Dropdown** — label+caret field; Voice menu matches the selector width, opening upward in the Composer and downward below the selector in the Line dialog. Use: Voice. Sem: button+menu; label.
 - **More actions** — ghost ellipsis; More actions tooltip/label; TopRight; separator; danger item. Use: secondary actions. Sem: menu button.
 - **Title-bar menu** — File/Edit/Help; availability on press; unavailable visible+disabled. Use: app actions. Sem: menu; disabled.
 - **Context** — item actions; destructive last. Use: line/card menus. Sem: menu.
@@ -71,7 +71,7 @@ Bedub's dark desktop component library and style rules. Entry: rule, use, semant
 - **Form** — first field focused; Edit Project Name preselected; inline error; Cause box. Use: create/edit/export/line. Sem: dialog.
 - **Alert** — footer split equal; Cancel first focused; danger last. Use: delete/cancel/clear. Sem: alertdialog; safe focus.
 - **Footer/Busy** — secondary Footer band, actions only; owned work locks Escape/backdrop/X, Cancel stays, unlocks on confirm. Use: dialog actions; Export/save/delete. Sem: footer; busy.
-- **Line dialog** — `Line N of M`; standard scrollable dialog body (kit scrollbar when overflow, title/footer fixed); unlabeled vertical form spaced `gap_3` (Text, Start/End pair, Voice + input mode; read-only while render active), shared Player with leading 28px circular Render line control before 28px circular Play/Pause, labelled details rows; Cancel/Save Changes footer. Use: Expand or row double-click. Sem: dialog; form; editable fields disabled; player.
+- **Line dialog** — `Line N of M`; standard scrollable dialog body (kit scrollbar when overflow, title/footer fixed); unlabeled vertical form spaced `gap_3` (Text, Start/End pair in mono, Voice selector whose menu drops below at the selector's width + input mode; read-only while render active), shared Player with leading 28px circular Render line control before 28px circular Play/Pause, labelled details rows; Cancel/Save Changes footer. Use: Expand or row double-click. Sem: dialog; form; editable fields disabled; player.
 - **Export dialog** — export-only; rows Project/Lines/Rendered/Not rendered; rendered-share Progress; Export as; Close/Export footer. Use: Editor Export. Sem: dialog; form; busy.
 - **Cause box** — muted bordered; verbatim cause in STATUS_FONT. Use: failed download/Synthesis/line render attempt. Sem: error detail.
 
@@ -146,7 +146,7 @@ Bare names = cx.theme() tokens.
 - gpui-kit patterns + @gpui-kit skill; kit classes p_3/gap_4/rounded/text_sm; 4px spacing.
 - src/theme.rs: Theme::change(ThemeMode::Dark, None, cx); Theme::update(cx, apply); colors = *ThemeColor::dark(), font_size px(15.), focus_ring false; overrides in apply(), button_primary* explicit.
 - Fonts (src/main.rs): Geist[wght].ttf, GeistMono[wght].ttf, NotoSansSinhala[wdth,wght].ttf; font_family Geist; text_base 15, text_sm 13.125, text_xs Status; SCRIPT_ROW_FONT_SIZE 12; headings HEADING_WEIGHT 530, body BODY_WEIGHT 440, SINHALA_FONT, STATUS_FONT.
-- src/models.rs: CATALOGUE Model.color hex; model_color via try_parse_color; color_dot; voice_select_label/voice_menu_item show dots; model_badge row badge.
+- src/models.rs: CATALOGUE Model.color hex; src/app.rs: model_color via try_parse_color, color_dot, voice_select_label/voice_menu_item show dots, model_badge row badge.
 - src/assets.rs: icon_assets! layers Funnel, Download over default Assets; fallback kit bundle; named icons only; no SVGs. https://gpui-kit.com/docs/assets.md
 
 ### Button, Input and Menu
@@ -155,7 +155,7 @@ Bare names = cx.theme() tokens.
 - Segmented: ButtonGroup bg(muted) rounded(radius), buttons .ghost().selected(...); logs ButtonGroup::new("log-levels").multiple(true).w_full().bg(muted).
 - Input: .bg(muted), IconName::Search prefix; Search…/Search logs…. TimeInput (src/time_input.rs): h_8, px_2p5, text_sm, STATUS_FONT, input_background()/input, rounded(theme.radius), Role::TimeInput; keys Up/Down/Left/Right/Backspace/Delete/Enter (SubmitLine); max 99:59:59.999.
 - Textarea: Composer aria_label("Text"), appearance(false), bordered(false), SINHALA_FONT; state placeholder("Type the line"), rows(3), submit_on_enter(true); Test voice h(px(76.)), disabled(busy), SINHALA_FONT, bg(muted); Line dialog h(px(96.)), w_full, SINHALA_FONT, bg(muted), aria Text, no visible label.
-- Menus: Composer Voice Anchor::BottomLeft, VOICE_COLUMN_WIDTH 160.0; Line dialog Voice Anchor::TopLeft, menu min_w/max_w measured from the selector's prepaint width so the tray matches the input; closed Voice selectors use voice_select_label (Model dot + label), options voice_menu_item (dot + option, accessibility label); More actions IconName::Ellipsis, Anchor::TopRight, min_w 180, separator()/.danger(); Title-bar File/Edit/Help, MenuItem disabled(!state.can_*), MenuState on press, MENU_WIDTH 200.0, Undo/Redo shortcut note.
+- Menus: Composer Voice Anchor::BottomLeft, VOICE_COLUMN_WIDTH 160.0; Line dialog Voice Anchor::TopLeft, menu min_w/max_w measured from the selector's prepaint width so the menu matches the input; closed Voice selectors use voice_select_label (Model dot + label), options voice_menu_item (dot + option, accessibility label); More actions IconName::Ellipsis, Anchor::TopRight, min_w 180, separator()/.danger(); Title-bar File/Edit/Help, MenuItem disabled(!state.can_*), MenuState on press, MENU_WIDTH 200.0, Undo/Redo shortcut note.
 
 ### Frame
 
@@ -173,7 +173,7 @@ Bare names = cx.theme() tokens.
 
 - page_error: px_4 py_2 text_sm danger. Editor error includes page save error first, then row playback error when Line dialog closed.
 - editor_view: Page header (editor_detail identity detail), page_error, flex_1 editor-script (v_virtual_list with cached fixed row sizes, Scrollbar vertical), Composer.
-- Script line: w_full, h 44px (failure 64px), px_4 py_2, border_b_1 border, single line at 12px with natural-width STATUS_FONT Start/End (no fixed time width), natural arrow/dot, fixed SCRIPT_VOICE_WIDTH 72 slot (model_badge in Model-colour text / muted None / unknown label; not-downloaded badge dimmed 50% + tooltip), flexible Sinhala text truncate + tooltip, selected bg(accent), otherwise hover bg(muted), arrow cursor; single click loads Composer, double-click opens Line dialog; Delete danger disabled while rendering; Meta muted_foreground; text SINHALA_FONT truncate; meta right controls one 28px shared base size group: ghost circular icon buttons gap(px(2.)) with 14px glyphs; failure line w_full h 20px, 12px danger truncate + tooltip. Rows are w_full so the virtual list lays them across the viewport.
+- Script line: w_full, h 44px (failure 64px), px_4 py_2, border_b_1 border, single line at 12px with natural-width STATUS_FONT Start/End (no fixed time width), natural arrow/dot, fixed SCRIPT_VOICE_WIDTH 72 slot (model_badge in Model-colour text / muted None / unknown label; not-downloaded badge dimmed 50% + tooltip/aria description), flexible Sinhala text truncate + tooltip, selected bg(accent), otherwise hover bg(muted), arrow cursor; single click loads Composer, double-click opens Line dialog; Delete danger disabled while rendering; Meta muted_foreground; text SINHALA_FONT truncate; meta right controls one 28px shared base size group: ghost circular icon buttons gap(px(2.)) with 14px glyphs; failure line w_full h 20px, 12px danger truncate + tooltip. Rows are w_full so the virtual list lays them across the viewport.
 - Play/Stop row button: ghost circle Icon Play/Square 14; 24px button-edge Ring inset 2px, 2px stroke, color foreground/muted, shown only during active line playback (playing or paused from Line dialog; hidden idle/stopped/disabled); id script-line-N-play/progress; Play disabled until audio, Stop resets 0.
 - Render line row button: ghost circle 28px IconName::AudioLines; pending/cancel show the button-edge loading Ring (muted when waiting, foreground with Square 14 when cancelling); tooltip/aria reason or Cancel render line.
 - Expand row button: ghost circle 28px IconName::Maximize2; opens Line dialog without row edit; all row control clicks stop propagation.

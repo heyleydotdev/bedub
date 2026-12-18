@@ -725,8 +725,10 @@ pub(crate) fn model_color(model: &models::Model) -> Hsla {
 }
 
 /// A Model's identity dot in cards and Voice selectors.
-pub(crate) fn color_dot(color: Hsla, size: f32) -> AnyElement {
+pub(crate) fn color_dot(id: impl Into<ElementId>, color: Hsla, size: f32) -> AnyElement {
     div()
+        .id(id)
+        .test_support()
         .size(px(size))
         .flex_none()
         .rounded_full()
@@ -735,10 +737,14 @@ pub(crate) fn color_dot(color: Hsla, size: f32) -> AnyElement {
 }
 
 /// The closed Voice selector's content: a Model dot before the selected label.
-pub(crate) fn voice_select_label(voice: Option<&str>, downloaded: &[&str]) -> AnyElement {
+pub(crate) fn voice_select_label(
+    dot_id: &'static str,
+    voice: Option<&str>,
+    downloaded: &[&str],
+) -> AnyElement {
     let mut row = div().flex().items_center().gap_2().min_w(px(0.));
     if let Some(color) = voice.and_then(catalogue_model).map(model_color) {
-        row = row.child(color_dot(color, MODEL_DOT_SIZE));
+        row = row.child(color_dot(dot_id, color, MODEL_DOT_SIZE));
     }
     row.child(Label::new(voice_label(voice, downloaded)).truncate())
         .into_any_element()
@@ -747,10 +753,11 @@ pub(crate) fn voice_select_label(voice: Option<&str>, downloaded: &[&str]) -> An
 /// One downloaded-Voice option in a Voice selector menu, with its Model dot.
 pub(crate) fn voice_menu_item(voice: &'static str) -> PopupMenuItem {
     let color = catalogue_model(voice).map(model_color);
+    let dot_id = ElementId::Name(format!("voice-option-{voice}-dot").into());
     PopupMenuItem::element(move |_, _| {
         let mut row = div().flex().items_center().gap_2();
         if let Some(color) = color {
-            row = row.child(color_dot(color, MODEL_DOT_SIZE));
+            row = row.child(color_dot(dot_id.clone(), color, MODEL_DOT_SIZE));
         }
         row.child(Label::new(voice))
     })
@@ -758,9 +765,11 @@ pub(crate) fn voice_menu_item(voice: &'static str) -> PopupMenuItem {
 }
 
 /// The Model badge naming a Voice in a Script line row.
-fn model_badge(model: &models::Model, downloaded: bool) -> AnyElement {
+fn model_badge(id: impl Into<ElementId>, model: &models::Model, downloaded: bool) -> AnyElement {
     let color = model_color(model);
     div()
+        .id(id)
+        .test_support()
         .flex()
         .items_center()
         .h(px(SCRIPT_BADGE_HEIGHT))
@@ -3750,7 +3759,11 @@ impl BedubApp {
                                     .flex()
                                     .items_center()
                                     .gap_2()
-                                    .child(color_dot(model_color(model), MODEL_DOT_SIZE))
+                                    .child(color_dot(
+                                        ElementId::Name(format!("model-card-{index}-dot").into()),
+                                        model_color(model),
+                                        MODEL_DOT_SIZE,
+                                    ))
                                     .child(
                                         Label::new(model.voice.name)
                                             .text_base()
@@ -4549,9 +4562,11 @@ impl BedubApp {
                 .min_h(px(0.))
                 .child(list)
                 .child(
-                    Scrollbar::vertical(&self.editor_scroll)
-                        .id("editor-script-scrollbar")
-                        .viewport_from_layout(),
+                    div().absolute().inset_0().child(
+                        Scrollbar::vertical(&self.editor_scroll)
+                            .id("editor-script-scrollbar")
+                            .viewport_from_layout(),
+                    ),
                 )
                 .into_any_element()
         };
@@ -4591,7 +4606,11 @@ impl BedubApp {
     fn composer_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let locked = self.render_active();
         let downloaded = self.downloaded_voice_names();
-        let voice = voice_select_label(self.composer.voice.as_deref(), &downloaded);
+        let voice = voice_select_label(
+            "composer-voice-dot",
+            self.composer.voice.as_deref(),
+            &downloaded,
+        );
         let app = cx.entity();
         let danger = cx.theme().danger;
         let text = self.composer.text.read(cx);
@@ -4914,7 +4933,11 @@ impl BedubApp {
         let label = format!("Start {start}, End {end}, Voice {voice}, {}", line.text);
         let voice_content = match line.voice.as_deref() {
             Some(name) => match catalogue_model(name) {
-                Some(model) => model_badge(model, downloaded.contains(&name)),
+                Some(model) => model_badge(
+                    ElementId::Name(format!("script-line-{index}-badge").into()),
+                    model,
+                    downloaded.contains(&name),
+                ),
                 None => Label::new(voice_label(Some(name), downloaded))
                     .w_full()
                     .min_w(px(0.))
@@ -4942,8 +4965,9 @@ impl BedubApp {
             .min_w(px(0.))
             .child(voice_content);
         if let Some(tip) = voice_tooltip {
-            voice_cell =
-                voice_cell.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx));
+            voice_cell = voice_cell
+                .aria_description(tip.clone())
+                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx));
         }
         let text: SharedString = line.text.clone().into();
         let tooltip_text = text.clone();
@@ -5640,8 +5664,8 @@ mod tests {
     use gpui_kit::size;
     use gpui_kit::{
         test::{
-            ClickOptions, ElementSnapshot, TestAppContextExt as _, TestQueryExt as _,
-            TestWindowExt as _,
+            ClickOptions, ElementSnapshot, TestAppContextExt as _, TestEventExt as _,
+            TestQueryExt as _, TestWindowExt as _,
         },
         AnyWindowHandle, AppContext as _, ElementId, Entity, Focusable as _, MouseButton,
         NavigationDirection, ScrollDelta, TestAppContext, WindowOptions,
@@ -5687,6 +5711,16 @@ mod tests {
             .find(|snapshot| snapshot.text() == text)
             .unwrap_or_else(|| panic!("the frame paints {text:?}"))
             .bounds()
+    }
+
+    /// Asserts a registered Model dot is present at its 8px size.
+    fn assert_model_dot(window: &gpui_kit::Window, id: impl Into<ElementId>) {
+        let bounds = window.find(id).bounds();
+        assert_eq!(
+            (bounds.size.width, bounds.size.height),
+            (px(8.), px(8.)),
+            "a Model dot is an 8px circle"
+        );
     }
 
     /// The lowest edge of a named element, so a band can be placed below it.
@@ -6960,6 +6994,35 @@ mod tests {
             DownloadState::Downloading,
             "Resume acts from the Models section"
         );
+    }
+
+    #[gpui_kit::test]
+    async fn model_cards_show_the_model_identity_dots(cx: &mut TestAppContext) {
+        let (window, app) = open_bedub(cx);
+        open_settings_from_the_file_menu(cx, window, &app).await;
+        select_settings_section(cx, window, SettingsSection::Models);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            for (index, model) in models::CATALOGUE.iter().enumerate() {
+                let dot = window.find(format!("model-card-{index}-dot")).bounds();
+                assert_eq!(
+                    (dot.size.width, dot.size.height),
+                    (px(8.), px(8.)),
+                    "{} card shows an 8px Model dot",
+                    model.voice.name
+                );
+                let name = text_bounds(window, model.voice.name);
+                assert!(
+                    dot.right() <= name.left() && name.left() - dot.right() <= px(12.),
+                    "the Model dot sits immediately before {}: {:?} vs {:?}",
+                    model.voice.name,
+                    dot,
+                    name
+                );
+            }
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]
@@ -8702,7 +8765,12 @@ mod tests {
             assert_eq!(
                 window.find("line-dialog-start").disabled(),
                 Some(true),
-                "the read-only Line dialog reports its time field disabled"
+                "the read-only Line dialog reports its Start field disabled"
+            );
+            assert_eq!(
+                window.find("line-dialog-end").disabled(),
+                Some(true),
+                "the read-only Line dialog reports its End field disabled"
             );
             window.press("escape", cx);
             window.render_frame(cx);
@@ -9131,6 +9199,16 @@ mod tests {
                 (px(28.), px(28.)),
                 "Play/Pause is a 28px circular control"
             );
+            let start_bounds = window.find("line-dialog-start").bounds();
+            let end_bounds = window.find("line-dialog-end").bounds();
+            assert!(
+                start_bounds.right() <= end_bounds.left(),
+                "Start and End sit side by side"
+            );
+            assert!(
+                (start_bounds.top() - end_bounds.top()).abs() <= px(0.5),
+                "Start and End share a row"
+            );
             let mode_width = window.find("line-dialog-input-mode").bounds().size.width;
             let voice_width = window.find("line-dialog-voice").bounds().size.width;
             let selector = window.find("line-dialog-voice").bounds();
@@ -9178,6 +9256,84 @@ mod tests {
                 app.read(cx).line_dialog.is_none(),
                 "Escape closes the Line dialog"
             );
+        })
+        .unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[gpui_kit::test]
+    async fn the_line_dialog_voice_menu_keeps_matching_width_across_rerenders(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "line-dialog-menu-width");
+        let root = std::env::temp_dir().join(format!("bedub-dialog-width-{}", now_millis()));
+        store_test_voice_model(&app, &root, cx);
+        open_editor_with_script(cx, window, &app, &project, &[downloaded_line("Hello")]);
+        open_line_dialog(cx, window, 0);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("line-dialog-voice", cx);
+            window.render_frame(cx);
+            let selector = window.find("line-dialog-voice").bounds();
+            let menu = window.find("popup-menu").bounds();
+            assert!(
+                (menu.size.width - selector.size.width).abs() <= px(0.5),
+                "the Voice menu matches the selector's width"
+            );
+            assert!(menu.top() >= selector.bottom());
+        })
+        .unwrap();
+        dismiss_menu(cx, window).await;
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.hover("line-dialog-voice", cx);
+            window.render_frame(cx);
+            let selector = window.find("line-dialog-voice").bounds();
+            window.click("line-dialog-voice", cx);
+            window.render_frame(cx);
+            let menu = window.find("popup-menu").bounds();
+            assert!(
+                (menu.size.width - selector.size.width).abs() <= px(0.5),
+                "the Voice menu still matches the selector after a hover re-render"
+            );
+            assert!(
+                menu.top() >= selector.bottom(),
+                "the hovered Voice menu still opens below the selector"
+            );
+        })
+        .unwrap();
+        dismiss_menu(cx, window).await;
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let before = window.find("line-dialog-voice").bounds().size.width;
+            window.click("line-dialog-input-mode", cx);
+            window.render_frame(cx);
+            let selector = window.find("line-dialog-voice").bounds();
+            assert_eq!(
+                selector.size.width, before,
+                "the Voice selector does not shift with the Input mode label"
+            );
+            window.click("line-dialog-voice", cx);
+            window.render_frame(cx);
+            let menu = window.find("popup-menu").bounds();
+            assert!(
+                (menu.size.width - selector.size.width).abs() <= px(0.5),
+                "the Voice menu still matches the selector after the Input mode label changes"
+            );
+            assert!(
+                menu.top() >= selector.bottom(),
+                "the Voice menu stays below the selector after the Input mode label changes"
+            );
+        })
+        .unwrap();
+        dismiss_menu(cx, window).await;
+        cx.update_window(window, |_, window, cx| {
+            window.press("escape", cx);
+            window.render_frame(cx);
         })
         .unwrap();
         let _ = fs::remove_dir_all(&dir);
@@ -9484,6 +9640,11 @@ mod tests {
                 Some(true),
                 "the dialog form is read-only while rendering"
             );
+            assert_eq!(
+                window.find("line-dialog-end").disabled(),
+                Some(true),
+                "the dialog's End field is read-only while rendering"
+            );
             window.click("line-dialog-render", cx);
             window.render_frame(cx);
             assert!(
@@ -9632,6 +9793,208 @@ mod tests {
             Some(models::CATALOGUE[0].voice.name),
             "rendering from the dialog commits the draft Voice"
         );
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[gpui_kit::test]
+    async fn line_dialog_voice_selectors_and_menus_show_model_dots(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "line-dialog-voice-dots");
+        let root = std::env::temp_dir().join(format!("bedub-dialog-dots-{}", now_millis()));
+        store_test_voice_model(&app, &root, cx);
+        downloads::store_complete_model(&root, &models::CATALOGUE[1]);
+        let downloads_root = root.clone();
+        app.update(cx, move |app, _| {
+            app.downloads = Downloads::at(downloads_root, "http://127.0.0.1:1");
+        });
+        let lines = [
+            ScriptLine {
+                text: "Downloaded".to_owned(),
+                start_ms: Some(0),
+                end_ms: Some(1_000),
+                voice: Some("Sanjaya".to_owned()),
+            },
+            ScriptLine {
+                text: "Not downloaded".to_owned(),
+                start_ms: Some(0),
+                end_ms: Some(1_000),
+                voice: Some("Nipunika".to_owned()),
+            },
+            ScriptLine {
+                text: "Unknown".to_owned(),
+                start_ms: Some(0),
+                end_ms: Some(1_000),
+                voice: Some("Ghost".to_owned()),
+            },
+            ScriptLine {
+                text: "Missing".to_owned(),
+                start_ms: Some(0),
+                end_ms: Some(1_000),
+                voice: None,
+            },
+        ];
+        open_editor_with_script(cx, window, &app, &project, &lines);
+
+        open_line_dialog(cx, window, 0);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_model_dot(window, "line-dialog-voice-dot");
+            window.click("line-dialog-voice", cx);
+            window.render_frame(cx);
+            {
+                let menu = window.within("popup-menu");
+                for model in &models::CATALOGUE[..2] {
+                    assert_eq!(
+                        menu.find_by_label(model.voice.name).label(),
+                        Some(model.voice.name),
+                        "each Voice menu option keeps its accessible name"
+                    );
+                    let dot = menu
+                        .find(format!("voice-option-{}-dot", model.voice.name))
+                        .bounds();
+                    assert_eq!(
+                        (dot.size.width, dot.size.height),
+                        (px(8.), px(8.)),
+                        "{} Voice menu option shows an 8px Model dot",
+                        model.voice.name
+                    );
+                }
+            }
+            window.press("escape", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            window.try_find("popup-menu").is_none()
+        })
+        .await;
+        cx.update_window(window, |_, window, cx| {
+            window.press("escape", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            window.try_find("line-dialog-body").is_none()
+        })
+        .await;
+
+        open_line_dialog(cx, window, 1);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_model_dot(window, "line-dialog-voice-dot");
+            assert!(
+                drawn_under(window, "line-dialog-editor", "Nipunika (not downloaded)"),
+                "a known undownloaded Model keeps its closed-selector dot and label"
+            );
+            window.press("escape", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            window.try_find("line-dialog-body").is_none()
+        })
+        .await;
+
+        open_line_dialog(cx, window, 2);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("line-dialog-voice-dot").is_none(),
+                "an unknown Voice renders without a dot"
+            );
+            assert!(drawn_under(
+                window,
+                "line-dialog-editor",
+                "Ghost (not downloaded)"
+            ));
+            window.press("escape", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            window.try_find("line-dialog-body").is_none()
+        })
+        .await;
+
+        open_line_dialog(cx, window, 3);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("line-dialog-voice-dot").is_none(),
+                "None renders without a dot"
+            );
+            assert!(drawn_under(window, "line-dialog-editor", "None"));
+            window.press("escape", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[gpui_kit::test]
+    async fn choosing_a_line_dialog_voice_updates_the_draft_and_clears_the_error(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "line-dialog-voice-draft");
+        let root = std::env::temp_dir().join(format!("bedub-dialog-draft-{}", now_millis()));
+        store_test_voice_model(&app, &root, cx);
+        open_editor_with_script(
+            cx,
+            window,
+            &app,
+            &project,
+            &[ScriptLine {
+                text: String::new(),
+                start_ms: Some(0),
+                end_ms: Some(2_000),
+                voice: None,
+            }],
+        );
+        open_line_dialog(cx, window, 0);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("line-dialog-render").label(), Some("No Voice"));
+            assert_eq!(window.find("line-dialog-render").disabled(), Some(true));
+            window.click("line-dialog-update", cx);
+            window.render_frame(cx);
+            assert!(drawn(window, "Type the line's text."));
+            window.click("line-dialog-voice", cx);
+            window.render_frame(cx);
+            {
+                let menu = window.within("popup-menu");
+                assert_eq!(menu.find_by_label("Sanjaya").label(), Some("Sanjaya"));
+                assert_model_dot(&window, "voice-option-Sanjaya-dot");
+            }
+            window.within("popup-menu").click(0usize, cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            window.try_find("popup-menu").is_none()
+        })
+        .await;
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                !drawn(window, "Type the line's text."),
+                "choosing a Voice clears the inline error"
+            );
+            assert!(app.read(cx).line_dialog.is_some());
+            assert!(
+                drawn_under(window, "line-dialog-editor", "Sanjaya"),
+                "the closed selector shows the new draft Voice"
+            );
+            assert_model_dot(window, "line-dialog-voice-dot");
+            assert_eq!(
+                window.find("line-dialog-render").label(),
+                Some("Render line"),
+                "Render line follows the draft Voice"
+            );
+            assert_ne!(window.find("line-dialog-render").disabled(), Some(true));
+            window.press("escape", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&root);
     }
@@ -10376,8 +10739,176 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn script_rows_show_each_voice_badge_state(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "script-row-badges");
+        let root = std::env::temp_dir().join(format!("bedub-row-badges-{}", now_millis()));
+        store_test_voice_model(&app, &root, cx);
+        let lines = [
+            ScriptLine {
+                text: "Downloaded".to_owned(),
+                start_ms: Some(0),
+                end_ms: Some(2_000),
+                voice: Some("Sanjaya".to_owned()),
+            },
+            ScriptLine {
+                text: "Missing".to_owned(),
+                start_ms: Some(0),
+                end_ms: Some(2_000),
+                voice: Some("Roshan".to_owned()),
+            },
+            ScriptLine {
+                text: "Unknown".to_owned(),
+                start_ms: Some(0),
+                end_ms: Some(2_000),
+                voice: Some("Ghost".to_owned()),
+            },
+            ScriptLine {
+                text: "No Voice".to_owned(),
+                start_ms: Some(0),
+                end_ms: Some(2_000),
+                voice: None,
+            },
+        ];
+        open_editor_with_script(cx, window, &app, &project, &lines);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let badge = window.find("script-line-0-badge").bounds();
+            assert_eq!(
+                badge.size.height,
+                px(20.),
+                "a downloaded Model shows its compact 20px badge"
+            );
+            assert!(badge.size.width <= px(SCRIPT_VOICE_WIDTH));
+            let row = window.find("script-line-0").label().unwrap().to_owned();
+            assert!(
+                row.contains("Voice Sanjaya, "),
+                "the row accessible label names the downloaded Voice: {row}"
+            );
+            assert!(drawn_under(window, "script-line-0-voice", "Sanjaya"));
+            assert_eq!(
+                window.find("script-line-0-voice").description(),
+                None,
+                "a downloaded badge has no not-downloaded tooltip"
+            );
+
+            let missing = window.find("script-line-1-badge").bounds();
+            assert_eq!(
+                missing.size.height,
+                px(20.),
+                "a known undownloaded Model keeps the same badge"
+            );
+            assert!(missing.size.width <= px(SCRIPT_VOICE_WIDTH));
+            let row = window.find("script-line-1").label().unwrap().to_owned();
+            assert!(
+                row.contains("Voice Roshan (not downloaded), "),
+                "the row accessible label keeps the not-downloaded wording: {row}"
+            );
+            assert_eq!(
+                window.find("script-line-1-voice").description(),
+                Some("Roshan (not downloaded)"),
+                "the badge tooltip explains the missing download"
+            );
+            assert!(drawn_under(window, "script-line-1-voice", "Roshan"));
+
+            assert!(window.try_find("script-line-2-badge").is_none());
+            let row = window.find("script-line-2").label().unwrap().to_owned();
+            assert!(
+                row.contains("Voice Ghost (not downloaded), "),
+                "an unknown Voice stays in the accessible label: {row}"
+            );
+            assert!(drawn_under(
+                window,
+                "script-line-2-voice",
+                "Ghost (not downloaded)"
+            ));
+
+            assert!(window.try_find("script-line-3-badge").is_none());
+            let row = window.find("script-line-3").label().unwrap().to_owned();
+            assert!(
+                row.contains("Voice None, "),
+                "a missing Voice is named None in the accessible label: {row}"
+            );
+            assert!(drawn_under(window, "script-line-3-voice", "None"));
+        })
+        .unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[gpui_kit::test]
+    fn reopening_a_script_keeps_failed_rows_aligned_and_clearing_collapses_them(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "failed-row-reopen");
+        let lines = forty_line_script()[..3].to_vec();
+        app.update(cx, |app, _| {
+            app.store.save_script(&project.id, &lines).unwrap();
+        });
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        app.update(cx, |app, cx| {
+            app.set_line_failure(1, Some("boom".to_owned()));
+            cx.notify();
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let cached = app.read(cx).script_row_sizes.clone();
+            assert_eq!(cached.len(), 3);
+            assert_eq!(cached[0].height, px(SCRIPT_ROW_HEIGHT));
+            assert_eq!(cached[1].height, px(SCRIPT_ROW_FAILED_HEIGHT));
+            assert_eq!(cached[2].height, px(SCRIPT_ROW_HEIGHT));
+
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+            window.render_frame(cx);
+            let cached = app.read(cx).script_row_sizes.clone();
+            assert_eq!(
+                cached[1].height,
+                px(SCRIPT_ROW_FAILED_HEIGHT),
+                "reopening rebuilds the cached failed height"
+            );
+            let failed = window.find("script-line-1").bounds();
+            let next = window.find("script-line-2").bounds();
+            assert_eq!(failed.size.height, px(SCRIPT_ROW_FAILED_HEIGHT));
+            assert!(
+                (next.top() - failed.bottom()).abs() <= px(0.5),
+                "the taller failed row stays aligned with its neighbours"
+            );
+            assert!(drawn(window, "Last render failed: boom"));
+
+            app.update(cx, |app, cx| {
+                app.set_line_failure(1, None);
+                cx.notify();
+            });
+            window.render_frame(cx);
+            let cached = app.read(cx).script_row_sizes.clone();
+            assert_eq!(cached[1].height, px(SCRIPT_ROW_HEIGHT));
+            let cleared = window.find("script-line-1").bounds();
+            let next = window.find("script-line-2").bounds();
+            assert_eq!(cleared.size.height, px(SCRIPT_ROW_HEIGHT));
+            assert!(
+                (next.top() - cleared.bottom()).abs() <= px(0.5),
+                "clearing the failure collapses and realigns the row"
+            );
+            assert!(!drawn(window, "Last render failed: boom"));
+        })
+        .unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
     fn script_list_renders_only_its_visible_rows(cx: &mut TestAppContext) {
         let (window, app, dir, project) = open_bedub_with_project(cx, "virtual-script");
+        cx.update(|cx| {
+            gpui_kit::component::theme::Theme::set_scrollbar_mode(
+                gpui_kit::component::scroll::ScrollbarMode::Always,
+                cx,
+            );
+        });
         app.update(cx, |app, _| {
             app.store
                 .save_script(&project.id, &forty_line_script())
@@ -10387,6 +10918,14 @@ mod tests {
             app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
             window.render_frame(cx);
             window.render_frame(cx);
+            let cached = app.read(cx).script_row_sizes.clone();
+            assert_eq!(cached.len(), 40);
+            assert!(
+                cached
+                    .iter()
+                    .all(|size| size.height == px(SCRIPT_ROW_HEIGHT)),
+                "opening a Script rebuilds fixed 44px row heights"
+            );
             assert!(window.try_find("script-line-0").is_some());
             assert!(
                 window.try_find("script-line-39").is_none(),
@@ -10402,6 +10941,29 @@ mod tests {
             assert!(
                 window.try_find("script-line-0").is_none(),
                 "rows scrolled out of view leave the element tree"
+            );
+
+            let bottom = app.read(cx).editor_scroll.offset();
+            let header_bottom = bottom_of(window, "editor-header");
+            let composer_top = top_of(window, "editor-composer");
+            let track = point(
+                px(window.viewport_size().width.as_f32() - 8.),
+                px(header_bottom + (composer_top - header_bottom) * 0.25),
+            );
+            window.pointer_move(track, None, cx);
+            window.pointer_down(track, MouseButton::Left, cx);
+            window.pointer_up(track, MouseButton::Left, cx);
+            window.render_frame(cx);
+            let jumped = app.read(cx).editor_scroll.offset();
+            assert!(
+                jumped.y > bottom.y,
+                "clicking the vertical scrollbar track moves the list: {:?} -> {:?}",
+                bottom,
+                jumped
+            );
+            assert!(
+                app.read(cx).composer.editing.is_none(),
+                "the scrollbar consumes its track click"
             );
         })
         .unwrap();
@@ -11001,6 +11563,79 @@ mod tests {
         .unwrap();
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn composer_voice_selector_and_menu_show_model_dots(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "composer-voice-dots");
+        let root = std::env::temp_dir().join(format!("bedub-composer-dots-{}", now_millis()));
+        store_test_voice_model(&app, &root, cx);
+        downloads::store_complete_model(&root, &models::CATALOGUE[1]);
+        let downloads_root = root.clone();
+        app.update(cx, move |app, _| {
+            app.downloads = Downloads::at(downloads_root, "http://127.0.0.1:1");
+        });
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+            window.render_frame(cx);
+            assert_model_dot(window, "composer-voice-dot");
+            let dot = window.find("composer-voice-dot").bounds();
+            let name = text_bounds(window, models::CATALOGUE[0].voice.name);
+            assert!(
+                dot.right() <= name.left(),
+                "the dot sits before the selected Voice name"
+            );
+            window.click("composer-voice", cx);
+            window.render_frame(cx);
+            {
+                let menu = window.within("popup-menu");
+                for model in &models::CATALOGUE[..2] {
+                    assert_eq!(
+                        menu.find_by_label(model.voice.name).label(),
+                        Some(model.voice.name),
+                        "each Voice menu option keeps its accessible name"
+                    );
+                    let dot = menu
+                        .find(format!("voice-option-{}-dot", model.voice.name))
+                        .bounds();
+                    assert_eq!(
+                        (dot.size.width, dot.size.height),
+                        (px(8.), px(8.)),
+                        "{} Voice menu option shows an 8px Model dot",
+                        model.voice.name
+                    );
+                }
+            }
+            window.press("escape", cx);
+            window.render_frame(cx);
+            app.update(cx, |app, cx| {
+                app.composer.voice = None;
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(
+                window.try_find("composer-voice-dot").is_none(),
+                "None shows no Model dot"
+            );
+            assert!(drawn_under(window, "composer-voice", "None"));
+            app.update(cx, |app, cx| {
+                app.composer.voice = Some("Ghost".to_owned());
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(
+                window.try_find("composer-voice-dot").is_none(),
+                "an unknown Voice shows no Model dot"
+            );
+            assert!(drawn_under(
+                window,
+                "composer-voice",
+                "Ghost (not downloaded)"
+            ));
+        })
+        .unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[gpui_kit::test]
