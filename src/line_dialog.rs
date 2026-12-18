@@ -17,10 +17,11 @@ use gpui_kit::{
 
 use crate::{
     app::{
-        dialog_footer, info_row, input_mode_toggle, voice_label, BedubApp, SubmitLine, BODY_WEIGHT,
-        DIALOG_PADDING, SINHALA_FONT, TIME_COLUMN_WIDTH, VOICE_COLUMN_WIDTH,
+        dialog_footer, info_row, input_mode_button, input_mode_toggle, render_line_button,
+        voice_label, BedubApp, SubmitLine, BODY_WEIGHT, DIALOG_PADDING, SINHALA_FONT,
+        VOICE_COLUMN_WIDTH,
     },
-    player::{player_box, LinePlayer, PlayerView},
+    player::{self, player_box, player_key, LinePlayer, PlayerView},
     script::{self, ScriptLine},
     time_input::{TimeEdited, TimeInput, TimeInputState},
 };
@@ -30,6 +31,11 @@ pub struct LineDialog {
     app: WeakEntity<BedubApp>,
     player: Entity<LinePlayer>,
     index: usize,
+    /// The draft when the dialog opened, so an untouched legacy line is not rewritten.
+    initial_text: String,
+    initial_start_ms: u64,
+    initial_end_ms: u64,
+    initial_voice: Option<String>,
     text: Entity<TextareaState>,
     typing: crate::transliterate::LatinTyping,
     start: Entity<TimeInputState>,
@@ -37,8 +43,12 @@ pub struct LineDialog {
     voice: Option<String>,
     error: Option<String>,
     slider: Entity<SliderState>,
-    /// A seek as a fraction of the clip, made before playback starts in this dialog.
-    pre_play_percent: f32,
+    /// The playhead a seek made before playback starts in this dialog sets.
+    pre_play_start: Duration,
+    /// Keyboard focus for the player panel's Space and Left/Right shortcuts.
+    player_focus: FocusHandle,
+    /// Focus for the footer's Save Changes button, so shortcuts work over it.
+    footer_focus: FocusHandle,
     /// Whether the shared player was last seen on this line, so its end resets the slider.
     was_active: bool,
     _subscriptions: Vec<Subscription>,
@@ -136,6 +146,10 @@ impl LineDialog {
             app,
             player,
             index,
+            initial_text: line.text.clone(),
+            initial_start_ms: start_ms,
+            initial_end_ms: end_ms,
+            initial_voice: line.voice.clone(),
             text,
             typing: crate::transliterate::LatinTyping::default(),
             start,
@@ -143,14 +157,40 @@ impl LineDialog {
             voice: line.voice.clone(),
             error: None,
             slider,
-            pre_play_percent: 0.0,
+            pre_play_start: Duration::ZERO,
+            player_focus: cx.focus_handle().tab_stop(true),
+            footer_focus: cx.focus_handle(),
             was_active: active_on_line,
             _subscriptions: subscriptions,
         }
     }
 
+    /// The app's facts for this dialog, with the draft Voice for its render action.
+    fn snapshot(&self, cx: &App) -> Option<crate::app::LineDialogSnapshot> {
+        let index = self.index;
+        let voice = self.voice.as_deref();
+        self.app
+            .read_with(cx, |app, _| app.line_dialog_snapshot(index, voice))
+            .ok()
+            .flatten()
+    }
+
+    /// Whether the user changed any field from the values the dialog opened with.
+    fn draft_edited(&self, cx: &App) -> bool {
+        self.text.read(cx).value().as_ref() != self.initial_text
+            || self.start.read(cx).ms() != self.initial_start_ms
+            || self.end.read(cx).ms() != self.initial_end_ms
+            || self.voice != self.initial_voice
+    }
+
     pub fn focus_handle(&self, cx: &App) -> FocusHandle {
         self.text.read(cx).focus_handle(cx)
+    }
+
+    /// The footer Save Changes button's focus handle, for the app's window tests.
+    #[cfg(test)]
+    pub fn footer_focus(&self) -> FocusHandle {
+        self.footer_focus.clone()
     }
 
     fn toggle_input_mode(&mut self, cx: &mut Context<Self>) {
@@ -176,12 +216,7 @@ impl LineDialog {
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let snapshot = self
-            .app
-            .read_with(cx, |app, _| app.line_dialog_snapshot(self.index))
-            .ok()
-            .flatten();
-        if snapshot.as_ref().is_some_and(|snapshot| snapshot.read_only) {
+        if self.snapshot(cx).is_some_and(|snapshot| snapshot.read_only) {
             return;
         }
         let start = self.start.read(cx).ms();
@@ -215,13 +250,47 @@ impl LineDialog {
         }
     }
 
-    fn toggle_play(&mut self, cx: &mut Context<Self>) {
-        let Some(snapshot) = self
-            .app
-            .read_with(cx, |app, _| app.line_dialog_snapshot(self.index))
-            .ok()
-            .flatten()
-        else {
+    /// Validates an edited draft and asks the app to render this line without
+    /// closing the dialog; no edits render the saved line again.
+    fn render_line(&mut self, cx: &mut Context<Self>) {
+        let draft = if self.draft_edited(cx) {
+            let start = self.start.read(cx).ms();
+            let end = self.end.read(cx).ms();
+            let text = self.text.read(cx).value().to_string();
+            match script::line_from_fields(start, end, &text, self.voice.clone()) {
+                Ok(line) => Some(line),
+                Err(message) => {
+                    self.error = Some(message);
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let Some(app) = self.app.upgrade() else {
+            self.error = Some("The app is no longer open.".to_owned());
+            cx.notify();
+            return;
+        };
+        let index = self.index;
+        let result = app.update(cx, |app, cx| app.render_line_from_dialog(index, draft, cx));
+        match result {
+            Ok(()) => self.error = None,
+            Err(cause) => self.error = Some(cause),
+        }
+        cx.notify();
+    }
+
+    fn cancel_render(&mut self, cx: &mut Context<Self>) {
+        if let Some(app) = self.app.upgrade() {
+            app.update(cx, |app, cx| app.cancel_render_from_dialog(cx));
+        }
+        cx.notify();
+    }
+
+    fn seek_by(&mut self, seconds: f32, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(snapshot) = self.snapshot(cx) else {
             return;
         };
         if snapshot.pending {
@@ -230,7 +299,65 @@ impl LineDialog {
         let Some(audio) = snapshot.audio else {
             return;
         };
-        let start = audio.duration.mul_f32(self.pre_play_percent);
+        if audio.duration.is_zero() {
+            return;
+        }
+        if self.player.read(cx).active_line() == Some(self.index) {
+            self.player
+                .update(cx, |player, cx| player.seek_by(self.index, seconds, cx));
+        } else {
+            self.pre_play_start = Duration::from_secs_f64(
+                (self.pre_play_start.as_secs_f64() + seconds as f64)
+                    .clamp(0., audio.duration.as_secs_f64()),
+            );
+            let percent = self.pre_play_start.as_secs_f32() / audio.duration.as_secs_f32() * 100.0;
+            self.slider
+                .update(cx, |state, cx| state.set_value(percent, window, cx));
+        }
+        cx.notify();
+    }
+
+    /// Space and Left/Right while the player is focused or this line is playing,
+    /// unless a text field owns the keyboard.
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(key) = player_key(event) else {
+            return;
+        };
+        let Some(snapshot) = self.snapshot(cx) else {
+            return;
+        };
+        if snapshot.pending || snapshot.audio.is_none() {
+            return;
+        }
+        let typing = self.text.read(cx).focus_handle(cx).is_focused(window)
+            || self.start.read(cx).is_focused(window)
+            || self.end.read(cx).is_focused(window);
+        let player_focused = self.player_focus.contains_focused(window, cx);
+        let playing = {
+            let player = self.player.read(cx);
+            player.active_line() == Some(self.index) && player.is_playing()
+        };
+        if !player::player_key_active(typing, player_focused, playing) {
+            return;
+        }
+        match player::player_key_seek(key) {
+            Some(seconds) => self.seek_by(seconds, window, cx),
+            None => self.toggle_play(cx),
+        }
+        player::consume_player_key(window, cx);
+    }
+
+    fn toggle_play(&mut self, cx: &mut Context<Self>) {
+        let Some(snapshot) = self.snapshot(cx) else {
+            return;
+        };
+        if snapshot.pending {
+            return;
+        }
+        let Some(audio) = snapshot.audio else {
+            return;
+        };
+        let start = self.pre_play_start;
         self.player.update(cx, |player, cx| {
             player.toggle_play_pause(self.index, audio.path, audio.duration, start, cx);
         });
@@ -253,7 +380,7 @@ impl LineDialog {
                         player.seek_preview(self.index, fraction, cx)
                     });
                 } else {
-                    self.pre_play_percent = fraction;
+                    self.set_pre_play(fraction, cx);
                 }
             }
             SliderEvent::Release(_) => {
@@ -262,11 +389,22 @@ impl LineDialog {
                         player.seek_release(self.index, fraction, cx)
                     });
                 } else {
-                    self.pre_play_percent = fraction;
+                    self.set_pre_play(fraction, cx);
                 }
             }
         }
         cx.notify();
+    }
+
+    fn set_pre_play(&mut self, fraction: f32, cx: &App) {
+        let duration = self
+            .snapshot(cx)
+            .and_then(|snapshot| snapshot.audio)
+            .map(|audio| audio.duration);
+        if let Some(duration) = duration {
+            self.pre_play_start =
+                Duration::from_secs_f64(duration.as_secs_f64() * fraction.clamp(0., 1.) as f64);
+        }
     }
 
     fn on_player_changed(
@@ -285,7 +423,7 @@ impl LineDialog {
             });
         } else if self.was_active {
             self.was_active = false;
-            self.pre_play_percent = 0.0;
+            self.pre_play_start = Duration::ZERO;
             self.slider
                 .update(cx, |state, cx| state.set_value(0.0, window, cx));
         }
@@ -315,104 +453,97 @@ impl LineDialog {
             script::feedback_message(self.error.clone(), &self.text.read(cx).value(), start, end);
         let menu_view = cx.entity();
         let menu_app = app.clone();
+        let danger = cx.theme().danger;
+
+        let text_field = Textarea::new(&self.text)
+            .aria_label("Text")
+            .h(px(96.))
+            .w_full()
+            .font_family(SINHALA_FONT)
+            .bg(cx.theme().muted)
+            .disabled(read_only);
+
+        let times =
+            div()
+                .flex()
+                .items_start()
+                .gap_3()
+                .w_full()
+                .child(div().flex_1().min_w(px(0.)).child(
+                    TimeInput::new(&self.start, "line-dialog-start", "Start").disabled(read_only),
+                ))
+                .child(div().flex_1().min_w(px(0.)).child(
+                    TimeInput::new(&self.end, "line-dialog-end", "End").disabled(read_only),
+                ));
+
+        let voice_row = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .w_full()
+            .child(
+                div().flex_1().min_w(px(0.)).child(
+                    Button::new("line-dialog-voice")
+                        .label(voice)
+                        .w_full()
+                        .justify_start()
+                        .dropdown_caret(true)
+                        .tooltip("Voice")
+                        .accessibility_label("Voice")
+                        .disabled(read_only)
+                        .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, cx| {
+                            let names = menu_app
+                                .read_with(cx, |app, _| app.downloaded_voice_names())
+                                .unwrap_or_default();
+                            let mut menu = menu.min_w(px(VOICE_COLUMN_WIDTH));
+                            if names.is_empty() {
+                                return menu.item(
+                                    PopupMenuItem::new("No downloaded voices").disabled(true),
+                                );
+                            }
+                            for name in names {
+                                let chosen = name.to_owned();
+                                let view = menu_view.clone();
+                                menu = menu.item(PopupMenuItem::new(name).on_click(
+                                    move |_, _, cx| {
+                                        view.update(cx, |this, cx| {
+                                            this.voice = Some(chosen.clone());
+                                            this.error = None;
+                                            cx.notify();
+                                        });
+                                    },
+                                ));
+                            }
+                            menu
+                        }),
+                ),
+            )
+            .child(
+                input_mode_button("line-dialog-input-mode")
+                    .label(mode_label)
+                    .tooltip(mode_tooltip)
+                    .accessibility_label(mode_accessibility)
+                    .disabled(read_only)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_input_mode(cx);
+                        window.focus(&this.text.read(cx).focus_handle(cx), cx);
+                    })),
+            );
 
         let editor = div()
             .id("line-dialog-editor")
             .flex()
             .flex_col()
+            .gap_3()
             .w_full()
-            .bg(cx.theme().muted)
-            .border_1()
-            .border_color(cx.theme().border)
-            .rounded(cx.theme().radius)
-            .child(
-                Textarea::new(&self.text)
-                    .aria_label("Text")
-                    .appearance(false)
-                    .bordered(false)
-                    .w_full()
-                    .font_family(SINHALA_FONT)
-                    .disabled(read_only),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .px_2()
-                    .pb_2()
-                    .child(
-                        div().w(px(TIME_COLUMN_WIDTH)).flex_none().child(
-                            TimeInput::new(&self.start, "line-dialog-start", "Start")
-                                .disabled(read_only),
-                        ),
-                    )
-                    .child(div().w(px(TIME_COLUMN_WIDTH)).flex_none().child(
-                        TimeInput::new(&self.end, "line-dialog-end", "End").disabled(read_only),
-                    ))
-                    .child(
-                        div().w(px(VOICE_COLUMN_WIDTH)).flex_none().child(
-                            Button::new("line-dialog-voice")
-                                .label(voice)
-                                .w_full()
-                                .justify_start()
-                                .dropdown_caret(true)
-                                .tooltip("Voice")
-                                .accessibility_label("Voice")
-                                .disabled(read_only)
-                                .dropdown_menu_with_anchor(
-                                    Anchor::BottomLeft,
-                                    move |menu, _, cx| {
-                                        let names = menu_app
-                                            .read_with(cx, |app, _| app.downloaded_voice_names())
-                                            .unwrap_or_default();
-                                        let mut menu = menu.min_w(px(VOICE_COLUMN_WIDTH));
-                                        if names.is_empty() {
-                                            return menu.item(
-                                                PopupMenuItem::new("No downloaded voices")
-                                                    .disabled(true),
-                                            );
-                                        }
-                                        for name in names {
-                                            let chosen = name.to_owned();
-                                            let view = menu_view.clone();
-                                            menu = menu.item(PopupMenuItem::new(name).on_click(
-                                                move |_, _, cx| {
-                                                    view.update(cx, |this, cx| {
-                                                        this.voice = Some(chosen.clone());
-                                                        this.error = None;
-                                                        cx.notify();
-                                                    });
-                                                },
-                                            ));
-                                        }
-                                        menu
-                                    },
-                                ),
-                        ),
-                    )
-                    .child(
-                        Button::new("line-dialog-input-mode")
-                            .compact()
-                            .font_family(SINHALA_FONT)
-                            .label(mode_label)
-                            .tooltip(mode_tooltip)
-                            .accessibility_label(mode_accessibility)
-                            .disabled(read_only)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle_input_mode(cx);
-                                window.focus(&this.text.read(cx).focus_handle(cx), cx);
-                            })),
-                    )
-                    .child(div().flex_1()),
-            )
+            .child(text_field)
+            .child(times)
+            .child(voice_row)
             .when_some(message, |this, message| {
                 this.child(
                     div()
-                        .px_2()
-                        .pb_2()
                         .text_sm()
-                        .text_color(cx.theme().danger)
+                        .text_color(danger)
                         .child(Label::new(message)),
                 )
             });
@@ -421,13 +552,8 @@ impl LineDialog {
 }
 
 impl Render for LineDialog {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(snapshot) = self
-            .app
-            .read_with(cx, |app, _| app.line_dialog_snapshot(self.index))
-            .ok()
-            .flatten()
-        else {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(snapshot) = self.snapshot(cx) else {
             return div().into_any_element();
         };
         let audio = snapshot.audio.as_ref();
@@ -440,13 +566,27 @@ impl Render for LineDialog {
         let position = if active_line {
             player.position()
         } else {
-            duration.mul_f32(self.pre_play_percent)
+            self.pre_play_start
         };
         let error = player.error_for_line(self.index).map(str::to_owned);
         let play_view = cx.entity();
         let on_play = move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
             play_view.update(cx, |this, cx| this.toggle_play(cx));
         };
+        let render_view = cx.entity();
+        let cancel_view = cx.entity();
+        let render_button = render_line_button(
+            ElementId::Name("line-dialog-render".into()),
+            ElementId::Name("line-dialog-render-progress".into()),
+            snapshot.render_action,
+            cx,
+            move |_, _, cx| {
+                render_view.update(cx, |this, cx| this.render_line(cx));
+            },
+            move |_, _, cx| {
+                cancel_view.update(cx, |this, cx| this.cancel_render(cx));
+            },
+        );
         let player = player_box(
             "line-dialog-play",
             PlayerView {
@@ -457,8 +597,11 @@ impl Render for LineDialog {
                 peaks,
                 slider: &self.slider,
                 error: error.as_deref(),
+                focus: &self.player_focus,
+                control: Some(render_button),
             },
             on_play,
+            window,
             cx,
         );
 
@@ -485,15 +628,15 @@ impl Render for LineDialog {
             .w_full()
             .font_weight(BODY_WEIGHT)
             .on_action(cx.listener(|this, _: &SubmitLine, window, cx| this.submit(window, cx)))
+            .capture_key_down(cx.listener(Self::on_key_down))
             .child(
                 div()
                     .id("line-dialog-body")
+                    .test_support()
                     .flex()
                     .flex_col()
                     .gap_4()
                     .w_full()
-                    .max_h(px(480.))
-                    .overflow_y_scroll()
                     .child(self.editor(&snapshot, cx))
                     .child(player)
                     .child(details),
@@ -518,12 +661,11 @@ impl LineDialogActions {
 impl Render for LineDialogActions {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = self.view.read(cx);
-        let read_only = view
-            .app
-            .read_with(cx, |app, _| app.render_active())
-            .unwrap_or(true);
+        let read_only = view.snapshot(cx).is_none_or(|snapshot| snapshot.read_only);
+        let footer_focus = view.footer_focus.clone();
         let cancel_view = self.view.clone();
         let update_view = self.view.clone();
+        let key_view = self.view.clone();
 
         dialog_footer(cx).mb(px(-DIALOG_PADDING)).child(
             div()
@@ -531,6 +673,9 @@ impl Render for LineDialogActions {
                 .items_center()
                 .justify_between()
                 .w_full()
+                .capture_key_down(cx.listener(move |_, event, window, cx| {
+                    key_view.update(cx, |view, cx| view.on_key_down(event, window, cx));
+                }))
                 .child(Button::new("line-dialog-cancel").label("Cancel").on_click(
                     move |_, window, cx| {
                         cancel_view.update(cx, |view, cx| view.dismiss(cx));
@@ -540,7 +685,8 @@ impl Render for LineDialogActions {
                 .child(
                     Button::new("line-dialog-update")
                         .primary()
-                        .label("Update line")
+                        .label("Save Changes")
+                        .track_focus(&footer_focus)
                         .disabled(read_only)
                         .on_click(move |_, window, cx| {
                             update_view.update(cx, |view, cx| view.submit(window, cx));

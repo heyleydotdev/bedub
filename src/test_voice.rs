@@ -21,7 +21,10 @@ use gpui_kit::{
 use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player};
 
 use crate::{
-    app::{dialog_footer, BedubApp, BODY_WEIGHT, DIALOG_PADDING, SINHALA_FONT, STATUS_FONT},
+    app::{
+        dialog_footer, input_mode_button, BedubApp, BODY_WEIGHT, DIALOG_PADDING, SINHALA_FONT,
+        STATUS_FONT,
+    },
     player::{self, player_box, PlayerView},
     synthesis::{self, JobState},
     wav,
@@ -52,6 +55,10 @@ pub struct TestVoice {
     seeking: bool,
     ticking: bool,
     slider: Entity<SliderState>,
+    /// Keyboard focus for the player panel's Space and Left/Right shortcuts.
+    player_focus: FocusHandle,
+    /// Focus for the footer's Open file button, so shortcuts work over it.
+    footer_focus: FocusHandle,
     audio_error: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
@@ -165,6 +172,8 @@ impl TestVoice {
             seeking: false,
             ticking: false,
             slider,
+            player_focus: cx.focus_handle().tab_stop(true),
+            footer_focus: cx.focus_handle(),
             audio_error: None,
             _subscriptions: subscriptions,
         }
@@ -172,6 +181,12 @@ impl TestVoice {
 
     pub fn focus_handle(&self, cx: &App) -> FocusHandle {
         self.text.read(cx).focus_handle(cx)
+    }
+
+    /// The footer Open file button's focus handle, for the app's window tests.
+    #[cfg(test)]
+    pub fn footer_focus(&self) -> FocusHandle {
+        self.footer_focus.clone()
     }
 
     fn toggle_input_mode(&mut self, cx: &mut Context<Self>) {
@@ -204,6 +219,19 @@ impl TestVoice {
     #[cfg(test)]
     pub fn text_disabled(&self, cx: &App) -> bool {
         self.text.read(cx).presentation().is_disabled()
+    }
+
+    /// Seeds a playable Take in a playing state without opening an audio device.
+    #[cfg(test)]
+    pub fn test_seed_playing(&mut self, duration: Duration, position: Duration) {
+        self.take = Some(Take {
+            path: PathBuf::new(),
+            duration,
+            peaks: vec![0.5; player::WAVEFORM_POINTS],
+        });
+        self.phase = Phase::Done;
+        self.playing = true;
+        self.position = position;
     }
 
     /// The footer reads this to keep every control in step with the job.
@@ -281,7 +309,7 @@ impl TestVoice {
     ) {
         self.stop_playback(window, cx);
         self.audio_error = None;
-        match wav::analyse(bytes, player::WAVEFORM_BARS) {
+        match wav::analyse(bytes, player::WAVEFORM_POINTS) {
             Some(analysis) => {
                 self.take = Some(Take {
                     path,
@@ -359,17 +387,71 @@ impl TestVoice {
             return;
         };
         let percent = (percent / 100.0).clamp(0.0, 1.0);
-        self.position = Duration::from_secs_f64(take.duration.as_secs_f64() * percent as f64);
+        let duration = take.duration;
+        self.position = Duration::from_secs_f64(duration.as_secs_f64() * percent as f64);
         match event {
-            SliderEvent::Change(_) => self.seeking = true,
+            SliderEvent::Change(_) => {
+                player::pause_during_seek_drag(
+                    self.player.as_ref(),
+                    self.playing,
+                    &mut self.seeking,
+                );
+            }
             SliderEvent::Release(_) => {
                 self.seeking = false;
-                if let Some(player) = &self.player {
-                    let _ = player.try_seek(self.position);
+                let position = self.position;
+                if let Err(error) =
+                    player::seek_player(self.player.as_ref(), position, &mut self.playing)
+                {
+                    self.audio_error = Some(error);
                 }
             }
         }
         cx.notify();
+    }
+
+    /// Moves the take `seconds` from its position, clamped and keeping playback state.
+    fn seek_by(&mut self, seconds: f32, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy() || self.seeking {
+            return;
+        }
+        let Some(duration) = self.take.as_ref().map(|take| take.duration) else {
+            return;
+        };
+        if duration.is_zero() {
+            return;
+        }
+        let target = Duration::from_secs_f64(
+            (self.position.as_secs_f64() + seconds as f64).clamp(0., duration.as_secs_f64()),
+        );
+        self.position = target;
+        if let Err(error) = player::seek_player(self.player.as_ref(), target, &mut self.playing) {
+            self.audio_error = Some(error);
+        }
+        let percent = target.as_secs_f32() / duration.as_secs_f32() * 100.0;
+        self.slider
+            .update(cx, |state, cx| state.set_value(percent, window, cx));
+        cx.notify();
+    }
+
+    /// Space and Left/Right while the player is focused or playing, unless typing.
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(key) = player::player_key(event) else {
+            return;
+        };
+        if self.busy() || self.take.is_none() {
+            return;
+        }
+        let typing = self.text.read(cx).focus_handle(cx).is_focused(window);
+        let player_focused = self.player_focus.contains_focused(window, cx);
+        if !player::player_key_active(typing, player_focused, self.playing) {
+            return;
+        }
+        match player::player_key_seek(key) {
+            Some(seconds) => self.seek_by(seconds, window, cx),
+            None => self.toggle_play(cx),
+        }
+        player::consume_player_key(window, cx);
     }
 
     fn toggle_play(&mut self, cx: &mut Context<Self>) {
@@ -566,7 +648,7 @@ impl TestVoice {
     }
 
     /// Always drawn; without a Take, or while a job runs, it is inactive.
-    fn player(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn player(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let take = self.take.as_ref();
         let active = !self.busy() && take.is_some();
         // Inactive means nothing to show yet: no Take, or its result is superseded by a running job.
@@ -599,15 +681,18 @@ impl TestVoice {
                 peaks,
                 slider: &self.slider,
                 error: self.audio_error.as_deref(),
+                focus: &self.player_focus,
+                control: None,
             },
             on_play,
+            window,
             cx,
         )
     }
 }
 
 impl Render for TestVoice {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let busy = self.busy();
         let sinhala = self
             .app
@@ -645,9 +730,7 @@ impl Render for TestVoice {
                                     .text_color(cx.theme().muted_foreground),
                             )
                             .child(
-                                Button::new("test-voice-input-mode")
-                                    .compact()
-                                    .font_family(SINHALA_FONT)
+                                input_mode_button("test-voice-input-mode")
                                     .label(mode_label)
                                     .tooltip(mode_tooltip)
                                     .accessibility_label(mode_accessibility)
@@ -661,7 +744,8 @@ impl Render for TestVoice {
             )
             .child(text)
             .when_some(self.failure_cause(cx), |this, cause| this.child(cause))
-            .child(self.player(cx))
+            .child(self.player(window, cx))
+            .capture_key_down(cx.listener(Self::on_key_down))
             .into_any_element()
     }
 }
@@ -686,15 +770,18 @@ impl Render for TestVoiceActions {
         let cancelling = view.cancelling();
         let has_take = view.take.is_some();
         let can_generate = view.can_generate(cx);
+        let footer_focus = view.footer_focus.clone();
         let open_view = self.view.clone();
         let cancel_view = self.view.clone();
         let generate_view = self.view.clone();
+        let key_view = self.view.clone();
 
         let mut left = div().flex().items_center().gap_2();
         if has_take {
             left = left.child(
                 Button::new("test-voice-open-file")
                     .label("Open file")
+                    .track_focus(&footer_focus)
                     .disabled(busy)
                     .on_click(move |_, _, cx| {
                         open_view.update(cx, |view, cx| view.open_file(cx));
@@ -726,6 +813,9 @@ impl Render for TestVoiceActions {
                 .items_center()
                 .justify_between()
                 .w_full()
+                .capture_key_down(cx.listener(move |_, event, window, cx| {
+                    key_view.update(cx, |view, cx| view.on_key_down(event, window, cx));
+                }))
                 .child(left)
                 .child(action),
         )

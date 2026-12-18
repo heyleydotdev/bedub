@@ -70,7 +70,7 @@ Bedub's dark desktop component library and style rules. Entry: rule, use, semant
 - **Form** — first field focused; Edit Project Name preselected; inline error; Cause box. Use: create/edit/export/line. Sem: dialog.
 - **Alert** — footer split equal; Cancel first focused; danger last. Use: delete/cancel/clear. Sem: alertdialog; safe focus.
 - **Footer/Busy** — secondary Footer band, actions only; owned work locks Escape/backdrop/X, Cancel stays, unlocks on confirm. Use: dialog actions; Export/save/delete. Sem: footer; busy.
-- **Line dialog** — `Line N of M`; scrolling body max 480px; editor (Composer fields, read-only while render active), shared Player, labelled details rows; Cancel/Update line footer. Use: Expand. Sem: dialog; form; editable fields disabled; player.
+- **Line dialog** — `Line N of M`; standard scrollable dialog body (kit scrollbar when overflow, title/footer fixed); unlabeled vertical form spaced `gap_3` (Text, Start/End pair, Voice + input mode; read-only while render active), shared Player with leading 28px circular Render line control before 28px circular Play/Pause, labelled details rows; Cancel/Save Changes footer. Use: Expand or row double-click. Sem: dialog; form; editable fields disabled; player.
 - **Export dialog** — export-only; rows Project/Lines/Rendered/Not rendered; rendered-share Progress; Export as; Close/Export footer. Use: Editor Export. Sem: dialog; form; busy.
 - **Cause box** — muted bordered; verbatim cause in STATUS_FONT. Use: failed download/Synthesis/line render attempt. Sem: error detail.
 
@@ -87,9 +87,9 @@ Bedub's dark desktop component library and style rules. Entry: rule, use, semant
 ### Progress and Player
 
 - **Progress** — bar 0–100: danger Failed, warning Paused, default download; circle in active button. Use: downloads. Sem: progressbar.
-- **Row ring** — ProgressCircle around a row Play/Stop icon; determinate playback progress; Stop square; reset 0. Use: Script line play. Sem: progress; playback.
+- **Row ring** — 24px progress ring inset 2px inside the 28px row button, 2px stroke; shown only while active: determinate playback progress on Play/Stop, loading on Render line. Use: Script line controls. Sem: progress; playback.
 - **Status line** — Status bytes left, Mono percent right; Removing…. Use: queue only. Sem: status.
-- **Player** — muted box; waveform; ghost Play/Pause; slider Playback position; Mono times; dim unused; inline error. Use: Test voice Take and Line dialog audio. Sem: playback; disabled.
+- **Player** — focusable muted box; smooth curved waveform; 28px circular ghost Play/Pause; leading optional 28px circular icon control (Line dialog's Render line) before Play/Pause; slider Playback position; Space play/pause and Left/Right ±5s while focused or playing outside text fields; Mono times; dim unused; inline error. Use: Test voice Take and Line dialog audio. Sem: playback; disabled.
 
 ### Sidebar and Frame
 
@@ -123,12 +123,12 @@ Bedub's dark desktop component library and style rules. Entry: rule, use, semant
 ### Editor
 
 - **Stack** — Page header (identity detail `N lines · R rendered` or `Rendering S of N…`), Danger band, Script lines, Composer pinned; only list scrolls. Empty: `No lines yet. Type below and press Enter.` muted Body. Use: Editor. Sem: regions.
-- **Script line** — full bleed; no header; 16×12px; 1px bottom border; muted Meta (Start → End · Voice, —, (not downloaded)) above wrapped Sinhala Body; hover fill; click loads when idle; Delete danger disabled while rendering; failure line danger `Last render failed: cause`. Meta right end: always-visible ghost icon controls Play/Stop with row ring, Render line with busy/cancel indicator, Expand — tooltips, accessibility labels, click isolation. Use: line. Sem: list item.
+- **Script line** — full bleed; no header; 16×12px; 1px bottom border; muted Meta (Start → End · Voice, —, (not downloaded)) above wrapped Sinhala Body; hover fill `muted`, arrow cursor; single click loads Composer when idle, double-click opens Line dialog; Delete danger disabled while rendering; failure line danger `Last render failed: cause`. Meta right end: always-visible ghost icon controls Play/Stop with row ring, Render line with busy/cancel indicator, Expand — tooltips, accessibility labels, click isolation. Use: line. Sem: list item.
 - **Composer** — no outer surface; 16px pad; muted box, 1px border, kit radius; 3-row textarea over controls: Start/End Time, Voice, compact සිං/EN, circular primary up-arrow; Voice upward; fields/submit disabled during a render. Use: write. Sem: form.
-- **Submit** — arrow disabled while trimmed Draft empty or a render is active; Add line/Update line; Enter/button appends/updates; Escape clears. Use: add/update. Sem: submit.
+- **Submit** — arrow disabled while trimmed Draft empty or a render is active; Add line/Save Changes; Enter/button appends/saves changes; Escape clears. Use: add/save. Sem: submit.
 - **Composer line** — danger; Refusal (rejected Draft, cause) or Advisory (Needs about 2.8 s — the line has 2.0 s., live, non-blocking); clears on submit/Time edit. Use: Draft feedback. Sem: inline feedback.
 - **Header actions** — Render all/Re-render all swapped for Cancel while active; disabled when Script empty or no usable Voice; Export primary disabled while active or before any line is rendered. Use: render/export. Sem: button; disabled.
-- **Input mode** — සිං/EN toggles Transliteration/Latin; shared Test voice and Line dialog, remembered; label Input mode; keeps focus. Use: speech. Sem: toggle; pressed.
+- **Input mode** — සිං/EN toggles Transliteration/Latin; shared Composer, Test voice and Line dialog, remembered; compact fixed-width toggle (same width for both labels) so neighbors do not shift; label Input mode; keeps focus. Use: speech. Sem: toggle; pressed.
 
 ### Download queue
 
@@ -150,7 +150,7 @@ Bare names = cx.theme() tokens.
 - Button: .primary() (button_primary*), default, .outline(), .ghost(), .danger(), .selected/.disabled, .compact/.small(), ButtonCustomVariant; up-arrow .primary().rounded_full_style(cx), IconName::ArrowUp; icon-only .tooltip+.accessibility_label.
 - Segmented: ButtonGroup bg(muted) rounded(radius), buttons .ghost().selected(...); logs ButtonGroup::new("log-levels").multiple(true).w_full().bg(muted).
 - Input: .bg(muted), IconName::Search prefix; Search…/Search logs…. TimeInput (src/time_input.rs): h_8, px_2p5, text_sm, input_background()/input, rounded(theme.radius), Role::TimeInput; keys Up/Down/Left/Right/Backspace/Delete/Enter (SubmitLine); max 99:59:59.999.
-- Textarea: Composer aria_label("Text"), appearance(false), bordered(false), SINHALA_FONT; state placeholder("Type the line"), rows(3), submit_on_enter(true); Test voice h(px(76.)), disabled(busy), SINHALA_FONT, bg(muted).
+- Textarea: Composer aria_label("Text"), appearance(false), bordered(false), SINHALA_FONT; state placeholder("Type the line"), rows(3), submit_on_enter(true); Test voice h(px(76.)), disabled(busy), SINHALA_FONT, bg(muted); Line dialog h(px(96.)), w_full, SINHALA_FONT, bg(muted), aria Text, no visible label.
 - Menus: Voice Anchor::BottomLeft, VOICE_COLUMN_WIDTH 160.0; More actions IconName::Ellipsis, Anchor::TopRight, min_w 180, separator()/.danger(); Title-bar File/Edit/Help, MenuItem disabled(!state.can_*), MenuState on press, MENU_WIDTH 200.0, Undo/Redo shortcut note.
 
 ### Frame
@@ -169,13 +169,13 @@ Bare names = cx.theme() tokens.
 
 - page_error: px_4 py_2 text_sm danger. Editor error includes page save error first, then row playback error when Line dialog closed.
 - editor_view: Page header (editor_detail identity detail), page_error, flex_1 editor-script, Composer.
-- Script line: px_4 py_3 gap_1, border_b_1 border, hover bg(accent), cursor_pointer; Delete danger disabled while rendering; Meta text_sm muted_foreground; text SINHALA_FONT; meta right controls 28px ghost circular/icon buttons gap_1.
-- Play/Stop row button: ProgressCircle value playback*100 size 24 color foreground/muted child Icon Play/Square size 12; id script-line-N-play/progress; Play disabled until audio, Stop resets 0.
-- Render line row button: ghost small IconName::AudioLines; pending ProgressCircle loading 24 muted; single active cancel ProgressCircle loading + Square; tooltip/aria reason or Cancel render line.
-- Expand row button: ghost small IconName::Maximize2; opens Line dialog without row edit; all row control clicks stop propagation.
+- Script line: px_4 py_3 gap_1, border_b_1 border, hover bg(muted), arrow cursor; single click loads Composer, double-click opens Line dialog; Delete danger disabled while rendering; Meta text_sm muted_foreground; text SINHALA_FONT; meta right controls one 28px shared base size group: ghost circular icon buttons gap_1 with 14px glyphs.
+- Play/Stop row button: ghost circle Icon Play/Square 14; 24px button-edge Ring inset 2px, 2px stroke, color foreground/muted, shown only during active line playback (playing or paused from Line dialog; hidden idle/stopped/disabled); id script-line-N-play/progress; Play disabled until audio, Stop resets 0.
+- Render line row button: ghost circle 28px IconName::AudioLines; pending/cancel show the button-edge loading Ring (muted when waiting, foreground with Square 14 when cancelling); tooltip/aria reason or Cancel render line.
+- Expand row button: ghost circle 28px IconName::Maximize2; opens Line dialog without row edit; all row control clicks stop propagation.
 - Composer: px_4 py_4; box bg(muted) border_1 border rounded(radius); controls px_2 pb_2 gap_1; TIME_COLUMN_WIDTH 150.0; VOICE_COLUMN_WIDTH 160.0; up-arrow primary() IconName::ArrowUp rounded_full_style(cx); locked fields disabled while render active via TimeInput::disabled and Disableable.
 - Composer line: px_2 pb_2 text_sm danger; Advisory needs-format, clears on TimeEdited.
-- settings.sinhala_input shared; input_mode_toggle; script::line_from_fields; Escape resets (clear_composer).
+- settings.sinhala_input shared; input_mode_toggle; input_mode_button compact min_w 41px; script::line_from_fields; Escape resets (clear_composer).
 - Render lifetime: render continues Settings/Logs, cancelled on Browser/Close/switch; rendering state in app `render: Option<RenderBatch>` (kind All/Line, jobs); disk-backed `rendered_lines: Vec<Option<LineAudio>>`; `last_render_failures` session-only; Store owns line WAV path/read/remove/shift.
 
 ### Dialogs
@@ -183,7 +183,7 @@ Bare names = cx.theme() tokens.
 - Bodies bg(popover); DIALOG_WIDTH 500.0; open_dialog/open_alert_dialog; alert .pb(px(0.)).
 - dialog_footer(cx): DialogFooter::new(), mx(px(-DIALOG_PADDING)), bg(secondary), BODY_WEIGHT, px_4 py_3; callers mb(px(-DIALOG_PADDING)); DIALOG_PADDING 16.0 (kit fixed; shortcut note).
 - Alert actions .flex_1(); danger destructive; Cancel focused first; Edit Project Name select_all.
-- Line dialog: open_line_dialog title `Line N of M`, width DIALOG_WIDTH; body id line-dialog-body max_h(px(480.)) overflow_y_scroll; editor copies Composer box with ids line-dialog-start/end/voice/input-mode; error/advisory danger line; shared player_box id line-dialog-play; details id line-dialog-details info_row labels Line/Start/End/Duration/Needs/Voice/Render/Audio/File; footer Cancel and disabled-when-locked primary Update line; Enter submits; dismiss stops shared player and clears handle.
+- Line dialog: open_line_dialog title `Line N of M`, width DIALOG_WIDTH; body id line-dialog-body no inner scroll (kit Dialog body overflow_y_scrollbar handles scrolling with title/footer fixed); unlabeled vertical form id line-dialog-editor gap_3 (Textarea aria Text h 96; Start/End TimeInputs side by side gap_3; Voice + compact input_mode_button gap_2; no visible labels, accessible names kept); error/advisory danger line; shared player_box id line-dialog-play with row render_line_button id line-dialog-render and ring line-dialog-render-progress before 28px circular Play/Pause (commits draft only when changed and validates first; disabled no Voice/not downloaded/other render; Cancel while this line renders); details id line-dialog-details info_row labels Line/Start/End/Duration/Needs/Voice/Render/Audio/File; footer Cancel and disabled-when-locked primary Save Changes; Enter submits; dismiss stops shared player and clears handle.
 - Export dialog: open_export_dialog only when idle and rendered_count>0; rows Project/Lines/Rendered/Not rendered; Progress id render-progress label "Rendered progress"; footer Close id render-close left and Export id render-export right; busy locks Close/Export/Escape.
 - Cause box bg(muted), border_1 border, rounded(radius), p_3, text_sm, STATUS_FONT.
 
@@ -191,7 +191,7 @@ Bare names = cx.theme() tokens.
 
 - Fields: setting_row Field label_fn; Form / horizontal label_width(px(360.)); Switch::new(id).checked(checked); Tag::secondary().outline().
 - Progress::value(percent), .color(danger/warning); ProgressCircle; Separator::horizontal(); status text_xs muted, percent STATUS_FONT; REMOVING_LABEL "Removing…".
-- Player: shared `player::player_box` used by Test voice and Line dialog; Slider playback label; ghost Play/Pause; times text_sm STATUS_FONT; box p_3 bg(muted), inactive opacity(0.5), inline error; waveform 56 bars, bar min 3 + peak*25, tick 50ms.
-- LinePlayer: one shared line playback entity in app; row Play starts at 0/Stop resets, dialog Play/Pause/seek; progress_for_line; at most one line loaded; playback errors become inline dialog error or Editor danger band.
+- Player: shared `player::player_box` used by Test voice and Line dialog; focusable outer box id `{play_id}-box` track_focus with focus ring; optional leading control before Play/Pause (Line dialog Render line button); 28px circular ghost Play/Pause via `row_control_button`, tooltip/accessibility `Play (Space)`/`Pause (Space)`; Slider label `Playback position — Left and Right seek 5 seconds`; times text_sm STATUS_FONT; box p_3 bg(muted), inactive opacity(0.5), inline error; waveform 56-point natural `LineChart`, fixed y 0..1 with 2px padding, full curve foreground 0.2 + played prefix foreground, non-interactive/no axes/grid/tooltip/appear, tick 50ms; seek drag pauses and release seeks then resumes only if playing; `player_key` maps unmodified Space/Left/Right; shortcuts active when player contains focus or audio is playing outside text fields, 5s clamped seek keeps play/pause state, inactive ignores.
+- LinePlayer: one shared line playback entity in app; row Play starts at 0/Stop resets, dialog Play/Pause/seek; progress_for_line; seek_by steps/clamps while keeping pause state; at most one line loaded; playback errors become inline dialog error or Editor danger band. TestVoice mirrors seek/Space handling in its own player state.
 - Sidebar::new("settings-sidebar") collapsible(false) w(px(SETTINGS_SIDEBAR_WIDTH)) 240.0; SidebarMenu/SidebarMenuItem icon+active.
 - Queue trigger ghost small TITLE_BAR_HEIGHT; popover Anchor::TopRight QUEUE_WIDTH 340.0; tone danger/info/warning.

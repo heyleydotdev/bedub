@@ -2,6 +2,8 @@
 
 GPUI desktop app (Rust). See `README.md` for build/run commands.
 
+Icons: gpui-kit bundles only 101 default icons; add other `IconName`s to `ExtraIcons` in `src/assets.rs` or they render blank.
+
 ## Agent skills
 
 ### Issue tracker
