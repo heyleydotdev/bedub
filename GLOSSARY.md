@@ -143,8 +143,9 @@ line keeps its previous WAV.
 _Avoid_: Re-render all, retry, regenerate
 
 **Timeframe**:
-A Script line's Start-to-End span. Untimed lines have none. Playback and Export trim a line's
-rendered audio to its Timeframe.
+A Script line's Start-to-End span. End is never edited before Start; raising Start past End
+moves End up with it. A line has a Timeframe only when End follows Start. Untimed lines have
+none. Playback and Export trim a line's rendered audio to its Timeframe.
 _Avoid_: Slot, window, interval
 
 **Time field drag speed**:

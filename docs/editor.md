@@ -60,6 +60,9 @@ the next line pinned below it.
   segment one unit per pixel). The Line dialog's Start/End fields use the same speed.
   The choice persists as `time_field_drag_speed`; older settings files default to 1× and
   invalid or non-finite stored values snap to the nearest allowed stop.
+  End cannot be edited before Start in either the Composer or the Line dialog: End edits clamp
+  at Start, and editing Start past End pushes End up to Start. Saving or rendering still
+  requires End strictly after Start.
 
 ## Rendering and rendered audio
 

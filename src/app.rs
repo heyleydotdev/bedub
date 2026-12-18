@@ -444,16 +444,6 @@ impl SettingsSection {
         }
     }
 
-    fn description(self) -> &'static str {
-        match self {
-            Self::General => "How the Project Browser opens.",
-            Self::Editor => "How the Script editor saves and edits.",
-            Self::Models => "The Model catalogue: download and manage Models.",
-            Self::Downloads => "Whether unfinished Model downloads resume at startup.",
-            Self::Advanced => "Where Bedub keeps its data.",
-        }
-    }
-
     // Only the icons bundled with the default assets.
     fn icon(self) -> IconName {
         match self {
@@ -1159,7 +1149,15 @@ fn setting_row(title: &'static str, description: &'static str, control: AnyEleme
                         .text_color(cx.theme().muted_foreground),
                 )
         })
-        .child(control)
+        .child(
+            // Field's 4px inner gap plus 20px makes the 24px label/control gap.
+            div()
+                .w_full()
+                .pl(px(20.))
+                .flex()
+                .justify_end()
+                .child(control),
+        )
 }
 
 /// The Editor's top form: the four fields of the Script line being added or updated.
@@ -1313,6 +1311,15 @@ impl BedubApp {
                 }),
             );
         }
+        composer_subs.push(
+            cx.subscribe_in(&start, window, |this, _, _: &TimeEdited, _, cx| {
+                let start_ms = this.composer.start.read(cx).ms();
+                this.composer
+                    .end
+                    .update(cx, |state, cx| state.set_min_ms(start_ms, cx));
+                cx.notify();
+            }),
+        );
         composer_subs.push(cx.subscribe_in(
             &text,
             window,
@@ -2804,9 +2811,11 @@ impl BedubApp {
         self.composer
             .start
             .update(cx, |state, cx| state.set_ms(start, cx));
-        self.composer
-            .end
-            .update(cx, |state, cx| state.set_ms(end, cx));
+        let start_ms = self.composer.start.read(cx).ms();
+        self.composer.end.update(cx, |state, cx| {
+            state.set_min_ms(start_ms, cx);
+            state.set_ms(end, cx);
+        });
         self.composer
             .text
             .update(cx, |state, cx| state.set_value(text, window, cx));
@@ -3330,25 +3339,33 @@ impl BedubApp {
             SettingsSection::Models => Vec::new(),
         };
 
+        let mut form = Form::horizontal().label_width(px(360.));
+        for (index, row) in rows.into_iter().enumerate() {
+            if index > 0 {
+                form = form.child(
+                    Field::new().label_indent(false).child(
+                        div()
+                            .id(ElementId::Name(format!("settings-divider-{index}").into()))
+                            .test_support()
+                            .w_full()
+                            .py_2()
+                            .child(Separator::horizontal().h(px(1.))),
+                    ),
+                );
+            }
+            form = form.child(row);
+        }
+
         div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .child(
-                Label::new(section.description())
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .p_4()
-                    .rounded(cx.theme().radius)
-                    .bg(cx.theme().muted)
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .child(Form::horizontal().label_width(px(360.)).children(rows)),
-            )
+            .id("settings-card")
+            .test_support()
+            .w_full()
+            .p_4()
+            .rounded(cx.theme().radius)
+            .bg(cx.theme().muted)
+            .border_1()
+            .border_color(cx.theme().border)
+            .child(form)
             .into_any_element()
     }
 
@@ -3395,28 +3412,55 @@ impl BedubApp {
 
     fn time_field_drag_speed_row(&self, cx: &mut Context<Self>) -> Field {
         let active = settings::drag_speed_stop(self.settings.time_field_drag_speed);
-        let labels = settings::DRAG_SPEEDS
-            .iter()
-            .enumerate()
-            .map(|(index, speed)| {
-                let color = if index == active {
-                    cx.theme().foreground
-                } else {
-                    cx.theme().muted_foreground
-                };
-                Label::new(time_input::drag_speed_label(*speed))
-                    .text_xs()
-                    .font_family(STATUS_FONT)
-                    .text_color(color)
-            });
+        let last = (settings::DRAG_SPEEDS.len() - 1) as f32;
+        let mut ticks = div().relative().w_full().h(px(4.));
+        let mut labels = div().relative().w_full().h(px(16.));
+        for (index, speed) in settings::DRAG_SPEEDS.iter().enumerate() {
+            let fraction = index as f32 / last;
+            let color = if index == active {
+                cx.theme().foreground
+            } else {
+                cx.theme().muted_foreground
+            };
+            ticks = ticks.child(
+                div()
+                    .id(ElementId::Name(
+                        format!("settings-time-drag-speed-tick-{index}").into(),
+                    ))
+                    .test_support()
+                    .absolute()
+                    .left(relative(fraction))
+                    .ml(-px(0.5))
+                    .top(px(0.))
+                    .w(px(1.))
+                    .h(px(4.))
+                    .bg(color),
+            );
+            labels = labels.child(
+                div()
+                    .absolute()
+                    .left(relative(fraction))
+                    .ml(-px(24.))
+                    .top(px(0.))
+                    .w(px(48.))
+                    .flex()
+                    .justify_center()
+                    .child(
+                        Label::new(time_input::drag_speed_label(*speed))
+                            .text_xs()
+                            .font_family(STATUS_FONT)
+                            .text_color(color),
+                    ),
+            );
+        }
         setting_row(
             "Time field drag speed",
             "How fast dragging a Start/End time segment changes its value.",
             div()
                 .flex()
                 .flex_col()
-                .gap_2()
                 .w_full()
+                .px(px(16.))
                 .child(
                     div()
                         .id("settings-time-drag-speed")
@@ -3427,7 +3471,8 @@ impl BedubApp {
                                 .accessibility_label("Time field drag speed"),
                         ),
                 )
-                .child(div().flex().justify_between().w_full().children(labels))
+                .child(ticks)
+                .child(labels)
                 .into_any_element(),
         )
     }
@@ -3458,6 +3503,7 @@ impl BedubApp {
             description,
             Switch::new(id)
                 .checked(checked)
+                .color(try_parse_color("indigo-500").expect("indigo-500 is a kit colour"))
                 .on_click(move |checked, _, cx| {
                     let checked = *checked;
                     app.update(cx, |this, cx| set(this, checked, cx));
@@ -7073,6 +7119,20 @@ mod tests {
                 window.try_find("settings-sort-modified").is_some(),
                 "the form shows the current default"
             );
+            assert!(
+                !drawn(window, "How the Project Browser opens."),
+                "the settings card shows no section description"
+            );
+            let card = window.find("settings-card").bounds();
+            let sort = window.find("settings-sort-name").bounds();
+            assert!(
+                (sort.right() - (card.right() - px(16.))).abs() <= px(1.5),
+                "compact sort choices align to the card's right edge"
+            );
+            assert!(
+                window.try_find("settings-divider-1").is_none(),
+                "no divider sits before the only row"
+            );
             window.click("settings-sort-name", cx);
         })
         .unwrap();
@@ -7084,7 +7144,92 @@ mod tests {
             window.click("settings-auto-save", cx);
             window.render_frame(cx);
             assert!(drawn(window, "Time field drag speed"));
+            assert!(
+                !drawn(window, "How the Script editor saves and edits."),
+                "the settings card shows no section description"
+            );
+            let card = window.find("settings-card").bounds();
+            let switch = window.find("settings-auto-save").bounds();
+            assert!(
+                (switch.right() - (card.right() - px(16.))).abs() <= px(1.),
+                "settings controls align to the card's right edge"
+            );
+            let divider = window.find("settings-divider-1").bounds();
+            assert!(
+                (divider.left() - (card.left() + px(16.))).abs() <= px(1.5)
+                    && (divider.right() - (card.right() - px(16.))).abs() <= px(1.5),
+                "the divider is inset to the card's content padding"
+            );
+            assert!(
+                window.try_find("settings-divider-2").is_none(),
+                "no divider follows the last row"
+            );
+            let auto_save = text_bounds(window, "Auto-save");
+            let drag_speed = text_bounds(window, "Time field drag speed");
+            assert!(
+                auto_save.bottom() <= divider.top() && divider.bottom() <= drag_speed.top(),
+                "a divider separates adjacent settings rows"
+            );
             let slider = window.find("settings-time-drag-speed").bounds();
+            assert!(
+                (slider.left().as_f32() - (card.left().as_f32() + 16. + 360. + 24. + 16.)).abs()
+                    <= 1.,
+                "the slider sits 24px after the label column, plus its 16px inset"
+            );
+            assert!(
+                (slider.right().as_f32() - (card.right().as_f32() - 16. - 16.)).abs() <= 1.,
+                "the slider keeps the card padding and 16px inset on the right"
+            );
+            let mut tick_centers = Vec::new();
+            for index in 0..5 {
+                let tick = window
+                    .find(ElementId::Name(
+                        format!("settings-time-drag-speed-tick-{index}").into(),
+                    ))
+                    .bounds();
+                assert_eq!(
+                    (tick.size.width, tick.size.height),
+                    (px(1.), px(4.)),
+                    "tick {index} is 1x4px"
+                );
+                assert!(
+                    tick.top() >= slider.bottom() - px(1.),
+                    "tick {index} sits under the slider track"
+                );
+                let stop = slider.left().as_f32() + slider.size.width.as_f32() * index as f32 / 4.;
+                let center = tick.left().as_f32() + tick.size.width.as_f32() / 2.;
+                assert!(
+                    (center - stop).abs() <= 1.,
+                    "tick {index} sits at its slider stop"
+                );
+                tick_centers.push(center);
+            }
+            for (index, label) in [
+                "0.25\u{00d7}",
+                "0.5\u{00d7}",
+                "1\u{00d7}",
+                "2\u{00d7}",
+                "4\u{00d7}",
+            ]
+            .iter()
+            .enumerate()
+            {
+                let bounds = text_bounds(window, label);
+                let center = bounds.left().as_f32() + bounds.size.width.as_f32() / 2.;
+                let stop = slider.left().as_f32() + slider.size.width.as_f32() * index as f32 / 4.;
+                assert!(
+                    (center - stop).abs() <= 1.,
+                    "{label} is centered on its slider stop"
+                );
+                assert!(
+                    (center - tick_centers[index]).abs() <= 1.,
+                    "{label} is centered under its tick"
+                );
+                assert!(
+                    bounds.left() >= card.left() && bounds.right() <= card.right(),
+                    "{label} stays fully visible inside the card"
+                );
+            }
             window.click_at(
                 "settings-time-drag-speed",
                 point(
@@ -7116,8 +7261,18 @@ mod tests {
                 "the form names the data folder"
             );
             assert!(
+                !drawn(window, "Where Bedub keeps its data."),
+                "the settings card shows no section description"
+            );
+            assert!(
                 window.try_find("settings-open-data").is_some(),
                 "the folder can be opened"
+            );
+            let card = window.find("settings-card").bounds();
+            let open_data = window.find("settings-open-data").bounds();
+            assert!(
+                (open_data.right() - (card.right() - px(16.))).abs() <= px(1.5),
+                "the Open folder button aligns to the card's right edge"
             );
         })
         .unwrap();
@@ -12267,6 +12422,85 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn end_field_clamps_to_start_and_follows_start(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "end-floor");
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+            window.render_frame(cx);
+            window.click("composer-start-seconds", cx);
+            window.press("up", cx);
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("composer-end-seconds", cx);
+            window.press("down", cx);
+            window.press("down", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("composer-end").value(),
+                Some("00:00:01.000"),
+                "End edits clamp at Start in the Composer"
+            );
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.click("composer-start-seconds", cx);
+            window.press("up", cx);
+            window.press("up", cx);
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("composer-end").value(),
+                Some("00:00:03.000"),
+                "raising Start past End pushes End up in the Composer"
+            );
+        })
+        .unwrap();
+
+        open_editor_with_script(cx, window, &app, &project, &[downloaded_line("Hello")]);
+        open_line_dialog(cx, window, 0);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("line-dialog-start-seconds", cx);
+            window.press("up", cx);
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("line-dialog-end-seconds", cx);
+            window.press("down", cx);
+            window.press("down", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("line-dialog-end").value(),
+                Some("00:00:01.000"),
+                "End edits clamp at Start in the Line dialog"
+            );
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.click("line-dialog-start-seconds", cx);
+            window.press("up", cx);
+            window.press("up", cx);
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("line-dialog-end").value(),
+                Some("00:00:03.000"),
+                "raising Start past End pushes End up in the Line dialog"
+            );
+            window.press("escape", cx);
+        })
+        .unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
     fn time_fields_step_and_type_one_segment_at_a_time(cx: &mut TestAppContext) {
         let (window, app, dir, project) = open_bedub_with_project(cx, "composer-segments");
         cx.update_window(window, |_, window, cx| {
@@ -12315,9 +12549,108 @@ mod tests {
         let script = cx.read(|cx| app.read(cx).open.as_ref().unwrap().script.clone());
         assert_eq!(script.len(), 1, "Enter in a time field submits the draft");
         assert_eq!(script[0].start_ms, Some(0));
-        assert_eq!(script[0].end_ms, Some(2_000));
+        assert_eq!(
+            script[0].end_ms,
+            Some(30_000),
+            "raising Start past the default End pushed End up to Start"
+        );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn a_malformed_saved_line_opens_with_end_clamped_without_rewriting_storage(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "malformed-end-floor");
+        let malformed = ScriptLine {
+            text: "Backwards".to_owned(),
+            start_ms: Some(2_000),
+            end_ms: Some(1_000),
+            voice: None,
+        };
+        open_editor_with_script(cx, window, &app, &project, &[malformed.clone()]);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("script-line-0", cx);
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("composer-start").value(), Some("00:00:02.000"));
+            assert_eq!(
+                window.find("composer-end").value(),
+                Some("00:00:02.000"),
+                "the Composer opens with End clamped to Start"
+            );
+        })
+        .unwrap();
+        open_line_dialog(cx, window, 0);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("line-dialog-end").value(),
+                Some("00:00:02.000"),
+                "the Line dialog opens with End clamped to Start"
+            );
+        })
+        .unwrap();
+        let stored = cx.read(|cx| app.read(cx).open.as_ref().unwrap().script[0].clone());
+        assert_eq!(
+            stored, malformed,
+            "opening the line does not rewrite storage"
+        );
+        cx.update_window(window, |_, window, cx| {
+            window.click("line-dialog-end-seconds", cx);
+            window.press("up", cx);
+            window.press("enter", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let stored = cx.read(|cx| app.read(cx).open.as_ref().unwrap().script[0].clone());
+        assert_eq!(stored.start_ms, Some(2_000));
+        assert_eq!(stored.end_ms, Some(3_000), "committing saves the edit");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    async fn a_malformed_saved_line_renders_without_edits_without_rewriting_storage(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "malformed-render-no-edits");
+        let root = std::env::temp_dir().join(format!("bedub-malformed-render-{}", now_millis()));
+        store_test_voice_model(&app, &root, cx);
+        let malformed = ScriptLine {
+            text: "Backwards".to_owned(),
+            start_ms: Some(2_000),
+            end_ms: Some(1_000),
+            voice: Some(models::CATALOGUE[0].voice.name.to_owned()),
+        };
+        open_editor_with_script(cx, window, &app, &project, std::slice::from_ref(&malformed));
+        open_line_dialog(cx, window, 0);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("line-dialog-end").value(), Some("00:00:02.000"));
+            assert_ne!(window.find("line-dialog-render").disabled(), Some(true));
+            window.click("line-dialog-render", cx);
+            window.render_frame(cx);
+            assert!(
+                !drawn(window, "The end time must come after the start time."),
+                "opening a clamped malformed line is not an edit"
+            );
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            drawn(window, "1 line \u{00b7} 1 rendered")
+        })
+        .await;
+        let stored = cx.read(|cx| app.read(cx).open.as_ref().unwrap().script[0].clone());
+        assert_eq!(
+            stored, malformed,
+            "rendering without edits keeps the saved line"
+        );
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[gpui_kit::test]

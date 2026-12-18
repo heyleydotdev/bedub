@@ -114,6 +114,8 @@ struct Editor {
     segment: Segment,
     /// The digits typed into the selected segment so far, with their count.
     typed: Option<(u64, u32)>,
+    /// The smallest value this field may take; 0 for the Start field.
+    min_ms: u64,
 }
 
 impl Editor {
@@ -122,6 +124,7 @@ impl Editor {
             ms: 0,
             segment: Segment::Hours,
             typed: None,
+            min_ms: 0,
         }
     }
 
@@ -131,13 +134,19 @@ impl Editor {
 
     fn set_ms(&mut self, ms: u64) -> bool {
         // A line saved above the ceiling still opens on a value the field can edit.
-        let ms = ms.min(MAX_MS);
+        let ms = ms.min(MAX_MS).max(self.min_ms);
         if self.ms == ms {
             return false;
         }
         self.ms = ms;
         self.typed = None;
         true
+    }
+
+    /// Set the field's floor, clamping the current value into it.
+    fn set_min(&mut self, min_ms: u64) -> bool {
+        self.min_ms = min_ms.min(MAX_MS);
+        self.set_ms(self.ms)
     }
 
     fn select(&mut self, segment: Segment) {
@@ -160,14 +169,14 @@ impl Editor {
     fn step(&mut self, delta: i64) {
         self.typed = None;
         let step = delta as i128 * self.segment.unit() as i128;
-        self.ms = (self.ms as i128 + step).clamp(0, MAX_MS as i128) as u64;
+        self.ms = (self.ms as i128 + step).clamp(self.min_ms as i128, MAX_MS as i128) as u64;
     }
 
     /// The value a horizontal drag of `segment` by `delta` units from `from` lands on.
     fn scrub(&mut self, segment: Segment, from: u64, delta: i64) {
         self.typed = None;
         let ms = from as i128 + delta as i128 * segment.unit() as i128;
-        self.ms = ms.clamp(0, MAX_MS as i128) as u64;
+        self.ms = ms.clamp(self.min_ms as i128, MAX_MS as i128) as u64;
     }
 
     /// Type one digit into the selected segment, advancing once it cannot take another.
@@ -199,7 +208,7 @@ impl Editor {
         self.ms
             .saturating_sub(current)
             .saturating_add(value * unit)
-            .min(MAX_MS)
+            .clamp(self.min_ms, MAX_MS)
     }
 }
 
@@ -275,6 +284,13 @@ impl TimeInputState {
     /// Replace the value; the owner supplies it, so no user edit is recorded.
     pub fn set_ms(&mut self, ms: u64, cx: &mut Context<Self>) {
         if self.editor.set_ms(ms) {
+            cx.notify();
+        }
+    }
+
+    /// Set the field's floor, clamping its current value up to it.
+    pub fn set_min_ms(&mut self, min_ms: u64, cx: &mut Context<Self>) {
+        if self.editor.set_min(min_ms) {
             cx.notify();
         }
     }
@@ -572,6 +588,43 @@ mod tests {
 
         editor.scrub(Segment::Hours, MAX_MS, 1);
         assert_eq!(editor.ms, MAX_MS, "a scrub stops at the largest time");
+    }
+
+    #[test]
+    fn a_floor_stops_edits_and_clamps_the_value() {
+        let mut editor = at(5_000);
+        assert!(!editor.set_min(2_000));
+        assert_eq!(editor.ms, 5_000, "a value above the floor stays put");
+        assert!(editor.set_min(6_000));
+        assert_eq!(editor.ms, 6_000, "raising the floor moves the value up");
+
+        editor.select(Segment::Seconds);
+        editor.step(-1);
+        editor.scrub(Segment::Seconds, 6_000, -2);
+        assert_eq!(editor.ms, 6_000, "steps and scrubs stop at the floor");
+
+        let mut editor = at(65_000);
+        editor.set_min(60_000);
+        editor.select(Segment::Minutes);
+        editor.clear_segment();
+        assert_eq!(editor.ms, 60_000, "clearing a segment clamps to the floor");
+
+        let mut editor = at(65_000);
+        editor.set_min(60_000);
+        editor.select(Segment::Minutes);
+        editor.input_digit(0);
+        assert_eq!(editor.ms, 60_000, "typed digits clamp to the floor");
+
+        let mut editor = at(MAX_MS);
+        editor.set_min(60_000);
+        editor.select(Segment::Millis);
+        editor.step(1);
+        assert_eq!(editor.ms, MAX_MS, "the ceiling still holds above the floor");
+
+        let mut editor = Editor::new();
+        editor.set_min(1_500);
+        editor.set_ms(100);
+        assert_eq!(editor.ms, 1_500, "loaded values clamp to the floor");
     }
 
     #[test]
