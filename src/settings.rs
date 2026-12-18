@@ -11,7 +11,7 @@ use crate::project::{self, Sort};
 
 /// The settings the Settings page edits. Missing keys read as defaults, so an
 /// older file keeps working after a new setting appears.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     /// The Project Browser's order on launch; its own sort control is session-only.
@@ -22,6 +22,8 @@ pub struct Settings {
     pub resume_downloads: bool,
     /// Transliterate Latin typed into the Sinhala fields; off types Latin as-is.
     pub sinhala_input: bool,
+    /// Units moved per pixel when dragging a Start/End time segment.
+    pub time_field_drag_speed: f32,
 }
 
 impl Default for Settings {
@@ -31,6 +33,7 @@ impl Default for Settings {
             auto_save: true,
             resume_downloads: false,
             sinhala_input: true,
+            time_field_drag_speed: 1.0,
         }
     }
 }
@@ -61,8 +64,12 @@ pub fn load(path: &Path) -> Settings {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Settings::default(),
         Err(error) => return warn_and_default(format!("Could not read settings: {error}")),
     };
-    match serde_json::from_str(&text) {
-        Ok(settings) => settings,
+    match serde_json::from_str::<Settings>(&text) {
+        Ok(mut settings) => {
+            settings.time_field_drag_speed =
+                crate::time_input::normalize_drag_speed(settings.time_field_drag_speed);
+            settings
+        }
         Err(error) => warn_and_default(format!("Could not read settings: {error}")),
     }
 }
@@ -113,6 +120,7 @@ mod tests {
             auto_save: false,
             resume_downloads: true,
             sinhala_input: false,
+            time_field_drag_speed: 2.0,
         };
         save(&settings, &path).unwrap();
         assert_eq!(load(&path), settings);
@@ -143,6 +151,17 @@ mod tests {
         assert!(!settings.auto_save);
         assert_eq!(settings.sort, Sort::Modified);
         assert!(!settings.resume_downloads);
+        assert_eq!(settings.time_field_drag_speed, 1.0);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn an_invalid_drag_speed_snaps_to_the_nearest_stop() {
+        let path = temp("drag-speed");
+        fs::write(&path, r#"{"time_field_drag_speed":0.0}"#).unwrap();
+        assert_eq!(load(&path).time_field_drag_speed, 1.0);
+        fs::write(&path, r#"{"time_field_drag_speed":3.0}"#).unwrap();
+        assert_eq!(load(&path).time_field_drag_speed, 2.0);
         let _ = fs::remove_file(path);
     }
 }

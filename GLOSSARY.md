@@ -51,7 +51,8 @@ _Avoid_: Text view, writer, transcript view, subtitle editor
 **Line dialog**:
 The modal opened by a Script line's Expand action or by double-clicking the line: its standard scrollable dialog body
 holds an unlabeled, spaced vertical form for the line's text, times and Voice, the shared **Player** with a leading
-**Render line** control, and the line's details; its footer offers Cancel and **Save Changes**.
+**Render line** control, and an **Overrun** warning whose close action fits its Timeframe when the audio is longer
+than it; its footer offers Cancel and **Save Changes**.
 _Avoid_: Expand dialog, details dialog, drawer, inspector
 
 **Save Changes**:
@@ -120,8 +121,8 @@ Running a Voice's Model over text to produce audio. Works offline once the Model
 _Avoid_: Inference, generation, run the model
 
 **Render**:
-Producing Script audio with each line's Voice: either a Render line or a Render all. One
-Synthesis or one Test voice Take is not a Render.
+Producing Script audio with each line's Voice: a Render line, the Editor's Render action,
+or a Force re-render. One Synthesis or one Test voice Take is not a Render.
 _Avoid_: Export, batch synthesis, generate
 
 **Render line**:
@@ -129,21 +130,39 @@ Producing one Script line's audio by synthesising its text with its Voice and wr
 line's WAV into the Project.
 _Avoid_: Single render, single-line synthesis, preview
 
-**Render all**:
-Rendering every Script line in order, each with its line's Voice, including lines that
-already have rendered audio, and writing one WAV per line into the Project. Lines without a
-usable Voice are skipped.
-_Avoid_: Batch render, export, generate all
+**Render action**:
+The Editor header's **Render** action: rendering every Script line with a usable Voice that
+does not yet have rendered audio, in order, and writing one WAV per line into the Project.
+Lines without a usable Voice are skipped, and existing audio is kept.
+_Avoid_: Render all, Re-render all, batch render, export, generate all
 
-**Re-render all**:
-Running Render all when every Script line already has rendered audio, replacing each line's
-WAV as it finishes. A failed or cancelled line keeps its previous WAV.
-_Avoid_: Retry, regenerate
+**Force re-render**:
+Running the Render action on every Script line with a usable Voice, including lines that
+already have rendered audio, replacing each line's WAV as it finishes. A failed or cancelled
+line keeps its previous WAV.
+_Avoid_: Re-render all, retry, regenerate
+
+**Timeframe**:
+A Script line's Start-to-End span. Untimed lines have none. Playback and Export trim a line's
+rendered audio to its Timeframe.
+_Avoid_: Slot, window, interval
+
+**Time field drag speed**:
+How far one pixel of horizontal drag moves the pressed Start or End time segment, as a
+multiplier chosen in Settings > Editor (0.25×, 0.5×, 1×, 2×, 4×; default 1× = one unit per
+pixel). It applies to the Composer and the Line dialog.
+_Avoid_: Drag threshold, scrub speed, sensitivity
+
+**Overrun**:
+Rendered audio longer than its line's Timeframe. The Script line marks Expand as a warning
+and the Line dialog alerts to it with a warning whose close action fits the Timeframe to the
+audio. Playback and Export still trim the audio to the Timeframe.
+_Avoid_: Too long, overflow, clipping
 
 **Rendered**:
 A Script line has rendered audio: a readable WAV in the Project for its current text and
 Voice. Changing the line's text or Voice makes it not rendered; changing its times does
-not.
+not. Rendered audio may Overrun its Timeframe and stays Rendered.
 _Avoid_: Done, complete, cached
 
 **Export dialog**:

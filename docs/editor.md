@@ -6,14 +6,16 @@ the next line pinned below it.
 ## Layout
 
 - The Page header shows the Project name with a muted Script status detail: idle
-  `12 lines · 3 rendered`, and during a render `Rendering 3 of 12…` (or
-  `Rendering line 3 of 12…` for one line). The right Controls hold **Render all** /
-  **Re-render all** or **Cancel**, then the primary **Export** action, which opens the
-  Export dialog. Render all is disabled when the Script is empty, a render is active (it
-  becomes Cancel) or no line has a usable Voice; Export is disabled while a render is active
-  or until at least one line has rendered audio. The page-level error, when there is one,
-  sits in a danger band directly beneath the header and includes a line playback failure
-  when the Line dialog is closed.
+  `12 lines · 3 rendered`, and during a batch render `Rendering 3 of 8…` counting the lines
+  in the started run (or `Rendering line 3 of 12…` for one line). The right Controls hold
+  the split **Render** action — its caret menu offers **Force re-render** — or **Cancel**,
+  then the primary **Export** action, which opens the Export dialog. Render is disabled when
+  the Script is empty, a render is active (it becomes Cancel), no line has a usable Voice,
+  or every renderable line already has rendered audio; Force re-render is disabled when the
+  Script is empty or has no usable Voice. Export is disabled while a render is active or
+  until at least one line has rendered audio. The page-level error, when there is one, sits
+  in a danger band directly beneath the header and includes a line playback failure when
+  the Line dialog is closed.
 - The body is a vertical stack with no outer padding: the Script list fills the space and
   scrolls on its own; the composer is pinned to the bottom and never scrolls.
 - The list has no column heading or line numbers and is virtualized: only the rows in
@@ -53,22 +55,25 @@ the next line pinned below it.
   them, and a circular up-arrow button on the end edge.
   The button is disabled while the draft is empty or a render is active; its tooltip and
   accessibility label read Add line, or Save Changes while a line is loaded.
+  Dragging horizontally on a Start or End segment scrubs it at the **Time field drag speed**
+  chosen in Settings > Editor (0.25×, 0.5×, 1×, 2×, 4×; default 1× moves the pressed
+  segment one unit per pixel). The Line dialog's Start/End fields use the same speed.
 
 ## Rendering and rendered audio
 
-- **Render line** renders one Script line; **Render all** renders every Script line in order,
-  each with its line's Voice, writing one WAV per line to `<Project>/audio/NNNN.wav`
-  (numbered from 1, zero-padded to four digits). Render all always runs every line,
-  including lines that already have audio and previously skipped or failed lines; lines
-  without a usable Voice are skipped. A re-render overwrites each line's WAV as it
-  succeeds.
-- The header action reads **Re-render all** once every Script line has rendered audio,
-  otherwise **Render all**. Starting either writes every line again; both are disabled while
-  a render is active.
-- Only one render runs at a time. While Render all is active the header control becomes
-  **Cancel**; while Render line is active that row's Render line control becomes a busy
-  cancel control. All other render controls are disabled and a line in the active render is
-  not playable until it settles. Starting a render stops playback.
+- **Render line** renders one Script line; the header **Render** action renders every Script
+  line with a usable Voice that does not yet have rendered audio, in Script order, writing
+  one WAV per line to `<Project>/audio/NNNN.wav` (numbered from 1, zero-padded to four
+  digits). Lines without a usable Voice are skipped, and already-rendered audio is kept.
+  **Force re-render** in Render's caret menu runs every Script line with a usable Voice,
+  including lines that already have rendered audio, replacing each line's WAV only as it
+  succeeds; a failed or cancelled line keeps its previous WAV.
+- Render is disabled once every line with a usable Voice has rendered audio; Force
+  re-render is always available when any line has a usable Voice. Only one render runs at a
+  time. While a batch render is active the header control becomes **Cancel**; while Render
+  line is active that row's Render line control becomes a busy cancel control. All other
+  render controls are disabled and a line in the active render is not playable until it
+  settles. Starting a render stops playback.
 - While any render is active the Script is locked: the Composer fields and submit are
   disabled, single-click row edits do nothing, double-click still opens the read-only Line
   dialog, Delete stays visible but disabled in the row context menu, and the Line dialog
@@ -83,19 +88,29 @@ the next line pinned below it.
   Deleting a line removes its WAV and renumbers later WAVs down one slot so remaining lines
   keep their audio; out-of-range WAVs are ignored and a new line never inherits a stale one.
   Corrupt or unreadable WAVs count as not rendered.
+- Duration is checked from rendered audio, not estimated from text. A line whose WAV is
+  longer than its timeframe (`End − Start`) is an **overrun**: its **Expand** icon turns
+  warning yellow and its tooltip and accessibility label name the overrun, and the Line
+  dialog shows a warning alert beneath the Player naming the audio duration, timeframe and
+  target End; closing the warning sets the draft End to `Start + audio duration`. While the
+  dialog is read-only the alert shows no close action and says playback and Export trim the
+  end to fit. Saving that End clears the alert
+  and yellow Expand without re-rendering. The full generated WAV stays on disk; row and Line
+  dialog playback and Export stop at the timeframe, and the Line dialog player's times,
+  slider and waveform reflect the trimmed length. Untimed lines have no warning or trim.
+  Editing Start or End re-evaluates the overrun without re-rendering; the Line dialog
+  reflects draft times before saving.
 - A failed or cancelled render attempt preserves any existing WAV. A failure shows
-  `Last render failed: <cause>` in the row's added danger line and `Rendered — last attempt failed: <cause>` (or
-  `Not rendered — last attempt failed: <cause>` when there was no audio) in the Line dialog;
-  the cause is session-only and clears on the next render attempt or edit. A cancellation
-  returns the line to its previous rendered state without error. Failures and write errors
-  are written to the Log under the Synthesis source.
+  `Last render failed: <cause>` in the row's added danger line; the cause is session-only and
+  clears on the next render attempt for that line or edit. A cancellation returns the line
+  to its previous rendered state without error. Failures and write errors are written to
+  the Log under the Synthesis source.
 - The existing composer behaviours remain: typing and Enter adds a line at the bottom and
   scrolls to it; committing collapses breaks and repeated spaces to one space; clicking a
   row loads its four values into the Composer when idle; Start/End accept
-  `MM:SS.mmm`, `MM:SS` or plain seconds and display canonically; invalid times or blank text
-  are refused inline; the speaking-time advisory shows
-  `Needs about 2.8 s — the line has 2.0 s.`; Escape clears the draft; the Voice menu lists
-  only downloaded Voices, each with its Model dot; untimed legacy lines show `—`; Delete is immediate from the row
+  `MM:SS.mmm`, `MM:SS` or plain seconds and display canonically; blank text
+  is refused inline; Escape clears the draft; the Voice menu lists only downloaded Voices,
+  each with its Model dot; untimed legacy lines show `—`; Delete is immediate from the row
   context menu with no confirmation or undo.
 
 ## Export dialog
@@ -106,8 +121,9 @@ the next line pinned below it.
 - Its details block uses labelled rows: `Project`, `Lines`, `Rendered` and `Not rendered`,
   followed by a progress bar showing the rendered share and the `Export as` WAV / MP3 choice.
 - Its footer puts `Close` flush left and `Export` flush right. Export joins every currently
-  rendered line in Script order with 250 ms of silence between lines; unrendered lines are
-  left out. The save path and name rules, mixed-sample-rate refusal, background save prompt
+  rendered line in Script order with 250 ms of silence between lines, trimming each timed
+  line to its `End − Start` timeframe; unrendered lines are left out. Untimed lines are not
+  trimmed. The save path and name rules, mixed-sample-rate refusal, background save prompt
   and encode, and Log writes are unchanged. While the save prompt is open or encoding runs,
   every dismiss path is blocked, both footer actions are disabled, and `Export` reads
   `Exporting…`; the dialog shows no success outcome and late results after closing the
@@ -128,13 +144,15 @@ the next line pinned below it.
   of `max(selector width, 160px)`), and the shared compact `සිං`/`EN` Input mode
   toggle at the end. Field labels are omitted;
   `gap_3` spacing separates the form groups, `gap_2` separates the controls in the row, and
-  `gap_4` separates the form, player and details sections while accessible names remain.
+  `gap_4` separates the form, Player and warning sections while accessible names remain.
   Growing the Text field makes the standard dialog body scroll as it overflows.
-  Validation, silent refusals and the speaking-time advisory show inline under the fields.
+  Validation and silent refusals show inline under the fields.
+  An overrun warning alert sits beneath the Player; its close action sets the draft End to
+  `Start + audio duration`, and it has no close action while the dialog is read-only.
   Pressing Enter in the fields or **Save Changes** validates, commits the change, saves
   under the Auto-save rule and closes the dialog; Cancel or Escape discards. While a render
-  is active the form is read-only and Save Changes is disabled, but details and settled
-  audio playback remain available.
+  is active the form is read-only and Save Changes is disabled, but settled audio playback
+  remains available.
 - The player carries the row's 28px **Render line** icon control before the 28px circular
   Play/Pause button: `AudioLines` while renderable, a busy ring while the line waits in a
   batch render, and a `Square` cancel control while this line renders. It is disabled with
@@ -160,13 +178,6 @@ the next line pinned below it.
   closing the dialog stops playback and hides the row ring. A line with no audio, or one
   still queued/rendering, has an inactive player. Playback errors show inline in the
   dialog player when open, or in the Editor danger band when closed.
-- The details block lists labelled rows: `Line` (`3 of 12`), `Start`, `End`, `Duration`
-  (End − Start, `HH:MM:SS.mmm`), `Needs` (speaking-time estimate, e.g. `about 2.8 s`),
-  `Voice` (with `(not downloaded)` when missing), `Render` (`Not rendered`,
-  `Not rendered — No Voice`, `Not rendered — Voice not downloaded`, `Waiting`,
-  `Loading model…`, `Rendering…`, `Rendered`, or
-  `Rendered — last attempt failed: <cause>`), `Audio` (actual WAV duration as
-  `HH:MM:SS.mmm`, or `—`) and `File` (`audio/0003.wav`, or `—`).
 
 ## Saving
 
