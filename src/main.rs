@@ -27,18 +27,17 @@ use gpui_kit::component::{theme::Theme, TitleBar};
 use gpui_kit::*;
 
 fn main() {
+    let _log_guard = logging::init();
+    logging::install_panic_hook();
+    tracing::info!(
+        source = "app",
+        "Bedub {} started",
+        env!("CARGO_PKG_VERSION")
+    );
+
     application()
         .with_assets(assets::Assets)
         .run(|cx: &mut App| {
-            logging::init();
-            logging::install_panic_hook();
-            logging::Entry::new(
-                logging::Level::Info,
-                logging::Source::App,
-                format!("Bedub {} started", env!("CARGO_PKG_VERSION")),
-            )
-            .write();
-
             init(cx);
             bind_keys(cx);
 

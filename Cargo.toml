@@ -13,6 +13,9 @@ sha2 = "0.10"
 ureq = { version = "2.12", default-features = false, features = ["tls"] }
 rodio = { version = "0.23", default-features = false, features = ["playback", "wav"] }
 mp3lame-encoder = "0.3"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["registry", "fmt", "json"] }
+tracing-appender = "0.2"
 
 [dev-dependencies]
 gpui-kit = { version = "0.12.0", features = ["test-support"] }

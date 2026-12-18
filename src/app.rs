@@ -690,15 +690,19 @@ pub(crate) fn voice_label(voice: Option<&str>, downloaded: &[&str]) -> String {
 }
 
 fn log_render_failure(model: Option<usize>, cause: &str) {
-    let entry = LogEntry::new(LogLevel::Error, LogSource::Synthesis, cause.to_owned());
     match model {
-        Some(model) => entry.model(models::CATALOGUE[model].repo).write(),
-        None => entry.write(),
+        Some(model) => tracing::error!(
+            source = "synthesis",
+            model = %models::CATALOGUE[model].repo,
+            "{}",
+            cause
+        ),
+        None => tracing::error!(source = "synthesis", "{}", cause),
     }
 }
 
 fn log_export_failure(cause: &str) {
-    LogEntry::new(LogLevel::Error, LogSource::Synthesis, cause.to_owned()).write();
+    tracing::error!(source = "synthesis", "{}", cause);
 }
 
 /// One control a Download queue row can offer.
@@ -1191,7 +1195,7 @@ impl BedubApp {
                 .update(cx, |this, _| this.save_script())
                 .unwrap_or(true);
             if saved {
-                LogEntry::new(LogLevel::Info, LogSource::App, "Bedub closing").write();
+                tracing::info!(source = "app", "Bedub closing");
             }
             saved
         });
@@ -1320,12 +1324,7 @@ impl BedubApp {
     /// this run rather than blocking the UI.
     fn persist_settings(&mut self, cx: &mut Context<Self>) {
         if let Err(error) = settings::save(&self.settings, &self.settings_path) {
-            LogEntry::new(
-                LogLevel::Warn,
-                LogSource::App,
-                format!("Could not save settings: {error}"),
-            )
-            .write();
+            tracing::warn!(source = "app", "Could not save settings: {}", error);
         }
         cx.notify();
     }
@@ -1414,27 +1413,25 @@ impl BedubApp {
 
     /// Creates the Project and lists it; an error stays with the dialog.
     fn create_project(&mut self, name: &str, location: &str) -> Result<(), String> {
+        let _span = tracing::info_span!("project.create").entered();
         let project = self.store.create(name, &PathBuf::from(location.trim()))?;
-        LogEntry::new(LogLevel::Info, LogSource::Project, "Created project")
-            .project(project.id)
-            .write();
+        tracing::info!(source = "project", project = %project.id, "Created project");
         self.error = None;
         self.reload();
         Ok(())
     }
 
     fn open_project(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let _span = tracing::info_span!("project.open", project = %id).entered();
         match self.store.touch(id) {
             Ok(project) => {
-                LogEntry::new(LogLevel::Info, LogSource::Project, "Opened project")
-                    .project(project.id.clone())
-                    .write();
+                tracing::info!(source = "project", project = %project.id, "Opened project");
                 self.show_editor(&project, window, cx);
                 self.history.record(Location::Editor(id.to_owned()));
                 cx.notify();
             }
             Err(e) => {
-                LogEntry::new(LogLevel::Error, LogSource::Project, e.clone()).write();
+                tracing::error!(source = "project", "{}", e);
                 self.error = Some(e);
             }
         }
@@ -1638,13 +1635,12 @@ impl BedubApp {
             cx.notify();
             return;
         }
+        let _span = tracing::info_span!("project.close").entered();
         let id = self.open.as_ref().map(|project| project.id.clone());
         self.apply_location(&Location::Browser, window, cx);
         self.history.record(Location::Browser);
         if let Some(id) = id {
-            LogEntry::new(LogLevel::Info, LogSource::Project, "Closed project")
-                .project(id)
-                .write();
+            tracing::info!(source = "project", project = %id, "Closed project");
         }
         cx.notify();
     }
@@ -2098,9 +2094,12 @@ impl BedubApp {
                         view.update(cx, |view, cx| view.completed(path, &bytes, window, cx));
                     }
                     Err(cause) => {
-                        LogEntry::new(LogLevel::Error, LogSource::Synthesis, cause.clone())
-                            .model(models::CATALOGUE[index].repo)
-                            .write();
+                        tracing::error!(
+                            source = "synthesis",
+                            model = %models::CATALOGUE[index].repo,
+                            "{}",
+                            cause
+                        );
                         view.update(cx, |view, cx| view.failed(cause, cx));
                     }
                 }
@@ -2438,7 +2437,7 @@ impl BedubApp {
 
     fn exit_app(&mut self, cx: &mut Context<Self>) {
         if self.save_script() {
-            LogEntry::new(LogLevel::Info, LogSource::App, "Bedub exiting").write();
+            tracing::info!(source = "app", "Bedub exiting");
             cx.quit();
         } else {
             cx.notify();
@@ -2485,6 +2484,7 @@ impl BedubApp {
         let Some(project) = self.open.clone() else {
             return true;
         };
+        let _span = tracing::info_span!("project.save", project = %project.id).entered();
         match self.store.save_script(&project.id, &project.script) {
             Ok(saved) => {
                 self.open = Some(saved);
@@ -2493,9 +2493,7 @@ impl BedubApp {
                 true
             }
             Err(e) => {
-                LogEntry::new(LogLevel::Error, LogSource::Project, e.clone())
-                    .project(project.id.clone())
-                    .write();
+                tracing::error!(source = "project", project = %project.id, "{}", e);
                 self.error = Some(e);
                 false
             }
@@ -2666,7 +2664,7 @@ impl BedubApp {
             .store
             .shift_line_audio_after_delete(&project_id, index, old_len)
         {
-            LogEntry::new(LogLevel::Error, LogSource::Synthesis, cause.clone()).write();
+            tracing::error!(source = "synthesis", "{}", cause);
             self.error = Some(cause);
             cx.notify();
             return;
@@ -2778,17 +2776,14 @@ impl BedubApp {
     }
 
     fn delete_project(&mut self, id: &str, cx: &mut Context<Self>) {
+        let _span = tracing::info_span!("project.delete", project = %id).entered();
         match self.store.delete(id) {
             Ok(()) => {
-                LogEntry::new(LogLevel::Info, LogSource::Project, "Deleted project")
-                    .project(id.to_owned())
-                    .write();
+                tracing::info!(source = "project", project = %id, "Deleted project");
                 self.error = None;
             }
             Err(e) => {
-                LogEntry::new(LogLevel::Error, LogSource::Project, e.clone())
-                    .project(id.to_owned())
-                    .write();
+                tracing::error!(source = "project", project = %id, "{}", e);
                 self.error = Some(e);
             }
         }
@@ -3185,12 +3180,11 @@ impl BedubApp {
                         .label("Open folder")
                         .on_click(|_, _, _| {
                             if let Err(error) = logging::open_folder(&app_data_dir()) {
-                                LogEntry::new(
-                                    LogLevel::Warn,
-                                    LogSource::App,
-                                    format!("Could not open the data folder: {error}"),
-                                )
-                                .write();
+                                tracing::warn!(
+                                    source = "app",
+                                    "Could not open the data folder: {}",
+                                    error
+                                );
                             }
                         }),
                 )
@@ -3297,9 +3291,6 @@ impl BedubApp {
             .child(header)
             .when_some(self.error.clone(), |this, error| {
                 this.child(page_error(cx, error))
-            })
-            .when_some(logging::failure(), |this, failure| {
-                this.child(page_error(cx, failure))
             })
             .child(body)
             .into_any_element()
@@ -3411,21 +3402,10 @@ impl BedubApp {
             // The trigger is the last control on the bar, so the menu grows leftwards.
             .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
                 let open = app.clone();
-                let clear = app.clone();
                 menu.min_w(px(180.))
                     .item(PopupMenuItem::new("Open folder").on_click(move |_, _, cx| {
                         open.update(cx, |this, _| this.open_log_folder());
                     }))
-                    .separator()
-                    .item(
-                        PopupMenuItem::new("Clear")
-                            .danger()
-                            .on_click(move |_, window, cx| {
-                                clear.update(cx, |this, cx| {
-                                    this.open_clear_logs_dialog(window, cx);
-                                });
-                            }),
-                    )
             })
             .into_any_element()
     }
@@ -3531,67 +3511,9 @@ impl BedubApp {
         )
     }
 
-    fn open_clear_logs_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let app = cx.entity().downgrade();
-        window.open_alert_dialog(cx, move |alert, _, cx| {
-            let app = app.clone();
-            alert
-                .bg(cx.theme().popover)
-                .pb(px(0.))
-                .title("Clear logs?")
-                .description("This deletes every saved log entry. This cannot be undone.")
-                .footer(
-                    dialog_footer(cx)
-                        .child(
-                            Button::new("clear-logs-cancel")
-                                .label("Cancel")
-                                .flex_1()
-                                .on_click(|_, window, cx| window.close_dialog(cx)),
-                        )
-                        .child(
-                            Button::new("clear-logs-confirm")
-                                .label("Clear")
-                                .danger()
-                                .flex_1()
-                                .on_click(move |_, window, cx| {
-                                    window.close_dialog(cx);
-                                    let _ = app.update(cx, |this, cx| this.clear_logs(cx));
-                                }),
-                        ),
-                )
-        });
-    }
-
-    fn clear_logs(&mut self, cx: &mut Context<Self>) {
-        match logging::clear(&self.logs_dir) {
-            Ok(()) => {
-                // A snapshot still loading must not repaint entries Clear just deleted;
-                // the restarted tail bumps the generation before that load can resume.
-                self.logs_loading = false;
-                self.logs_entries.clear();
-                self.logs_visible.clear();
-                self.error = None;
-                LogEntry::new(LogLevel::Info, LogSource::App, "Cleared logs").write();
-                // Drop entries the feed buffered before Clear, so the restarted tail
-                // cannot repaint them.
-                self.logs_sub = Some(logging::subscribe());
-                self.start_logs_tail(cx);
-            }
-            Err(error) => {
-                self.error = Some(format!("Could not clear the log: {error}"));
-            }
-        }
-        cx.notify();
-    }
-
     fn open_log_folder(&mut self) {
         if let Err(error) = logging::open_folder(&self.logs_dir) {
-            LogEntry::new(
-                LogLevel::Error,
-                LogSource::App,
-                format!("Could not open the log folder: {error}"),
-            )
-            .write();
+            tracing::error!(source = "app", "Could not open the log folder: {}", error);
         }
     }
 
@@ -4392,6 +4314,8 @@ impl BedubApp {
             return;
         };
         let project_id = project_id.to_owned();
+        let export_span =
+            tracing::info_span!("export", source = "synthesis", project = %project_id);
         self.render_export.running = true;
         self.render_export.result = None;
         cx.notify();
@@ -4399,7 +4323,10 @@ impl BedubApp {
             let path = target.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { export::write(&folder, &target, format, &lines) })
+                .spawn(async move {
+                    let _guard = export_span.enter();
+                    export::write(&folder, &target, format, &lines)
+                })
                 .await
                 .map(|()| path);
             let _ = this.update(cx, |this, cx| {
@@ -5460,7 +5387,7 @@ mod tests {
     };
     use crate::{
         downloads::{self, Download, DownloadState, Downloads},
-        logging::{Entry as LogEntry, Level as LogLevel, Source as LogSource, FILE_NAME},
+        logging::{Entry as LogEntry, Level as LogLevel, Source as LogSource},
         models::{self, Model},
         project::{app_data_dir, now_millis, Project, Sort, Store},
         synthesis::{CancelToken, Finished, JobState, Outcome, Runner, Synthesis, SHARED_SENTENCE},
@@ -5484,6 +5411,7 @@ mod tests {
         sync::{Arc, Condvar, Mutex},
         time::Duration,
     };
+    use tracing_subscriber::layer::SubscriberExt as _;
 
     const UI_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -5924,17 +5852,14 @@ mod tests {
     ) -> (AnyWindowHandle, Entity<BedubApp>, PathBuf) {
         let dir = std::env::temp_dir().join(format!("bedub-logs-page-{label}-{}", now_millis()));
         fs::create_dir_all(&dir).unwrap();
-        let entries = [
-            LogEntry::new(LogLevel::Info, LogSource::App, "Bedub started"),
-            LogEntry::new(LogLevel::Info, LogSource::Project, "Opened project").project("42"),
-            LogEntry::new(LogLevel::Error, LogSource::Download, "Download failed").model("repo"),
-        ];
-        let mut lines = String::new();
-        for entry in &entries {
-            lines.push_str(&serde_json::to_string(entry).unwrap());
-            lines.push('\n');
-        }
-        fs::write(dir.join(FILE_NAME), lines).unwrap();
+        let lines = [
+            r#"{"timestamp":"2026-12-18T10:00:00.000Z","level":"INFO","message":"Bedub started","source":"app","target":"bedub"}"#,
+            r#"{"timestamp":"2026-12-18T10:00:01.000Z","level":"INFO","message":"Opened project","source":"project","project":"42","target":"bedub"}"#,
+            r#"{"timestamp":"2026-12-18T10:00:02.000Z","level":"ERROR","message":"Download failed","source":"download","model":"repo","target":"bedub"}"#,
+        ]
+        .join("\n")
+            + "\n";
+        fs::write(dir.join("bedub.2026-12-18.jsonl"), lines).unwrap();
 
         let (window, app) = open_bedub(cx);
         app.update(cx, |app, _| app.logs_dir = dir.clone());
@@ -12059,8 +11984,8 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    async fn logs_overflow_menu_clears_the_entries(cx: &mut TestAppContext) {
-        let (window, app, dir) = open_logs_page(cx, "overflow").await;
+    async fn logs_overflow_menu_only_offers_open_folder(cx: &mut TestAppContext) {
+        let (window, _app, dir) = open_logs_page(cx, "overflow").await;
 
         cx.update_window(window, |_, window, cx| {
             window.click("logs-more-actions", cx);
@@ -12069,32 +11994,13 @@ mod tests {
                 window.try_find("popup-menu").is_some(),
                 "the page's more actions open"
             );
-            let open = window.within("popup-menu").find_by_label("Open folder");
-            let clear = window.within("popup-menu").find_by_label("Clear");
+            window.within("popup-menu").find_by_label("Open folder");
             assert!(
-                open.bounds().top() < clear.bounds().top(),
-                "Open folder leads and Clear follows"
+                window.try_find_by_label("Clear").is_none(),
+                "Clear is not offered"
             );
-            window.within("popup-menu").click(2usize, cx); // Open folder, separator, Clear
         })
         .unwrap();
-        cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            assert!(
-                window.try_find("clear-logs-confirm").is_some(),
-                "Clear asks before deleting the Log"
-            );
-            window.click("clear-logs-confirm", cx);
-        })
-        .unwrap();
-        assert!(
-            !dir.join(FILE_NAME).exists(),
-            "Clear deletes the page's folder, not the real one"
-        );
-        assert!(
-            cx.update(|cx| app.read(cx).logs_entries.is_empty()),
-            "the page's entry list is empty after Clear"
-        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -13194,6 +13100,7 @@ mod tests {
 
     #[gpui_kit::test]
     async fn a_failed_generation_stays_inline_and_can_retry(cx: &mut TestAppContext) {
+        crate::logging::ensure_test_subscriber();
         let (window, app) = open_bedub(cx);
         open_settings_from_the_file_menu(cx, window, &app).await;
         select_settings_section(cx, window, SettingsSection::Models);
@@ -13207,12 +13114,15 @@ mod tests {
         {
             let calls = Arc::clone(&calls);
             let entries = Arc::clone(&entries);
+            let subscriber =
+                tracing_subscriber::registry().with(crate::logging::LogLayer::new(move |entry| {
+                    entries.lock().unwrap().push(entry)
+                }));
             app.update(cx, move |app, _| {
-                app.synthesis = Synthesis::with_runner_and_log(
-                    PathBuf::from("synthesis"),
-                    Box::new(FailingEngine { cause, calls }),
-                    move |entry| entries.lock().unwrap().push(entry),
-                );
+                let runner = Box::new(FailingEngine { cause, calls });
+                app.synthesis = tracing::subscriber::with_default(subscriber, || {
+                    Synthesis::with_runner(PathBuf::from("synthesis"), runner)
+                });
             });
         }
         open_test_voice(window, cx);

@@ -7,10 +7,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    logging::{Entry, Level, Source},
-    project::{self, Sort},
-};
+use crate::project::{self, Sort};
 
 /// The settings the Settings page edits. Missing keys read as defaults, so an
 /// older file keeps working after a new setting appears.
@@ -80,7 +77,7 @@ pub fn save(settings: &Settings, path: &Path) -> Result<(), String> {
 }
 
 fn warn_and_default(message: String) -> Settings {
-    Entry::new(Level::Warn, Source::App, message).write();
+    tracing::warn!(source = "app", "{}", message);
     Settings::default()
 }
 
