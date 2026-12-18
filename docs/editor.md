@@ -22,8 +22,9 @@ the next line pinned below it.
   (44px tall; 64px with a failure line) with `px_4 py_2`, 1px bottom borders, and one
   horizontal line at 12px: muted `Start → End` in Geist Mono at natural width, a natural
   `·`, the `72px` Voice slot holding a Model badge, then the line's text in Noto Sans
-  Sinhala on one line with an ellipsis and the full text in its tooltip and accessible
-  label, then the controls with 2px gaps. A downloaded Voice shows its 20px badge — its
+  Sinhala on one line with an ellipsis and the full text in a tooltip that appears only over
+  the rendered text (not the empty row space after it) and in the accessible label, then the
+  controls with 2px gaps. A downloaded Voice shows its 20px badge — its
   name in the Model colour on a tinted, bordered pill; a known Model that is
   not downloaded shows the same badge dimmed to 50%, with `Name (not downloaded)` in its
   tooltip and row accessible label. A Voice not in the catalogue shows muted
@@ -119,12 +120,16 @@ the next line pinned below it.
   when its content outgrows the window, keeping the title and footer fixed and showing the
   kit's vertical scrollbar.
 - The dialog uses its own vertical form instead of the Composer's compact one-row box: a
-  taller `Text` field in Noto Sans Sinhala, `Start` and `End` side by side in Geist Mono,
-  then the Voice selector (Model dot before the closed label and beside each menu option;
-  its menu drops below the selector at the selector's width) with the shared `සිං`/`EN`
-  Input mode toggle beside it. Field labels are omitted;
-  `gap_3` spacing separates the form groups, `gap_2` separates Voice from the toggle, and
+  `Text` field in Noto Sans Sinhala that opens 96px tall and can be resized by dragging the
+  handle along its bottom edge (`96px`–`400px`, resetting each time the dialog opens), then
+  one row with natural-width `Start` and `End` fields in Geist Mono, the Voice selector
+  taking the remaining width (Model dot before the closed label and beside each menu option;
+  a long name truncates with an ellipsis; its menu drops below the selector at the selector's
+  width, with a `160px` minimum tray width), and the shared compact `සිං`/`EN` Input mode
+  toggle at the end. Field labels are omitted;
+  `gap_3` spacing separates the form groups, `gap_2` separates the controls in the row, and
   `gap_4` separates the form, player and details sections while accessible names remain.
+  Growing the Text field makes the standard dialog body scroll as it overflows.
   Validation, silent refusals and the speaking-time advisory show inline under the fields.
   Pressing Enter in the fields or **Save Changes** validates, commits the change, saves
   under the Auto-save rule and closes the dialog; Cancel or Escape discards. While a render
