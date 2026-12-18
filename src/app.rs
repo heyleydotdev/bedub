@@ -7196,8 +7196,7 @@ mod tests {
                     tick.top() >= slider.bottom() - px(1.),
                     "tick {index} sits under the slider track"
                 );
-                let stop =
-                    slider.left().as_f32() + slider.size.width.as_f32() * index as f32 / 4.;
+                let stop = slider.left().as_f32() + slider.size.width.as_f32() * index as f32 / 4.;
                 let center = tick.left().as_f32() + tick.size.width.as_f32() / 2.;
                 assert!(
                     (center - stop).abs() <= 1.,
@@ -12612,6 +12611,46 @@ mod tests {
         assert_eq!(stored.start_ms, Some(2_000));
         assert_eq!(stored.end_ms, Some(3_000), "committing saves the edit");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    async fn a_malformed_saved_line_renders_without_edits_without_rewriting_storage(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "malformed-render-no-edits");
+        let root = std::env::temp_dir().join(format!("bedub-malformed-render-{}", now_millis()));
+        store_test_voice_model(&app, &root, cx);
+        let malformed = ScriptLine {
+            text: "Backwards".to_owned(),
+            start_ms: Some(2_000),
+            end_ms: Some(1_000),
+            voice: Some(models::CATALOGUE[0].voice.name.to_owned()),
+        };
+        open_editor_with_script(cx, window, &app, &project, std::slice::from_ref(&malformed));
+        open_line_dialog(cx, window, 0);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("line-dialog-end").value(), Some("00:00:02.000"));
+            assert_ne!(window.find("line-dialog-render").disabled(), Some(true));
+            window.click("line-dialog-render", cx);
+            window.render_frame(cx);
+            assert!(
+                !drawn(window, "The end time must come after the start time."),
+                "opening a clamped malformed line is not an edit"
+            );
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            drawn(window, "1 line \u{00b7} 1 rendered")
+        })
+        .await;
+        let stored = cx.read(|cx| app.read(cx).open.as_ref().unwrap().script[0].clone());
+        assert_eq!(
+            stored, malformed,
+            "rendering without edits keeps the saved line"
+        );
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[gpui_kit::test]
