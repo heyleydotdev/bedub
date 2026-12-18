@@ -104,6 +104,7 @@ impl LineDialog {
             state.set_min_ms(start_ms, cx);
             state.set_ms(end_ms, cx);
         });
+        let end_ms = end.read(cx).ms();
         let text = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder("Type the line")
