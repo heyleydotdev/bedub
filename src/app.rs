@@ -12480,8 +12480,67 @@ mod tests {
         let script = cx.read(|cx| app.read(cx).open.as_ref().unwrap().script.clone());
         assert_eq!(script.len(), 1, "Enter in a time field submits the draft");
         assert_eq!(script[0].start_ms, Some(0));
-        assert_eq!(script[0].end_ms, Some(2_000));
+        assert_eq!(
+            script[0].end_ms,
+            Some(30_000),
+            "raising Start past the default End pushed End up to Start"
+        );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn a_malformed_saved_line_opens_with_end_clamped_without_rewriting_storage(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "malformed-end-floor");
+        let malformed = ScriptLine {
+            text: "Backwards".to_owned(),
+            start_ms: Some(2_000),
+            end_ms: Some(1_000),
+            voice: None,
+        };
+        open_editor_with_script(cx, window, &app, &project, &[malformed.clone()]);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("script-line-0", cx);
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("composer-start").value(), Some("00:00:02.000"));
+            assert_eq!(
+                window.find("composer-end").value(),
+                Some("00:00:02.000"),
+                "the Composer opens with End clamped to Start"
+            );
+        })
+        .unwrap();
+        open_line_dialog(cx, window, 0);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("line-dialog-end").value(),
+                Some("00:00:02.000"),
+                "the Line dialog opens with End clamped to Start"
+            );
+        })
+        .unwrap();
+        let stored = cx.read(|cx| app.read(cx).open.as_ref().unwrap().script[0].clone());
+        assert_eq!(
+            stored, malformed,
+            "opening the line does not rewrite storage"
+        );
+        cx.update_window(window, |_, window, cx| {
+            window.click("line-dialog-end-seconds", cx);
+            window.press("up", cx);
+            window.press("enter", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let stored = cx.read(|cx| app.read(cx).open.as_ref().unwrap().script[0].clone());
+        assert_eq!(stored.start_ms, Some(2_000));
+        assert_eq!(stored.end_ms, Some(3_000), "committing saves the edit");
         let _ = fs::remove_dir_all(&dir);
     }
 
