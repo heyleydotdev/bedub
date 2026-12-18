@@ -609,6 +609,18 @@ mod tests {
         editor.clear_segment();
         assert_eq!(editor.ms, 60_000, "clearing a segment clamps to the floor");
 
+        let mut editor = at(65_000);
+        editor.set_min(60_000);
+        editor.select(Segment::Minutes);
+        editor.input_digit(0);
+        assert_eq!(editor.ms, 60_000, "typed digits clamp to the floor");
+
+        let mut editor = at(MAX_MS);
+        editor.set_min(60_000);
+        editor.select(Segment::Millis);
+        editor.step(1);
+        assert_eq!(editor.ms, MAX_MS, "the ceiling still holds above the floor");
+
         let mut editor = Editor::new();
         editor.set_min(1_500);
         editor.set_ms(100);
