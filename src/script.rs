@@ -1,5 +1,7 @@
 //! A Script's lines: their text, timing and Voice.
 
+use std::time::Duration;
+
 use serde::{Deserialize, Deserializer, Serialize};
 
 /// One Script line: a timed unit of speech, spoken by one Voice.
@@ -63,25 +65,11 @@ pub fn format_time(ms: u64) -> String {
 /// How long a new line lasts when its End is left at the default.
 pub const DEFAULT_LINE_MS: u64 = 2_000;
 
-/// Speech lead-in before the first letter, measured on the Sanjaya Voice.
-const ESTIMATE_LEAD_IN_MS: u64 = 600;
-/// Speaking time per romanized letter, measured on the Sanjaya Voice.
-const ESTIMATE_PER_LETTER_MS: u64 = 82;
-/// A punctuation mark pauses for about this many letters' worth of time.
-const ESTIMATE_PAUSE_LETTERS: u64 = 6;
-
-/// The time a line's text is expected to need when spoken.
-///
-/// Calibrated on the Sanjaya Voice: about 0.6 s of lead-in plus 82 ms per
-/// romanized letter, and each punctuation mark pauses for about six letters.
-pub fn estimate_ms(text: &str) -> u64 {
-    let romanized = crate::romanizer::sinhala_to_roman(text);
-    let letters = romanized.chars().filter(|c| c.is_alphabetic()).count() as u64;
-    let pauses = romanized
-        .chars()
-        .filter(|c| c.is_ascii_punctuation())
-        .count() as u64;
-    ESTIMATE_LEAD_IN_MS + (letters + ESTIMATE_PAUSE_LETTERS * pauses) * ESTIMATE_PER_LETTER_MS
+/// A line's timeframe: the span from Start to End, when both are set and End follows Start.
+pub fn timeframe(line: &ScriptLine) -> Option<Duration> {
+    let start = line.start_ms?;
+    let end = line.end_ms?;
+    (end > start).then(|| Duration::from_millis(end - start))
 }
 
 /// The next draft's Start, End and Voice, from the Script so far.
@@ -115,26 +103,6 @@ pub fn editable_times(line: &ScriptLine) -> (u64, u64) {
     (start, end)
 }
 
-/// The speaking-time advisory for a draft, or `None` when it fits or has no text.
-pub fn speaking_advisory(text: &str, start: u64, end: u64) -> Option<String> {
-    if text.trim().is_empty() || end <= start {
-        return None;
-    }
-    let estimate = estimate_ms(text);
-    (estimate > end - start).then(|| {
-        format!(
-            "Needs about {:.1} s \u{2014} the line has {:.1} s.",
-            estimate as f64 / 1_000.0,
-            (end - start) as f64 / 1_000.0
-        )
-    })
-}
-
-/// The message a line form shows: a refusal first, then any speaking-time advisory.
-pub fn feedback_message(error: Option<String>, text: &str, start: u64, end: u64) -> Option<String> {
-    error.or_else(|| speaking_advisory(text, start, end))
-}
-
 /// The line a composer draft describes, or the inline message that refuses it.
 pub fn line_from_fields(
     start: u64,
@@ -164,25 +132,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_lines_estimate_grows_with_its_letters_and_punctuation() {
-        assert_eq!(estimate_ms(""), 600, "a line always has the lead-in");
-        assert_eq!(estimate_ms("abc"), 846);
-        assert_eq!(estimate_ms("a b c"), 846, "spaces are not spoken");
+    fn a_timeframe_needs_both_times_with_end_after_start() {
+        let line = |start_ms, end_ms| ScriptLine {
+            start_ms,
+            end_ms,
+            ..ScriptLine::default()
+        };
         assert_eq!(
-            estimate_ms("a,b"),
-            1_256,
-            "a punctuation mark pauses like six letters"
+            timeframe(&line(Some(1_000), Some(3_500))),
+            Some(Duration::from_millis(2_500))
         );
-        assert_eq!(
-            estimate_ms("ක"),
-            764,
-            "Sinhala is estimated from its romanized letters"
-        );
-        assert_eq!(
-            estimate_ms("2024"),
-            600,
-            "digits make no sound in the estimate"
-        );
+        assert_eq!(timeframe(&line(Some(1_000), Some(1_000))), None);
+        assert_eq!(timeframe(&line(Some(2_000), Some(1_000))), None);
+        assert_eq!(timeframe(&line(Some(1_000), None)), None);
+        assert_eq!(timeframe(&line(None, Some(3_000))), None);
     }
 
     #[test]

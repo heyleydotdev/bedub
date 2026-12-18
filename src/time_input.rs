@@ -11,12 +11,22 @@ use gpui_kit::{
     MouseUpEvent, Render, RenderOnce, Role, SharedString, TestSupportExt as _, Window,
 };
 
-use crate::{app::STATUS_FONT, script};
+use crate::{app::STATUS_FONT, script, settings};
 
 /// The key context of a time field's own bindings.
 pub const CONTEXT: &str = "composer-time";
 
 const MAX_MS: u64 = 99 * 3_600_000 + 59 * 60_000 + 59_000 + 999;
+
+/// The speed shown beside the slider, numbers only.
+pub fn drag_speed_label(speed: f32) -> String {
+    format!("{}\u{00d7}", settings::normalize_drag_speed(speed))
+}
+
+/// Whole segment units moved by a pointer drag of `pixels` at `speed`.
+pub(crate) fn scrub_delta(pixels: f32, speed: f32) -> i64 {
+    (pixels * speed).trunc() as i64
+}
 
 gpui_kit::actions!(
     bedub,
@@ -199,6 +209,8 @@ pub struct TimeInputState {
     editor: Editor,
     /// The segment under a press and the value and pointer `x` it started at.
     scrub: Option<Scrub>,
+    /// Units moved per pixel while scrubbing.
+    drag_speed: f32,
 }
 
 /// One pending drag: the pressed segment, its value at the press, and the press's `x`.
@@ -231,6 +243,22 @@ impl TimeInputState {
             focus_handle: cx.focus_handle().tab_stop(true),
             editor: Editor::new(),
             scrub: None,
+            drag_speed: settings::DEFAULT_DRAG_SPEED,
+        }
+    }
+
+    /// Scale horizontal drags by `speed` units per pixel.
+    pub fn with_drag_speed(mut self, speed: f32) -> Self {
+        self.drag_speed = settings::normalize_drag_speed(speed);
+        self
+    }
+
+    /// Change how fast drags scrub without resetting the field's value.
+    pub fn set_drag_speed(&mut self, speed: f32, cx: &mut Context<Self>) {
+        let speed = settings::normalize_drag_speed(speed);
+        if self.drag_speed != speed {
+            self.drag_speed = speed;
+            cx.notify();
         }
     }
 
@@ -280,7 +308,7 @@ impl TimeInputState {
         let Some(scrub) = self.scrub else {
             return;
         };
-        let delta = (x - scrub.x).round() as i64;
+        let delta = scrub_delta(x - scrub.x, self.drag_speed);
         self.edit(cx, |editor| editor.scrub(scrub.segment, scrub.from, delta));
     }
 
@@ -487,6 +515,7 @@ impl RenderOnce for TimeInput {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::normalize_drag_speed;
 
     fn at(ms: u64) -> Editor {
         let mut editor = Editor::new();
@@ -595,5 +624,40 @@ mod tests {
         assert!(!editor.move_segment(1), "millis is the last segment");
         assert!(editor.move_segment(-1));
         assert_eq!(editor.segment, Segment::Seconds);
+    }
+
+    #[test]
+    fn drag_speed_scales_whole_segment_units() {
+        assert_eq!(scrub_delta(30., 0.25), 7);
+        assert_eq!(scrub_delta(30., 0.5), 15);
+        assert_eq!(scrub_delta(30., 1.), 30);
+        assert_eq!(scrub_delta(30., 2.), 60);
+        assert_eq!(scrub_delta(30., 4.), 120);
+        assert_eq!(scrub_delta(-4., 0.25), -1);
+        assert_eq!(
+            scrub_delta(2., 0.25),
+            0,
+            "a short drag waits for a full unit"
+        );
+    }
+
+    #[test]
+    fn drag_speed_stops_default_and_snap() {
+        assert_eq!(drag_speed_label(0.25), "0.25\u{00d7}");
+        assert_eq!(drag_speed_label(0.5), "0.5\u{00d7}");
+        assert_eq!(drag_speed_label(1.0), "1\u{00d7}");
+        assert_eq!(drag_speed_label(2.0), "2\u{00d7}");
+        assert_eq!(drag_speed_label(4.0), "4\u{00d7}");
+        assert_eq!(drag_speed_label(0.0), "0.25\u{00d7}");
+        assert_eq!(drag_speed_label(f32::NAN), "1\u{00d7}");
+        assert_eq!(normalize_drag_speed(0.0), 0.25);
+        assert_eq!(normalize_drag_speed(-2.0), 0.25);
+        assert_eq!(normalize_drag_speed(f32::NEG_INFINITY), 0.25);
+        assert_eq!(normalize_drag_speed(f32::NAN), 1.0);
+        assert_eq!(normalize_drag_speed(f32::INFINITY), 4.0);
+        assert_eq!(normalize_drag_speed(0.3), 0.25);
+        assert_eq!(normalize_drag_speed(0.4), 0.5);
+        assert_eq!(normalize_drag_speed(3.0), 2.0);
+        assert_eq!(normalize_drag_speed(10.0), 4.0);
     }
 }

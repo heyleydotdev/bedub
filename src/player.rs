@@ -115,6 +115,21 @@ pub(crate) struct LineAudio {
     pub peaks: Vec<f32>,
 }
 
+/// Reshapes full-file waveform peaks to cover only the first `limit` of `duration`.
+pub(crate) fn clip_peaks(peaks: &[f32], duration: Duration, limit: Duration) -> Vec<f32> {
+    if peaks.is_empty() || duration.is_zero() || limit >= duration {
+        return peaks.to_vec();
+    }
+    let fraction = (limit.as_secs_f64() / duration.as_secs_f64()).clamp(0., 1.);
+    let last = peaks.len() - 1;
+    (0..peaks.len())
+        .map(|index| {
+            let source = (((index as f64 + 0.5) * fraction).floor() as usize).min(last);
+            peaks[source]
+        })
+        .collect()
+}
+
 #[derive(Clone)]
 struct PlaybackClip {
     line: usize,
@@ -762,6 +777,19 @@ mod tests {
 
     fn missing_clip() -> PathBuf {
         std::env::temp_dir().join("bedub-missing-line.wav")
+    }
+
+    #[test]
+    fn clipping_peaks_keeps_the_opening_of_the_waveform() {
+        let peaks = [0.1, 0.2, 0.3, 0.4];
+        assert_eq!(
+            crate::player::clip_peaks(&peaks, Duration::from_secs(4), Duration::from_secs(2)),
+            vec![0.1, 0.1, 0.2, 0.2]
+        );
+        assert_eq!(
+            crate::player::clip_peaks(&peaks, Duration::from_secs(4), Duration::from_secs(4)),
+            peaks
+        );
     }
 
     #[gpui_kit::test]

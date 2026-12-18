@@ -1,10 +1,11 @@
-//! The Line dialog: edit one Script line, play its rendered audio and list its details.
+//! The Line dialog: edit one Script line and play its rendered audio.
 
 use std::{cell::Cell, rc::Rc, time::Duration};
 
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::{
     component::{
+        alert::Alert,
         button::{Button, ButtonVariants as _},
         input::{InputEditsEvent, InputEvent, Textarea, TextareaState},
         label::Label,
@@ -18,7 +19,7 @@ use gpui_kit::{
 
 use crate::{
     app::{
-        dialog_footer, info_row, input_mode_button, input_mode_toggle, render_line_button,
+        dialog_footer, input_mode_button, input_mode_toggle, render_line_button,
         voice_select_label, BedubApp, SubmitLine, BODY_WEIGHT, DIALOG_PADDING, SINHALA_FONT,
     },
     player::{self, player_box, player_key, LinePlayer, PlayerView},
@@ -30,6 +31,16 @@ const TEXT_MIN_HEIGHT: f32 = 96.;
 const TEXT_MAX_HEIGHT: f32 = 400.;
 const TEXT_RESIZE_HANDLE_HEIGHT: f32 = 8.;
 const VOICE_TRAY_MIN_WIDTH: f32 = 160.;
+
+/// The smallest whole millisecond at least as long as `duration`.
+fn ceiling_ms(duration: Duration) -> u64 {
+    let ms = duration.as_millis() as u64;
+    if duration > Duration::from_millis(ms) {
+        ms + 1
+    } else {
+        ms
+    }
+}
 
 #[derive(Clone, Copy)]
 struct TextResizeDrag;
@@ -49,6 +60,7 @@ pub struct LineDialog {
     initial_text: String,
     initial_start_ms: u64,
     initial_end_ms: u64,
+    initial_timed: bool,
     initial_voice: Option<String>,
     text: Entity<TextareaState>,
     text_height: f32,
@@ -78,12 +90,14 @@ impl LineDialog {
         player: Entity<LinePlayer>,
         index: usize,
         line: &ScriptLine,
+        drag_speed: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let start = cx.new(|cx| TimeInputState::new(window, cx));
-        let end = cx.new(|cx| TimeInputState::new(window, cx));
+        let start = cx.new(|cx| TimeInputState::new(window, cx).with_drag_speed(drag_speed));
+        let end = cx.new(|cx| TimeInputState::new(window, cx).with_drag_speed(drag_speed));
         let (start_ms, end_ms) = script::editable_times(line);
+        let initial_timed = script::timeframe(line).is_some();
         start.update(cx, |state, cx| state.set_ms(start_ms, cx));
         end.update(cx, |state, cx| state.set_ms(end_ms, cx));
         let text = cx.new(|cx| {
@@ -110,6 +124,9 @@ impl LineDialog {
             subscriptions.push(
                 cx.subscribe_in(field, window, |this, _, _: &TimeEdited, _, cx| {
                     this.error = None;
+                    if let Some(app) = this.app.upgrade() {
+                        app.update(cx, |_, cx| cx.notify());
+                    }
                     cx.notify();
                 }),
             );
@@ -167,6 +184,7 @@ impl LineDialog {
             initial_text: line.text.clone(),
             initial_start_ms: start_ms,
             initial_end_ms: end_ms,
+            initial_timed,
             initial_voice: line.voice.clone(),
             text,
             text_height: TEXT_MIN_HEIGHT,
@@ -204,6 +222,67 @@ impl LineDialog {
             || self.voice != self.initial_voice
     }
 
+    /// Whether this dialog edits Script line `index`.
+    pub(crate) fn edits_line(&self, index: usize) -> bool {
+        self.index == index
+    }
+
+    /// The draft's Start-to-End span, when the line is timed or its times were edited.
+    pub(crate) fn draft_timeframe(&self, cx: &App) -> Option<Duration> {
+        let start = self.start.read(cx).ms();
+        let end = self.end.read(cx).ms();
+        if !self.initial_timed && start == self.initial_start_ms && end == self.initial_end_ms {
+            return None;
+        }
+        (end > start).then(|| Duration::from_millis(end - start))
+    }
+
+    /// The rendered audio's playback length, trimmed to the draft timeframe.
+    fn play_duration(&self, snapshot: &crate::app::LineDialogSnapshot, cx: &App) -> Duration {
+        let Some(audio) = snapshot.audio.as_ref() else {
+            return Duration::ZERO;
+        };
+        self.draft_timeframe(cx)
+            .map_or(audio.duration, |slot| audio.duration.min(slot))
+    }
+
+    /// The overrun message and the draft End that makes the timeframe fit the audio.
+    fn overrun(
+        &self,
+        snapshot: &crate::app::LineDialogSnapshot,
+        cx: &App,
+    ) -> Option<(String, u64)> {
+        let audio = snapshot.audio.as_ref()?;
+        let slot = self.draft_timeframe(cx)?;
+        if audio.duration <= slot {
+            return None;
+        }
+        let audio_ms = ceiling_ms(audio.duration);
+        let end_ms = self.start.read(cx).ms().saturating_add(audio_ms);
+        let note = if snapshot.read_only {
+            "Playback and Export trim the end to fit.".to_owned()
+        } else {
+            format!(
+                "Close this warning to set End to {}.",
+                script::format_time(end_ms)
+            )
+        };
+        Some((
+            format!(
+                "Audio is {} \u{2014} the line has {}. {note}",
+                script::format_time(audio_ms),
+                script::format_time(slot.as_millis() as u64),
+            ),
+            end_ms,
+        ))
+    }
+
+    fn fit_timeframe(&mut self, end_ms: u64, cx: &mut Context<Self>) {
+        self.end.update(cx, |state, cx| state.set_ms(end_ms, cx));
+        self.error = None;
+        cx.notify();
+    }
+
     pub fn focus_handle(&self, cx: &App) -> FocusHandle {
         self.text.read(cx).focus_handle(cx)
     }
@@ -231,7 +310,7 @@ impl LineDialog {
         self.typing.reset();
         self.player.update(cx, |player, cx| player.stop(cx));
         if let Some(app) = self.app.upgrade() {
-            app.update(cx, |app, _| app.clear_line_dialog());
+            app.update(cx, |app, cx| app.clear_line_dialog(cx));
         }
         cx.notify();
     }
@@ -317,10 +396,8 @@ impl LineDialog {
         if snapshot.pending {
             return;
         }
-        let Some(audio) = snapshot.audio else {
-            return;
-        };
-        if audio.duration.is_zero() {
+        let duration = self.play_duration(&snapshot, cx);
+        if duration.is_zero() {
             return;
         }
         if self.player.read(cx).active_line() == Some(self.index) {
@@ -329,9 +406,9 @@ impl LineDialog {
         } else {
             self.pre_play_start = Duration::from_secs_f64(
                 (self.pre_play_start.as_secs_f64() + seconds as f64)
-                    .clamp(0., audio.duration.as_secs_f64()),
+                    .clamp(0., duration.as_secs_f64()),
             );
-            let percent = self.pre_play_start.as_secs_f32() / audio.duration.as_secs_f32() * 100.0;
+            let percent = self.pre_play_start.as_secs_f32() / duration.as_secs_f32() * 100.0;
             self.slider
                 .update(cx, |state, cx| state.set_value(percent, window, cx));
         }
@@ -392,12 +469,13 @@ impl LineDialog {
         if snapshot.pending {
             return;
         }
+        let duration = self.play_duration(&snapshot, cx);
         let Some(audio) = snapshot.audio else {
             return;
         };
         let start = self.pre_play_start;
         self.player.update(cx, |player, cx| {
-            player.toggle_play_pause(self.index, audio.path, audio.duration, start, cx);
+            player.toggle_play_pause(self.index, audio.path, duration, start, cx);
         });
         self.was_active = true;
         cx.notify();
@@ -435,14 +513,12 @@ impl LineDialog {
     }
 
     fn set_pre_play(&mut self, fraction: f32, cx: &App) {
-        let duration = self
-            .snapshot(cx)
-            .and_then(|snapshot| snapshot.audio)
-            .map(|audio| audio.duration);
-        if let Some(duration) = duration {
-            self.pre_play_start =
-                Duration::from_secs_f64(duration.as_secs_f64() * fraction.clamp(0., 1.) as f64);
-        }
+        let Some(snapshot) = self.snapshot(cx) else {
+            return;
+        };
+        let duration = self.play_duration(&snapshot, cx);
+        self.pre_play_start =
+            Duration::from_secs_f64(duration.as_secs_f64() * fraction.clamp(0., 1.) as f64);
     }
 
     fn on_player_changed(
@@ -485,10 +561,7 @@ impl LineDialog {
             .read_with(cx, |app, _| app.downloaded_voice_names())
             .unwrap_or_default();
         let voice = voice_select_label("line-dialog-voice-dot", self.voice.as_deref(), &downloaded);
-        let start = self.start.read(cx).ms();
-        let end = self.end.read(cx).ms();
-        let message =
-            script::feedback_message(self.error.clone(), &self.text.read(cx).value(), start, end);
+        let message = self.error.clone();
         let menu_view = cx.entity();
         let menu_app = app.clone();
         let danger = cx.theme().danger;
@@ -631,8 +704,10 @@ impl Render for LineDialog {
         };
         let audio = snapshot.audio.as_ref();
         let active = audio.is_some() && !snapshot.pending;
-        let duration = audio.map_or(Duration::ZERO, |audio| audio.duration);
-        let peaks = audio.map_or(&[][..], |audio| audio.peaks.as_slice());
+        let duration = self.play_duration(&snapshot, cx);
+        let peaks = audio
+            .map(|audio| player::clip_peaks(&audio.peaks, audio.duration, duration))
+            .unwrap_or_default();
         let player = self.player.read(cx);
         let active_line = player.active_line() == Some(self.index);
         let playing = active && active_line && player.is_playing();
@@ -667,7 +742,7 @@ impl Render for LineDialog {
                 playing,
                 position,
                 duration,
-                peaks,
+                peaks: &peaks,
                 slider: &self.slider,
                 error: error.as_deref(),
                 focus: &self.player_focus,
@@ -678,21 +753,24 @@ impl Render for LineDialog {
             cx,
         );
 
-        let details = div()
-            .id("line-dialog-details")
-            .flex()
-            .flex_col()
-            .gap_2()
-            .w_full()
-            .child(info_row("Line", &snapshot.line, cx))
-            .child(info_row("Start", &snapshot.start, cx))
-            .child(info_row("End", &snapshot.end, cx))
-            .child(info_row("Duration", &snapshot.duration, cx))
-            .child(info_row("Needs", &snapshot.needs, cx))
-            .child(info_row("Voice", &snapshot.voice, cx))
-            .child(info_row("Render", &snapshot.render, cx))
-            .child(info_row("Audio", &snapshot.audio_duration, cx))
-            .child(info_row("File", &snapshot.file, cx));
+        let read_only = snapshot.read_only;
+        let overrun = self.overrun(&snapshot, cx).map(|(message, end_ms)| {
+            let alert = Alert::warning("line-dialog-overrun-alert", message.clone());
+            let alert = if read_only {
+                alert
+            } else {
+                let fit_view = cx.entity();
+                alert.on_close(move |_, _, cx| {
+                    fit_view.update(cx, |this, cx| this.fit_timeframe(end_ms, cx));
+                })
+            };
+            div()
+                .id("line-dialog-overrun")
+                .test_support()
+                .aria_description(message)
+                .w_full()
+                .child(alert)
+        });
 
         div()
             .flex()
@@ -712,7 +790,7 @@ impl Render for LineDialog {
                     .w_full()
                     .child(self.editor(&snapshot, cx))
                     .child(player)
-                    .child(details),
+                    .when_some(overrun, |this, overrun| this.child(overrun)),
             )
             .into_any_element()
     }

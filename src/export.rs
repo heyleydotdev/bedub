@@ -3,6 +3,7 @@
 use std::{
     fs,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use mp3lame_encoder::{Bitrate, Builder, FlushNoGap, MonoPcm, Quality};
@@ -96,27 +97,32 @@ pub(crate) fn file_stem(name: &str, fallback: &str) -> String {
     }
 }
 
-/// Joins the WAVs of the Script `lines` that rendered (zero-based indexes) into one
-/// file at `target`, which the user chose.
+/// Joins the WAVs of the Script `lines` that rendered (zero-based indexes and each
+/// line's timeframe) into one file at `target`, which the user chose.
 pub(crate) fn write(
     project: &Path,
     target: &Path,
     format: Format,
-    lines: &[usize],
+    lines: &[(usize, Option<Duration>)],
 ) -> Result<(), String> {
     let mut pcm = Vec::new();
     let mut sample_rate = 0;
-    for (n, &index) in lines.iter().enumerate() {
+    for (n, &(index, timeframe)) in lines.iter().enumerate() {
         let path = project.join(Store::line_audio_label(index));
         let bytes = fs::read(&path)
             .map_err(|error| format!("Could not read line {}: {error}", index + 1))?;
-        let (line, rate) = wav::read_i16(&bytes)
+        let (mut line, rate) = wav::read_i16(&bytes)
             .ok_or_else(|| format!("Line {} is not readable audio.", index + 1))?;
         if sample_rate == 0 {
             sample_rate = rate;
         }
         if rate != sample_rate {
             return Err("The lines were rendered at different sample rates.".to_owned());
+        }
+        if let Some(limit) = timeframe {
+            let keep = (limit.as_nanos() * u128::from(rate) / 1_000_000_000).min(line.len() as u128)
+                as usize;
+            line.truncate(keep);
         }
         // A gap only belongs between two lines, never before the first.
         if n > 0 {
@@ -248,7 +254,7 @@ mod tests {
         let root = rendered_project("wav", &[100, 200]);
         let target = root.join("My Project.wav");
 
-        write(&root, &target, Format::Wav, &[0, 1]).unwrap();
+        write(&root, &target, Format::Wav, &[(0, None), (1, None)]).unwrap();
 
         let (pcm, rate) = wav::read_i16(&fs::read(&target).unwrap()).unwrap();
         assert_eq!(rate, RATE);
@@ -261,11 +267,24 @@ mod tests {
     }
 
     #[test]
+    fn an_export_trims_each_line_to_its_timeframe() {
+        let root = rendered_project("trim", &[100, 200]);
+        let target = root.join("My Project.wav");
+        let limit = Some(Duration::from_millis(2));
+
+        write(&root, &target, Format::Wav, &[(0, limit), (1, None)]).unwrap();
+
+        let (pcm, _) = wav::read_i16(&fs::read(&target).unwrap()).unwrap();
+        assert_eq!(pcm.len(), 44 + gap_samples(RATE) + 200);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn an_mp3_export_of_the_same_lines_is_a_real_mp3() {
         let root = rendered_project("mp3", &[2_205, 2_205]);
         let target = root.join("My Project.mp3");
 
-        write(&root, &target, Format::Mp3, &[0, 1]).unwrap();
+        write(&root, &target, Format::Mp3, &[(0, None), (1, None)]).unwrap();
 
         let bytes = fs::read(&target).unwrap();
         assert!(
@@ -292,7 +311,13 @@ mod tests {
         wav::write_wav(&mut bytes, &[0.1], 24_000).unwrap();
         fs::write(root.join("audio").join("0002.wav"), &bytes).unwrap();
 
-        let cause = write(&root, &root.join("Mixed.wav"), Format::Wav, &[0, 1]).unwrap_err();
+        let cause = write(
+            &root,
+            &root.join("Mixed.wav"),
+            Format::Wav,
+            &[(0, None), (1, None)],
+        )
+        .unwrap_err();
 
         assert!(
             cause.contains("different sample rates"),
