@@ -49,8 +49,8 @@ for the next line pinned below it.
 _Avoid_: Text view, writer, transcript view, subtitle editor
 
 **Line dialog**:
-The modal opened by a Script line's Expand action: it edits that line's text, times and
-Voice, plays its rendered audio and lists its details.
+The modal opened by a Script line's Expand action or by double-clicking the line: it edits that line's text, times and
+Voice, renders and plays its audio and lists its details.
 _Avoid_: Expand dialog, details dialog, drawer, inspector
 
 **Composer**:

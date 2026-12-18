@@ -7,7 +7,11 @@ use std::{
 
 use chrono::TimeZone as _;
 use gpui_kit::assets::IconName;
-use gpui_kit::base::input::{InputBaseState, InputContextMenuCapabilities, InputModeKind};
+use gpui_kit::base::{
+    input::{InputBaseState, InputContextMenuCapabilities, InputModeKind},
+    plot::shape::{Arc as PlotArc, ArcData},
+    InteractiveElementExt as _, Progress as BaseProgress,
+};
 use gpui_kit::component::{
     button::{
         Button, ButtonCustomVariant, ButtonGroup, ButtonRounded, ButtonVariants as _,
@@ -91,6 +95,16 @@ const SETTINGS_SIDEBAR_WIDTH: f32 = 240.;
 pub(crate) const TIME_COLUMN_WIDTH: f32 = 150.;
 /// The Editor composer's Voice button.
 pub(crate) const VOICE_COLUMN_WIDTH: f32 = 160.;
+/// Shared base size of the Script line's Play, Render line and Expand controls.
+const ROW_CONTROL_SIZE: f32 = 28.;
+/// Glyph size inside those controls.
+const ROW_CONTROL_ICON: f32 = 14.;
+/// The row progress ring's painted diameter, inset 2px inside the control.
+const ROW_RING_SIZE: f32 = 24.;
+/// The row progress ring's stroke width.
+const ROW_RING_STROKE: f32 = 2.;
+/// Fixed width the compact `සිං`/`EN` Input mode toggle keeps between labels.
+const INPUT_MODE_WIDTH: f32 = 41.;
 const DIALOG_WIDTH: f32 = 500.;
 /// The dialog surface's inner padding; the footer band bleeds by this much to reach its edges.
 pub(crate) const DIALOG_PADDING: f32 = 16.;
@@ -117,6 +131,198 @@ pub(crate) fn input_mode_toggle(sinhala_input: bool) -> (&'static str, &'static 
         ("EN", "Typing English")
     };
     (label, tooltip, "Input mode")
+}
+
+/// The shared compact `සිං`/`EN` Input mode toggle. Its fixed width keeps
+/// switching labels from shifting the controls beside it.
+pub(crate) fn input_mode_button(id: impl Into<ElementId>) -> Button {
+    Button::new(id)
+        .compact()
+        .min_w(px(INPUT_MODE_WIDTH))
+        .font_family(SINHALA_FONT)
+}
+
+/// The Script line's shared row control: a 28px circular ghost button.
+pub(crate) fn row_control_button(id: impl Into<ElementId>, cx: &App) -> Button {
+    Button::new(id)
+        .ghost()
+        .small()
+        .w(px(ROW_CONTROL_SIZE))
+        .h(px(ROW_CONTROL_SIZE))
+        .p_0()
+        .rounded_full_style(cx)
+}
+
+/// The row control's progress ring: 24px across, 2px stroke, inset 2px from
+/// the button edge. The kit's ProgressCircle fixes its stroke at 15%, too thick here.
+#[derive(IntoElement)]
+struct RowRing {
+    id: ElementId,
+    value: f32,
+    loading: bool,
+    color: Hsla,
+    children: Vec<AnyElement>,
+}
+
+impl RowRing {
+    fn new(id: ElementId) -> Self {
+        Self {
+            id,
+            value: 0.,
+            loading: false,
+            color: Default::default(),
+            children: Vec::new(),
+        }
+    }
+
+    fn value(mut self, value: f32) -> Self {
+        self.value = value.clamp(0., 100.);
+        self
+    }
+
+    fn loading(mut self, loading: bool) -> Self {
+        self.loading = loading;
+        self
+    }
+
+    fn color(mut self, color: Hsla) -> Self {
+        self.color = color;
+        self
+    }
+}
+
+impl ParentElement for RowRing {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.children.extend(elements);
+    }
+}
+
+impl RenderOnce for RowRing {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let value = self.value;
+        let loading = self.loading;
+        let color = self.color;
+        let ring = if loading {
+            ring_arc(0., 0., color)
+                .with_animation(
+                    "row-ring-loading",
+                    Animation::new(Duration::from_secs(1)).repeat(),
+                    move |_, delta| {
+                        let end = ease_in_out(delta) * 100.;
+                        let start = ease_in_out(((delta - 0.5) / 0.5).clamp(0., 1.)) * 100.;
+                        ring_arc(start, end, color)
+                    },
+                )
+                .into_any_element()
+        } else {
+            ring_arc(0., value, color).into_any_element()
+        };
+        BaseProgress::new(self.id)
+            .value(value)
+            .indeterminate(loading)
+            .size(px(ROW_RING_SIZE))
+            .relative()
+            .flex()
+            .items_center()
+            .justify_center()
+            .children(self.children)
+            .child(ring)
+    }
+}
+
+fn ring_arc(start: f32, end: f32, color: Hsla) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let outer = bounds.size.width.min(bounds.size.height).as_f32() / 2.;
+            let arc = PlotArc::new()
+                .inner_radius((outer - ROW_RING_STROKE).max(0.))
+                .outer_radius(outer);
+            arc.paint(
+                &ArcData::new(&(), 0, 100., 0., std::f32::consts::TAU),
+                color.opacity(0.2),
+                &bounds,
+                window,
+            );
+            if end > 0. {
+                let start_angle = (start / 100.) * std::f32::consts::TAU;
+                let end_angle = (end / 100.) * std::f32::consts::TAU;
+                arc.paint(
+                    &ArcData::new(&(), 1, end, start_angle, end_angle),
+                    color,
+                    &bounds,
+                    window,
+                );
+            }
+        },
+    )
+    .absolute()
+    .size_full()
+}
+
+/// What a Script line's Render line control shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RenderLineAction {
+    Cancel,
+    Pending(&'static str),
+    Render,
+    Disabled(&'static str),
+}
+
+/// The shared row/dialog Render line control: AudioLines, a busy ring, or Cancel.
+pub(crate) fn render_line_button(
+    id: ElementId,
+    progress_id: ElementId,
+    action: RenderLineAction,
+    cx: &App,
+    on_render: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_cancel: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    match action {
+        RenderLineAction::Cancel => row_control_button(id, cx)
+            .tooltip("Cancel render line")
+            .accessibility_label("Cancel render line")
+            .on_click(move |event, window, cx| {
+                cx.stop_propagation();
+                on_cancel(event, window, cx);
+            })
+            .child(
+                RowRing::new(progress_id)
+                    .loading(true)
+                    .color(cx.theme().foreground)
+                    .child(
+                        Icon::new(IconName::Square)
+                            .size(px(ROW_CONTROL_ICON))
+                            .text_color(cx.theme().foreground),
+                    ),
+            )
+            .into_any_element(),
+        RenderLineAction::Pending(status) => row_control_button(id, cx)
+            .disabled(true)
+            .tooltip(status)
+            .accessibility_label(status)
+            .child(
+                RowRing::new(progress_id)
+                    .loading(true)
+                    .color(cx.theme().muted_foreground),
+            )
+            .into_any_element(),
+        RenderLineAction::Render => row_control_button(id, cx)
+            .icon(IconName::AudioLines)
+            .tooltip("Render line")
+            .accessibility_label("Render line")
+            .on_click(move |event, window, cx| {
+                cx.stop_propagation();
+                on_render(event, window, cx);
+            })
+            .into_any_element(),
+        RenderLineAction::Disabled(tooltip) => row_control_button(id, cx)
+            .icon(IconName::AudioLines)
+            .tooltip(tooltip)
+            .accessibility_label(tooltip)
+            .disabled(true)
+            .into_any_element(),
+    }
 }
 
 /// How often the Download and Synthesis timers wake to collect progress.
@@ -379,6 +585,7 @@ pub(crate) struct LineDialogSnapshot {
     pub needs: String,
     pub voice: String,
     pub render: String,
+    pub render_action: RenderLineAction,
     pub audio_duration: String,
     pub file: String,
 }
@@ -1252,7 +1459,7 @@ impl BedubApp {
         (0..project.script.len())
             .map(|index| {
                 let bytes = self.store.read_line_audio(&project.id, index)?;
-                let analysis = wav::analyse(&bytes, player::WAVEFORM_BARS)?;
+                let analysis = wav::analyse(&bytes, player::WAVEFORM_POINTS)?;
                 let path = self.store.line_audio_path(&project.id, index).ok()?;
                 Some(LineAudio {
                     path,
@@ -1945,7 +2152,7 @@ impl BedubApp {
     }
 
     /// Submits one Script line for rendering.
-    fn start_render_line(&mut self, index: usize, cx: &mut Context<Self>) {
+    pub(crate) fn start_render_line(&mut self, index: usize, cx: &mut Context<Self>) {
         if self.render_active() {
             return;
         }
@@ -2025,7 +2232,7 @@ impl BedubApp {
     }
 
     /// Stops the batch: queued jobs never run and their lines settle as Cancelled.
-    fn cancel_render(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn cancel_render(&mut self, cx: &mut Context<Self>) {
         let Some(render) = self.render.as_mut() else {
             return;
         };
@@ -2093,7 +2300,8 @@ impl BedubApp {
         };
         let mut failure = None;
         let state = match finished.outcome {
-            synthesis::Outcome::Audio(bytes) => match wav::analyse(&bytes, player::WAVEFORM_BARS) {
+            synthesis::Outcome::Audio(bytes) => match wav::analyse(&bytes, player::WAVEFORM_POINTS)
+            {
                 None => {
                     let cause = "The generated audio could not be read.".to_owned();
                     log_render_failure(model, &cause);
@@ -3851,6 +4059,11 @@ impl BedubApp {
         Ok(())
     }
 
+    /// The Script line as currently saved in the open Project.
+    pub(crate) fn saved_line(&self, index: usize) -> Option<&ScriptLine> {
+        self.open.as_ref()?.script.get(index)
+    }
+
     /// The Line dialog's details and current audio, or `None` when the line is gone.
     pub(crate) fn line_dialog_snapshot(&self, index: usize) -> Option<LineDialogSnapshot> {
         let project = self.open.as_ref()?;
@@ -3876,6 +4089,7 @@ impl BedubApp {
         );
         let voice = voice_label(line.voice.as_deref(), &downloaded);
         let render = self.line_render_status(index, line, &downloaded);
+        let render_action = self.render_line_action(index, line, &downloaded);
         let audio_duration = audio
             .as_ref()
             .map(|audio| script::format_time(audio.duration.as_millis() as u64))
@@ -3895,6 +4109,7 @@ impl BedubApp {
             needs,
             voice,
             render,
+            render_action,
             audio_duration,
             file,
         })
@@ -4280,7 +4495,7 @@ impl BedubApp {
         let message =
             script::feedback_message(self.composer.error.clone(), &text.value(), start, end);
         let submit_label = if self.composer.editing.is_some() {
-            "Update line"
+            "Save Changes"
         } else {
             "Add line"
         };
@@ -4376,9 +4591,7 @@ impl BedubApp {
                                 ),
                             )
                             .child(
-                                Button::new("composer-input-mode")
-                                    .compact()
-                                    .font_family(SINHALA_FONT)
+                                input_mode_button("composer-input-mode")
                                     .label(mode_label)
                                     .tooltip(mode_tooltip)
                                     .accessibility_label(mode_accessibility)
@@ -4460,10 +4673,12 @@ impl BedubApp {
         let audio_present = self.rendered_lines.get(index).is_some_and(Option::is_some);
         let pending = self.line_pending(index);
         let enabled = audio_present && !pending;
-        let (playing, progress) = {
+        let (active_playback, playing, progress) = {
             let player = self.line_player.read(cx);
+            let active_line = player.active_line() == Some(index);
             (
-                player.active_line() == Some(index) && player.is_playing(),
+                active_line && player.error_for_line(index).is_none(),
+                active_line && player.is_playing(),
                 player.progress_for_line(index) * 100.0,
             )
         };
@@ -4486,28 +4701,54 @@ impl BedubApp {
             cx.theme().muted_foreground
         };
         let id = ElementId::Name(format!("script-line-{index}-play").into());
-        let ring = ProgressCircle::new(ElementId::Name(
-            format!("script-line-{index}-play-progress").into(),
-        ))
-        .value(progress)
-        .size(px(24.))
-        .color(color)
-        .child(Icon::new(icon).size(px(12.)).text_color(color));
-        Button::new(id)
-            .ghost()
-            .w(px(28.))
-            .h(px(28.))
-            .p_0()
-            .rounded_full_style(cx)
+        let icon = Icon::new(icon).size(px(ROW_CONTROL_ICON)).text_color(color);
+        let content = if active_playback {
+            RowRing::new(ElementId::Name(
+                format!("script-line-{index}-play-progress").into(),
+            ))
+            .value(progress)
+            .color(color)
+            .child(icon)
+            .into_any_element()
+        } else {
+            icon.into_any_element()
+        };
+        row_control_button(id, cx)
             .tooltip(tooltip)
             .accessibility_label(format!("{label} line {}", index + 1))
             .disabled(!enabled)
-            .child(ring)
+            .child(content)
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
                 this.toggle_line_playback(index, cx);
             }))
             .into_any_element()
+    }
+
+    /// What the Render line control offers for one Script line.
+    pub(crate) fn render_line_action(
+        &self,
+        index: usize,
+        line: &ScriptLine,
+        downloaded: &[&str],
+    ) -> RenderLineAction {
+        let active = self.render_active();
+        let single_active = active
+            && self
+                .render
+                .as_ref()
+                .is_some_and(|render| render.kind == RenderKind::Line(index));
+        if single_active {
+            return RenderLineAction::Cancel;
+        }
+        if let Some(status) = self.line_pending_status(index) {
+            return RenderLineAction::Pending(status);
+        }
+        match (line_target(line, downloaded), active) {
+            (Err(reason), _) => RenderLineAction::Disabled(reason),
+            (Ok(_), true) => RenderLineAction::Disabled("Wait for the render to finish"),
+            (Ok(_), false) => RenderLineAction::Render,
+        }
     }
 
     /// The row's Render line / cancel / busy indicator control.
@@ -4518,80 +4759,20 @@ impl BedubApp {
         downloaded: &[&str],
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let id = ElementId::Name(format!("script-line-{index}-render").into());
-        let progress_id = ElementId::Name(format!("script-line-{index}-render-progress").into());
-        let active = self.render_active();
-        let single_active = active
-            && self
-                .render
-                .as_ref()
-                .is_some_and(|render| render.kind == RenderKind::Line(index));
-        if single_active {
-            let ring = ProgressCircle::new(progress_id)
-                .loading(true)
-                .size(px(24.))
-                .color(cx.theme().foreground)
-                .child(
-                    Icon::new(IconName::Square)
-                        .size(px(9.))
-                        .text_color(cx.theme().foreground),
-                );
-            return Button::new(id)
-                .ghost()
-                .w(px(28.))
-                .h(px(28.))
-                .p_0()
-                .rounded_full_style(cx)
-                .tooltip("Cancel render line")
-                .accessibility_label("Cancel render line")
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.cancel_render(cx);
-                }))
-                .child(ring)
-                .into_any_element();
-        }
-        if let Some(status) = self.line_pending_status(index) {
-            let ring = ProgressCircle::new(progress_id)
-                .loading(true)
-                .size(px(24.))
-                .color(cx.theme().muted_foreground);
-            return Button::new(id)
-                .ghost()
-                .w(px(28.))
-                .h(px(28.))
-                .p_0()
-                .rounded_full_style(cx)
-                .disabled(true)
-                .tooltip(status)
-                .accessibility_label(status)
-                .child(ring)
-                .into_any_element();
-        }
-        let target = line_target(line, downloaded);
-        let disabled = active || target.is_err();
-        let tooltip = match (&target, active) {
-            (Err(reason), _) => *reason,
-            (Ok(_), true) => "Wait for the render to finish",
-            (Ok(_), false) => "Render line",
-        };
-        let button = Button::new(id)
-            .ghost()
-            .small()
-            .icon(IconName::AudioLines)
-            .tooltip(tooltip)
-            .accessibility_label(tooltip)
-            .disabled(disabled);
-        if disabled {
-            button.into_any_element()
-        } else {
-            button
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.start_render_line(index, cx);
-                }))
-                .into_any_element()
-        }
+        let app = cx.entity();
+        let cancel_app = app.clone();
+        render_line_button(
+            ElementId::Name(format!("script-line-{index}-render").into()),
+            ElementId::Name(format!("script-line-{index}-render-progress").into()),
+            self.render_line_action(index, line, downloaded),
+            cx,
+            move |_, _, cx| {
+                app.update(cx, |app, cx| app.start_render_line(index, cx));
+            },
+            move |_, _, cx| {
+                cancel_app.update(cx, |app, cx| app.cancel_render(cx));
+            },
+        )
     }
 
     fn script_row(
@@ -4603,8 +4784,9 @@ impl BedubApp {
     ) -> AnyElement {
         let app = cx.entity();
         let click_app = app.clone();
+        let double_click_app = app.clone();
         let menu_app = app;
-        let hover = cx.theme().accent;
+        let hover = cx.theme().muted;
         let muted = cx.theme().muted_foreground;
         let danger = cx.theme().danger;
         let locked = self.render_active();
@@ -4621,11 +4803,10 @@ impl BedubApp {
         let label = format!("Start {start}, End {end}, Voice {voice}, {}", line.text);
         let play = self.play_control(index, cx);
         let render = self.render_line_control(index, line, downloaded, cx);
-        let expand = Button::new(ElementId::Name(
-            format!("script-line-{index}-expand").into(),
-        ))
-        .ghost()
-        .small()
+        let expand = row_control_button(
+            ElementId::Name(format!("script-line-{index}-expand").into()),
+            cx,
+        )
         .icon(IconName::Maximize2)
         .tooltip("Expand")
         .accessibility_label("Expand")
@@ -4636,6 +4817,14 @@ impl BedubApp {
 
         div()
             .id(ElementId::Name(format!("script-line-{index}").into()))
+            .on_click(move |event, window, cx| {
+                if event.click_count() == 1 {
+                    click_app.update(cx, |this, cx| this.edit_line(index, window, cx));
+                }
+            })
+            .on_double_click(move |_, window, cx| {
+                double_click_app.update(cx, |this, cx| this.open_line_dialog(index, window, cx));
+            })
             .test_support()
             .aria_label(label)
             .flex()
@@ -4645,11 +4834,7 @@ impl BedubApp {
             .py_3()
             .border_b_1()
             .border_color(cx.theme().border)
-            .cursor_pointer()
             .hover(move |style| style.bg(hover))
-            .on_click(move |_, window, cx| {
-                click_app.update(cx, |this, cx| this.edit_line(index, window, cx));
-            })
             .context_menu(move |menu, _, _| {
                 let app = menu_app.clone();
                 menu.min_w(px(180.)).item(
@@ -7221,8 +7406,8 @@ mod tests {
                 "Play is disabled until the line has audio"
             );
             assert!(
-                window.try_find("script-line-0-play-progress").is_some(),
-                "the disabled Play control still carries its progress ring"
+                window.try_find("script-line-0-play-progress").is_none(),
+                "Play shows no progress ring until playback starts"
             );
             assert!(
                 window
@@ -8146,8 +8331,8 @@ mod tests {
                 "a rendered line is playable"
             );
             assert!(
-                window.try_find("script-line-0-play-progress").is_some(),
-                "the Play button carries the circular playback progress"
+                window.try_find("script-line-0-play-progress").is_none(),
+                "Play shows no progress ring at rest"
             );
             assert_ne!(
                 window.find("script-line-1-render").disabled(),
@@ -8189,8 +8374,37 @@ mod tests {
             &[downloaded_line("First"), downloaded_line("Second")],
         );
 
+        let controls = [
+            "script-line-0-play",
+            "script-line-0-render",
+            "script-line-0-expand",
+        ];
+        let mut idle_bounds: Vec<(f32, f32, f32, f32)> = Vec::new();
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
+            idle_bounds = controls
+                .iter()
+                .map(|id| {
+                    let bounds = window.find(*id).bounds();
+                    (
+                        bounds.origin.x.as_f32(),
+                        bounds.origin.y.as_f32(),
+                        bounds.size.width.as_f32(),
+                        bounds.size.height.as_f32(),
+                    )
+                })
+                .collect();
+            for &(_, _, width, height) in &idle_bounds {
+                assert_eq!(
+                    (width, height),
+                    (28., 28.),
+                    "row controls share the 28px base size"
+                );
+            }
+            assert!(
+                window.try_find("script-line-0-render-progress").is_none(),
+                "idle Render line shows no progress ring"
+            );
             window.click("script-line-0-render", cx);
         })
         .unwrap();
@@ -8200,6 +8414,26 @@ mod tests {
         .await;
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
+            let active_bounds: Vec<_> = controls
+                .iter()
+                .map(|id| {
+                    let bounds = window.find(*id).bounds();
+                    (
+                        bounds.origin.x.as_f32(),
+                        bounds.origin.y.as_f32(),
+                        bounds.size.width.as_f32(),
+                        bounds.size.height.as_f32(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                active_bounds, idle_bounds,
+                "row controls keep their bounds while rendering"
+            );
+            assert!(
+                window.try_find("script-line-0-render-progress").is_some(),
+                "the active row render shows its button-edge ring"
+            );
             assert!(
                 window
                     .within("editor-header")
@@ -8281,6 +8515,10 @@ mod tests {
                 window.find("script-line-0-play").disabled(),
                 Some(true),
                 "a cancelled line is not playable"
+            );
+            assert!(
+                window.try_find("script-line-0-render-progress").is_none(),
+                "a cancelled line hides its Render line ring"
             );
         })
         .unwrap();
@@ -8416,7 +8654,7 @@ mod tests {
             assert!(drawn(window, "1 line \u{00b7} 0 rendered"));
             assert_eq!(window.find("export-open").disabled(), Some(true));
             assert_eq!(window.find("script-line-0-play").disabled(), Some(true));
-            assert!(window.try_find("script-line-0-play-progress").is_some());
+            assert!(window.try_find("script-line-0-play-progress").is_none());
         })
         .unwrap();
         let _ = fs::remove_dir_all(&dir);
@@ -8653,6 +8891,54 @@ mod tests {
             assert!(window.try_find("line-dialog-start").is_some());
             assert!(window.try_find("line-dialog-voice").is_some());
             assert!(window.try_find("line-dialog-update").is_some());
+            for label in ["Text", "Start", "End", "Voice"] {
+                assert!(
+                    !drawn_under(window, "line-dialog-editor", label),
+                    "the Line dialog form omits the {label:?} label"
+                );
+            }
+            assert_eq!(
+                window.find("line-dialog-render").label(),
+                Some("Render line"),
+                "the player carries the row's Render line control"
+            );
+            let render_bounds = window.find("line-dialog-render").bounds();
+            let play_bounds = window.find("line-dialog-play").bounds();
+            assert!(
+                render_bounds.right() <= play_bounds.left(),
+                "Render line leads Play/Pause in the dialog player"
+            );
+            assert_eq!(
+                (render_bounds.size.width, render_bounds.size.height),
+                (px(28.), px(28.)),
+                "Render line is a 28px circular control"
+            );
+            assert_eq!(
+                (play_bounds.size.width, play_bounds.size.height),
+                (px(28.), px(28.)),
+                "Play/Pause is a 28px circular control"
+            );
+            let mode_width = window.find("line-dialog-input-mode").bounds().size.width;
+            let voice_width = window.find("line-dialog-voice").bounds().size.width;
+            window.click("line-dialog-input-mode", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("line-dialog-input-mode").bounds().size.width,
+                mode_width,
+                "switching labels does not change the Line dialog Input mode toggle's width"
+            );
+            assert_eq!(
+                window.find("line-dialog-voice").bounds().size.width,
+                voice_width,
+                "the Voice selector does not shift with the Input mode label"
+            );
+            window.click("line-dialog-input-mode", cx);
+            window.render_frame(cx);
+            assert!(
+                window.find("line-dialog-end").bounds().right()
+                    <= window.find("line-dialog-body").bounds().right(),
+                "the dialog fields fit inside its body"
+            );
             window.press("escape", cx);
             window.render_frame(cx);
             assert!(
@@ -8732,7 +9018,7 @@ mod tests {
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
-            assert!(window.try_find("script-line-0-play-progress").is_some());
+            assert!(window.try_find("script-line-0-play-progress").is_none());
             window.click("script-line-0-play", cx);
             window.render_frame(cx);
             assert!(playback_error(window).is_some());
@@ -8749,8 +9035,8 @@ mod tests {
             window.render_frame(cx);
             assert!(playback_error(window).is_none());
             assert!(
-                window.try_find("script-line-0-play-progress").is_some(),
-                "the row ring stays after the dialog closes"
+                window.try_find("script-line-0-play-progress").is_none(),
+                "closing the dialog stops playback and hides the row ring"
             );
         })
         .unwrap();
@@ -8847,6 +9133,183 @@ mod tests {
         .unwrap();
         let stored = cx.read(|cx| app.read(cx).store.list()[0].script[0].text.clone());
         assert_eq!(stored, "Hello", "Escape and Cancel change nothing");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    async fn the_line_dialog_renders_edited_drafts_and_keeps_the_dialog_open(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "dialog-render");
+        let root = std::env::temp_dir().join(format!("bedub-dialog-render-{}", now_millis()));
+        store_test_voice_model(&app, &root, cx);
+        open_editor_with_script(cx, window, &app, &project, &[downloaded_line("Hello")]);
+        open_line_dialog(cx, window, 0);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("line-dialog-render").label(),
+                Some("Render line")
+            );
+            assert_ne!(window.find("line-dialog-render").disabled(), Some(true));
+            window.input("!", cx);
+            window.click("line-dialog-render", cx);
+            window.render_frame(cx);
+            assert!(app.read(cx).render_active(), "the dialog starts rendering");
+            assert!(
+                app.read(cx).line_dialog.is_some(),
+                "rendering keeps the dialog open"
+            );
+            assert_eq!(
+                window.find("line-dialog-render").label(),
+                Some("Cancel render line"),
+                "the dialog render control becomes Cancel while this line renders"
+            );
+            assert_eq!(
+                window.find("line-dialog-update").disabled(),
+                Some(true),
+                "Save Changes is locked while rendering"
+            );
+            assert_eq!(
+                window.find("line-dialog-start").disabled(),
+                Some(true),
+                "the dialog form is read-only while rendering"
+            );
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            drawn(window, "1 line \u{00b7} 1 rendered")
+        })
+        .await;
+        let stored = cx.read(|cx| app.read(cx).open.as_ref().unwrap().script[0].text.clone());
+        assert!(
+            stored.contains('!'),
+            "Render line commits the edited draft first"
+        );
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                app.read(cx).line_dialog.is_some(),
+                "the dialog stays open when the render finishes"
+            );
+            assert_eq!(
+                window.find("line-dialog-render").label(),
+                Some("Render line")
+            );
+            assert_ne!(window.find("line-dialog-update").disabled(), Some(true));
+            assert!(window.try_find("line-dialog-render-progress").is_none());
+            window.click("line-dialog-end-seconds", cx);
+            window.press("down", cx);
+            window.press("down", cx);
+            window.click("line-dialog-render", cx);
+            window.render_frame(cx);
+            assert!(
+                drawn(window, "The end time must come after the start time."),
+                "an invalid draft refuses to render inline"
+            );
+            assert!(
+                !app.read(cx).render_active(),
+                "an invalid draft starts no render"
+            );
+        })
+        .unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[gpui_kit::test]
+    fn the_player_shortcuts_seek_and_toggle_unless_typing(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_rendered_project(
+            cx,
+            "player-keys",
+            &[downloaded_line("Hello")],
+            &[test_long_wav(12)],
+        );
+        let path = dir.join(&project.id).join("audio").join("0001.wav");
+        open_line_dialog(cx, window, 0);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(drawn(window, "0:00 / 0:12"));
+            window.press("right", cx);
+            window.render_frame(cx);
+            assert!(
+                drawn(window, "0:00 / 0:12"),
+                "a focused text field keeps arrow keys"
+            );
+            window.click_at(
+                ElementId::Name("line-dialog-play-box".into()),
+                point(px(6.), px(6.)),
+                cx,
+            );
+            window.render_frame(cx);
+            window.press("right", cx);
+            window.render_frame(cx);
+            assert!(
+                drawn(window, "0:05 / 0:12"),
+                "Right seeks before Play from the focused player"
+            );
+            window.press("right", cx);
+            window.press("right", cx);
+            window.render_frame(cx);
+            assert!(drawn(window, "0:12 / 0:12"), "seeking clamps to the end");
+            window.press("left", cx);
+            window.render_frame(cx);
+            assert!(drawn(window, "0:07 / 0:12"), "Left seeks back 5 seconds");
+
+            app.update(cx, |app, cx| {
+                app.line_player.update(cx, |player, _| {
+                    player.test_seed(
+                        0,
+                        path.clone(),
+                        Duration::from_secs(12),
+                        true,
+                        Duration::from_secs(2),
+                    );
+                });
+            });
+            window.render_frame(cx);
+            assert!(
+                drawn(window, "0:02 / 0:12"),
+                "the dialog follows the shared player"
+            );
+            let view = app
+                .read(cx)
+                .line_dialog
+                .clone()
+                .expect("the dialog is open");
+            window.focus(&view.read(cx).focus_handle(cx), cx);
+            window.press("space", cx);
+            window.press("right", cx);
+            window.render_frame(cx);
+            assert!(
+                app.read(cx).line_player.read(cx).is_playing(),
+                "typing Space does not pause playback"
+            );
+            assert!(drawn(window, "0:02 / 0:12"), "typing arrows does not seek");
+
+            window.click_at(
+                ElementId::Name("line-dialog-play-box".into()),
+                point(px(6.), px(6.)),
+                cx,
+            );
+            window.render_frame(cx);
+            window.press("right", cx);
+            window.render_frame(cx);
+            assert!(
+                app.read(cx).line_player.read(cx).is_playing(),
+                "seeking while playing keeps playing"
+            );
+            assert!(drawn(window, "0:07 / 0:12"));
+            window.press("space", cx);
+            window.render_frame(cx);
+            assert!(
+                !app.read(cx).line_player.read(cx).is_playing(),
+                "Space toggles the focused player"
+            );
+            window.press("escape", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -8998,8 +9461,8 @@ mod tests {
                 "a new line never inherits stale audio"
             );
             assert!(
-                window.try_find("script-line-1-play-progress").is_some(),
-                "the new line still shows its Play ring"
+                window.try_find("script-line-1-play-progress").is_none(),
+                "a new line shows no Play ring"
             );
             window.click("script-line-1-expand", cx);
             window.render_frame(cx);
@@ -9289,7 +9752,7 @@ mod tests {
                 composer.try_find_by_label("Add line").is_some(),
                 "the button adds while no line is loaded"
             );
-            assert!(composer.try_find_by_label("Update line").is_none());
+            assert!(composer.try_find_by_label("Save Changes").is_none());
         })
         .unwrap();
 
@@ -9302,10 +9765,42 @@ mod tests {
             window.render_frame(cx);
             let composer = window.within("editor-composer");
             assert!(
-                composer.try_find_by_label("Update line").is_some(),
-                "the button updates while a line is loaded"
+                composer.try_find_by_label("Save Changes").is_some(),
+                "the button saves changes while a line is loaded"
             );
             assert!(composer.try_find_by_label("Add line").is_none());
+        })
+        .unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn double_clicking_a_script_line_opens_the_line_dialog(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "row-double-click");
+        open_editor_with_script(cx, window, &app, &project, &[downloaded_line("One")]);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.double_click("script-line-0", cx);
+            window.render_frame(cx);
+            assert!(
+                app.read(cx).line_dialog.is_some(),
+                "double click opens the Line dialog"
+            );
+            assert_eq!(
+                app.read(cx).composer.editing,
+                Some(0),
+                "the first click still loads the line into the Composer"
+            );
+            assert_eq!(
+                window.find("line-dialog-update").label(),
+                Some("Save Changes"),
+                "the Line dialog footer saves changes"
+            );
+            window.press("escape", cx);
+            window.render_frame(cx);
+            assert!(app.read(cx).line_dialog.is_none());
         })
         .unwrap();
 
@@ -9771,11 +10266,13 @@ mod tests {
     #[gpui_kit::test]
     fn clicking_the_input_mode_toggle_keeps_the_composer_focused(cx: &mut TestAppContext) {
         let (window, app, dir, project) = open_bedub_with_project(cx, "composer-input-mode");
+        let mut mode_width = None;
         cx.update_window(window, |_, window, cx| {
             app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
             let text = app.read(cx).composer.text.clone();
             window.focus(&text.read(cx).focus_handle(cx), cx);
             window.render_frame(cx);
+            mode_width = Some(window.find("composer-input-mode").bounds().size.width);
             window.click("composer-input-mode", cx);
         })
         .unwrap();
@@ -9792,6 +10289,11 @@ mod tests {
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
+            assert_eq!(
+                window.find("composer-input-mode").bounds().size.width,
+                mode_width.unwrap(),
+                "switching labels does not change the Input mode toggle's width"
+            );
             let text = app.read(cx).composer.text.clone();
             assert!(
                 text.read(cx).focus_handle(cx).is_focused(window),
@@ -11491,6 +11993,12 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             assert!(drawn(window, "Done"), "the status reports success");
+            let play = window.find("test-voice-play").bounds();
+            assert_eq!(
+                (play.size.width, play.size.height),
+                (px(28.), px(28.)),
+                "Test voice's Play/Pause is a 28px circular control"
+            );
             let (label_top, label_left) = text_origin(window, "Text");
             let (status_top, status_left) = text_origin(window, "Done");
             assert!(
@@ -11530,6 +12038,80 @@ mod tests {
                 .is_none()
         })
         .await;
+        let _ = fs::remove_dir_all(cleanup);
+    }
+
+    #[gpui_kit::test]
+    async fn test_voice_player_shortcuts_seek_when_focused(cx: &mut TestAppContext) {
+        let (window, app, _engine) = open_bedub_with_engine(cx);
+        open_settings_from_the_file_menu(cx, window, &app).await;
+        select_settings_section(cx, window, SettingsSection::Models);
+
+        let root = std::env::temp_dir().join(format!("bedub-test-keys-{}", now_millis()));
+        let cleanup = root.clone();
+        store_test_voice_model(&app, &root, cx);
+        let gate = Arc::new(Gate::default());
+        app.update(cx, move |app, _| {
+            app.synthesis = Synthesis::with_runner(
+                PathBuf::from("synthesis"),
+                Box::new(StagedEngine {
+                    calls: Arc::new(Mutex::new(Vec::new())),
+                    load_gate: Arc::clone(&gate),
+                    synth_gate: gate,
+                }),
+            );
+        });
+        open_test_voice(window, cx);
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            window
+                .try_find_by_label("Test voice \u{2014} Sanjaya")
+                .is_some()
+        })
+        .await;
+
+        cx.update_window(window, |_, window, cx| {
+            window.click("test-voice-generate", cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |window, _| drawn(window, "Done"))
+            .await;
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(drawn(window, "0:00 / 0:01"));
+            let view = app
+                .read(cx)
+                .test_voice
+                .as_ref()
+                .expect("the dialog is open")
+                .1
+                .clone();
+            window.focus(&view.read(cx).focus_handle(cx), cx);
+            window.render_frame(cx);
+            window.press("right", cx);
+            window.render_frame(cx);
+            assert!(
+                drawn(window, "0:00 / 0:01"),
+                "a focused text field keeps arrow keys"
+            );
+            window.click_at(
+                ElementId::Name("test-voice-play-box".into()),
+                point(px(6.), px(6.)),
+                cx,
+            );
+            window.render_frame(cx);
+            window.press("right", cx);
+            window.render_frame(cx);
+            assert!(
+                drawn(window, "0:01 / 0:01"),
+                "Right seeks the focused Test voice player"
+            );
+            window.press("left", cx);
+            window.render_frame(cx);
+            assert!(drawn(window, "0:00 / 0:01"), "Left seeks back 5 seconds");
+            window.press("escape", cx);
+        })
+        .unwrap();
         let _ = fs::remove_dir_all(cleanup);
     }
 
@@ -11863,7 +12445,9 @@ mod tests {
                 "Done enables the play button"
             );
             assert!(
-                window.try_find_by_label("Playback position").is_some(),
+                window
+                    .try_find_by_label("Playback position \u{2014} Left and Right seek 5 seconds")
+                    .is_some(),
                 "Done shows the seek slider"
             );
             assert!(

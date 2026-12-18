@@ -21,7 +21,10 @@ use gpui_kit::{
 use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player};
 
 use crate::{
-    app::{dialog_footer, BedubApp, BODY_WEIGHT, DIALOG_PADDING, SINHALA_FONT, STATUS_FONT},
+    app::{
+        dialog_footer, input_mode_button, BedubApp, BODY_WEIGHT, DIALOG_PADDING, SINHALA_FONT,
+        STATUS_FONT,
+    },
     player::{self, player_box, PlayerView},
     synthesis::{self, JobState},
     wav,
@@ -52,6 +55,8 @@ pub struct TestVoice {
     seeking: bool,
     ticking: bool,
     slider: Entity<SliderState>,
+    /// Keyboard focus for the player panel's Space and Left/Right shortcuts.
+    player_focus: FocusHandle,
     audio_error: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
@@ -165,6 +170,7 @@ impl TestVoice {
             seeking: false,
             ticking: false,
             slider,
+            player_focus: cx.focus_handle().tab_stop(true),
             audio_error: None,
             _subscriptions: subscriptions,
         }
@@ -281,7 +287,7 @@ impl TestVoice {
     ) {
         self.stop_playback(window, cx);
         self.audio_error = None;
-        match wav::analyse(bytes, player::WAVEFORM_BARS) {
+        match wav::analyse(bytes, player::WAVEFORM_POINTS) {
             Some(analysis) => {
                 self.take = Some(Take {
                     path,
@@ -361,15 +367,94 @@ impl TestVoice {
         let percent = (percent / 100.0).clamp(0.0, 1.0);
         self.position = Duration::from_secs_f64(take.duration.as_secs_f64() * percent as f64);
         match event {
-            SliderEvent::Change(_) => self.seeking = true,
+            SliderEvent::Change(_) => {
+                if !self.seeking {
+                    if self.playing {
+                        if let Some(player) = &self.player {
+                            player.pause();
+                        }
+                    }
+                    self.seeking = true;
+                }
+            }
             SliderEvent::Release(_) => {
                 self.seeking = false;
                 if let Some(player) = &self.player {
-                    let _ = player.try_seek(self.position);
+                    match player.try_seek(self.position) {
+                        Ok(()) => {
+                            if self.playing {
+                                player.play();
+                            }
+                        }
+                        Err(error) => {
+                            self.playing = false;
+                            self.audio_error = Some(format!("Could not seek the audio: {error}"));
+                        }
+                    }
                 }
             }
         }
         cx.notify();
+    }
+
+    /// Moves the take `seconds` from its position, clamped and keeping playback state.
+    fn seek_by(&mut self, seconds: f32, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy() || self.seeking {
+            return;
+        }
+        let Some(duration) = self.take.as_ref().map(|take| take.duration) else {
+            return;
+        };
+        if duration.is_zero() {
+            return;
+        }
+        let target = Duration::from_secs_f64(
+            (self.position.as_secs_f64() + seconds as f64).clamp(0., duration.as_secs_f64()),
+        );
+        self.position = target;
+        let mut error = None;
+        if let Some(player) = &self.player {
+            match player.try_seek(target) {
+                Ok(()) => {
+                    if self.playing {
+                        player.play();
+                    }
+                }
+                Err(cause) => {
+                    self.playing = false;
+                    error = Some(format!("Could not seek the audio: {cause}"));
+                }
+            }
+        }
+        if let Some(error) = error {
+            self.audio_error = Some(error);
+        }
+        let percent = target.as_secs_f32() / duration.as_secs_f32() * 100.0;
+        self.slider
+            .update(cx, |state, cx| state.set_value(percent, window, cx));
+        cx.notify();
+    }
+
+    /// Space and Left/Right while the player is focused or playing, unless typing.
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(key) = player::player_key(event) else {
+            return;
+        };
+        if self.busy() || self.take.is_none() {
+            return;
+        }
+        let typing = self.text.read(cx).focus_handle(cx).is_focused(window);
+        let player_focused = self.player_focus.contains_focused(window, cx);
+        if typing || !(player_focused || self.playing) {
+            return;
+        }
+        match key {
+            player::PlayerKey::Toggle => self.toggle_play(cx),
+            player::PlayerKey::Back => self.seek_by(-player::SEEK_SECONDS, window, cx),
+            player::PlayerKey::Forward => self.seek_by(player::SEEK_SECONDS, window, cx),
+        }
+        cx.stop_propagation();
+        window.prevent_default();
     }
 
     fn toggle_play(&mut self, cx: &mut Context<Self>) {
@@ -566,7 +651,7 @@ impl TestVoice {
     }
 
     /// Always drawn; without a Take, or while a job runs, it is inactive.
-    fn player(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn player(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let take = self.take.as_ref();
         let active = !self.busy() && take.is_some();
         // Inactive means nothing to show yet: no Take, or its result is superseded by a running job.
@@ -599,15 +684,18 @@ impl TestVoice {
                 peaks,
                 slider: &self.slider,
                 error: self.audio_error.as_deref(),
+                focus: &self.player_focus,
+                control: None,
             },
             on_play,
+            window,
             cx,
         )
     }
 }
 
 impl Render for TestVoice {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let busy = self.busy();
         let sinhala = self
             .app
@@ -645,9 +733,7 @@ impl Render for TestVoice {
                                     .text_color(cx.theme().muted_foreground),
                             )
                             .child(
-                                Button::new("test-voice-input-mode")
-                                    .compact()
-                                    .font_family(SINHALA_FONT)
+                                input_mode_button("test-voice-input-mode")
                                     .label(mode_label)
                                     .tooltip(mode_tooltip)
                                     .accessibility_label(mode_accessibility)
@@ -661,7 +747,8 @@ impl Render for TestVoice {
             )
             .child(text)
             .when_some(self.failure_cause(cx), |this, cause| this.child(cause))
-            .child(self.player(cx))
+            .child(self.player(window, cx))
+            .capture_key_down(cx.listener(Self::on_key_down))
             .into_any_element()
     }
 }
@@ -689,6 +776,7 @@ impl Render for TestVoiceActions {
         let open_view = self.view.clone();
         let cancel_view = self.view.clone();
         let generate_view = self.view.clone();
+        let key_view = self.view.clone();
 
         let mut left = div().flex().items_center().gap_2();
         if has_take {
@@ -726,6 +814,9 @@ impl Render for TestVoiceActions {
                 .items_center()
                 .justify_between()
                 .w_full()
+                .capture_key_down(cx.listener(move |_, event, window, cx| {
+                    key_view.update(cx, |view, cx| view.on_key_down(event, window, cx));
+                }))
                 .child(left)
                 .child(action),
         )

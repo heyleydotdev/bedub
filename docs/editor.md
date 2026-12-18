@@ -18,25 +18,28 @@ the next line pinned below it.
   scrolls on its own; the composer is pinned to the bottom and never scrolls.
 - The list has no column heading. Each line is a full-width row with `px_4 py_3`: a muted
   meta line (`Start → End · Voice`) above the line's text, set in Noto Sans Sinhala and
-  wrapped in full; rows are separated by 1px borders and the whole row is clickable when no
-  render is active. A Script with no lines shows a centred
-  `No lines yet. Type below and press Enter.`
-- Three always-visible icon-only ghost controls sit at the right end of each row's meta
-  line: **Play/Stop** with a circular playback-progress ring around its icon, **Render line**
-  with its own busy indicator (and cancel action while that line renders), and **Expand**.
-  Each has a tooltip and accessibility label, and its click does not load the Composer.
-  Play is disabled until the line has readable audio and while the line is queued or
-  rendering; the ring shows playback progress and resets on Stop. Render line is disabled
-  with `No Voice` or `Voice not downloaded` as its tooltip when the line cannot render, and
-  while another render is active. A failed attempt shows `Last render failed: <cause>` in
-  the row.
+  wrapped in full; rows are separated by 1px borders, hover with the `muted` fill and keep
+  the normal arrow cursor. A single click loads the line into the Composer when no render
+  is active, and a double-click opens its Line dialog. A Script with no lines shows a
+  centred `No lines yet. Type below and press Enter.`
+- Three always-visible 28px icon-only ghost controls with 14px icons sit at the right end of
+  each row's meta line: **Play/Stop** with a circular playback-progress ring inside its button
+  edge only while this line has active playback (playing, or paused from the Line dialog),
+  **Render line** with a loading ring inside its button edge while queued or rendering (and a
+  cancel action while that line renders), and **Expand**. Each has a tooltip and accessibility
+  label, and its click does not load the Composer. All three share one 28px box and keep their
+  bounds across states. Play is disabled until the line has readable audio and while the line
+  is queued or rendering; the ring hides when idle, stopped or disabled and resets on Stop.
+  Render line is disabled with `No Voice` or `Voice not downloaded` as its tooltip when the
+  line cannot render, and while another render is active. A failed attempt shows
+  `Last render failed: <cause>` in the row.
 - The composer has no surface of its own: `px_4 py_4` around one `muted` box with a 1px
   border and the kit radius. The box stacks a borderless, transparent three-row Text field in
   Noto Sans Sinhala over one row: the Start and End fields (150px each), the Voice selector
   (160px) in the same bordered field chrome, a compact `සිං`/`EN` toggle beside them, and a
   circular up-arrow button on the end edge.
   The button is disabled while the draft is empty or a render is active; its tooltip and
-  accessibility label read Add line, or Update line while a line is loaded.
+  accessibility label read Add line, or Save Changes while a line is loaded.
 
 ## Rendering and rendered audio
 
@@ -54,8 +57,10 @@ the next line pinned below it.
   cancel control. All other render controls are disabled and a line in the active render is
   not playable until it settles. Starting a render stops playback.
 - While any render is active the Script is locked: the Composer fields and submit are
-  disabled, row clicks do nothing, Delete stays visible but disabled in the row context
-  menu, and the Line dialog editor is read-only with Update line disabled. A render keeps
+  disabled, single-click row edits do nothing, double-click still opens the read-only Line
+  dialog, Delete stays visible but disabled in the row context menu, and the Line dialog
+  editor is read-only with Save Changes disabled. The dialog's Render line control becomes
+  Cancel while that line renders and is disabled while another render is active. A render keeps
   running when navigating to Settings or Logs; returning to the Project Browser, closing the
   Project or switching Projects cancels it. Navigating away from the Editor stops line
   playback.
@@ -97,17 +102,36 @@ the next line pinned below it.
 
 ## Line dialog
 
-- The **Expand** button opens the Line dialog titled `Line N of M`; it does not load the
-  Composer. The body scrolls inside the standard dialog width when needed.
-- The editor reuses the Composer's fields and rules: Sinhala text with the shared
-  `සිං`/`EN` Input mode toggle and transliteration, Start and End, Voice selector, same
-  validation, silent refusals and speaking-time advisory shown inline. Pressing Enter in the
-  fields or **Update line** validates, commits the change, saves under the Auto-save rule
-  and closes the dialog; Cancel or Escape discards. While a render is active the editor is
-  read-only and Update line is disabled, but details and settled audio playback remain
-  available. There is no render action inside the dialog.
-- The player reuses the Test voice player look — waveform, ghost Play/Pause, seek bar and
-  mono times. The row Play/Stop button and the dialog player share one per-line playback
+- The **Expand** button or a double-click on the row opens the Line dialog titled
+  `Line N of M`; it does not load the Composer. The standard scrollable dialog body scrolls
+  when its content outgrows the window, keeping the title and footer fixed and showing the
+  kit's vertical scrollbar.
+- The dialog uses its own vertical form instead of the Composer's compact one-row box: a
+  taller `Text` field in Noto Sans Sinhala, `Start` and `End` side by side, then the Voice
+  selector with the shared `සිං`/`EN` Input mode toggle beside it. Field labels are omitted;
+  `gap_3` spacing separates the form groups, `gap_2` separates Voice from the toggle, and
+  `gap_4` separates the form, player and details sections while accessible names remain.
+  Validation, silent refusals and the speaking-time advisory show inline under the fields.
+  Pressing Enter in the fields or **Save Changes** validates, commits the change, saves
+  under the Auto-save rule and closes the dialog; Cancel or Escape discards. While a render
+  is active the form is read-only and Save Changes is disabled, but details and settled
+  audio playback remain available.
+- The player carries the row's 28px **Render line** icon control before the 28px circular
+  Play/Pause button: `AudioLines` while renderable, a busy ring while the line waits in a
+  batch render, and a `Square` cancel control while this line renders. It is disabled
+  without a usable Voice or while another render is active. Clicking it with edited fields
+  validates and commits the draft first without closing the dialog (invalid fields show
+  inline and start nothing); with no edits it renders the saved line again. A finished
+  render leaves the dialog open with the new audio playable.
+- The player reuses the Test voice player look — smooth curved waveform, 28px circular
+  ghost Play/Pause, seek bar and mono times. Dragging the seek bar pauses audio and, on
+  release, seeks and resumes if playback was running; seeking a paused player stays paused.
+  The player panel is focusable: `Space` toggles Play/Pause and `Left`/`Right` seek
+  back/forward 5 seconds
+  clamped to the clip, keeping the play/pause state. The shortcuts work while the player is
+  focused or while its audio is playing and focus is not in a text field; an inactive player
+  ignores them. Before first Play, `Left`/`Right` move the same preview start point as the
+  seek bar. The row Play/Stop button and the dialog player share one per-line playback
   state: opening the dialog while the line plays shows its current position, seeking updates
   the row ring, and closing the dialog stops playback. A line with no audio, or one still
   queued/rendering, has an inactive player. Playback errors show inline in the dialog player

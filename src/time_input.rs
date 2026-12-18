@@ -234,6 +234,11 @@ impl TimeInputState {
         }
     }
 
+    /// Whether the field itself has keyboard focus.
+    pub fn is_focused(&self, window: &Window) -> bool {
+        self.focus_handle.is_focused(window)
+    }
+
     /// The field's value in milliseconds.
     pub fn ms(&self) -> u64 {
         self.editor.ms
