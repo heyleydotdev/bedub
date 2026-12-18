@@ -102,7 +102,7 @@ impl Downloads {
 
     fn new(root: PathBuf, base_url: String) -> Self {
         for entry in cleanup(&root, &models::CATALOGUE) {
-            entry.write();
+            entry.emit();
         }
         let count = models::CATALOGUE.len();
         Self {
@@ -342,6 +342,9 @@ impl Worker {
             let progress = Arc::clone(&progress);
             let finish = Arc::clone(&finish);
             thread::spawn(move || {
+                let span =
+                    tracing::info_span!("download", source = "download", model = %model.repo);
+                let _guard = span.enter();
                 let outcome = match run(model, &base_url, &root, &control, &progress) {
                     Ok(()) => Finish::Done,
                     // The engine removes a cancelled Model's folder after this thread stops.
@@ -366,6 +369,8 @@ impl Worker {
         let handle = {
             let finish = Arc::clone(&finish);
             thread::spawn(move || {
+                let span = tracing::info_span!("remove", source = "download", model = %model.repo);
+                let _guard = span.enter();
                 *finish.lock().unwrap_or_else(poisoned) =
                     Some(Finish::Removed(forget(&root, model)));
             })
@@ -468,9 +473,17 @@ fn log(level: Level, index: usize, message: &str) {
     let Some(model) = models::CATALOGUE.get(index) else {
         return;
     };
-    Entry::new(level, Source::Download, message)
-        .model(model.repo)
-        .write();
+    match level {
+        Level::Error => {
+            tracing::error!(source = "download", model = %model.repo, "{}", message)
+        }
+        Level::Warn => {
+            tracing::warn!(source = "download", model = %model.repo, "{}", message)
+        }
+        Level::Info => {
+            tracing::info!(source = "download", model = %model.repo, "{}", message)
+        }
+    }
 }
 
 /// What the files on disk say about a Model.

@@ -16,7 +16,6 @@ use std::{
 };
 
 use crate::{
-    logging::{Entry, Level, Source},
     models::{self, Model},
     project,
 };
@@ -196,11 +195,9 @@ struct Job {
     text: String,
 }
 
-type LogSink = Box<dyn Fn(Entry) + Send>;
-
 impl Synthesis {
     /// Spawns the worker; the runner stays on that thread for its whole life.
-    fn spawn(root: PathBuf, mut runner: Box<dyn Runner>, log: LogSink) -> Self {
+    fn spawn(root: PathBuf, mut runner: Box<dyn Runner>) -> Self {
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 jobs: VecDeque::new(),
@@ -215,9 +212,14 @@ impl Synthesis {
             }),
             ready: Condvar::new(),
         });
+        let dispatch = tracing::dispatcher::get_default(|dispatch| dispatch.clone());
         let handle = {
             let shared = Arc::clone(&shared);
-            thread::spawn(move || work(&shared, runner.as_mut(), &root, &log))
+            thread::spawn(move || {
+                tracing::dispatcher::with_default(&dispatch, || {
+                    work(&shared, runner.as_mut(), &root)
+                })
+            })
         };
         Self {
             shared,
@@ -225,29 +227,19 @@ impl Synthesis {
         }
     }
 
-    /// The app's engine: Models under app data, the real ONNX runner and the production Log.
+    /// The app's engine: Models under app data and the real ONNX runner.
     pub fn load() -> Self {
         Self::spawn(
             project::app_data_dir().join("models"),
             Box::new(crate::onnx::OrtRunner::new()),
-            Box::new(Entry::write),
         )
     }
 
     /// The engine for tests: `root` holds Models and `runner` stands in for DirectML.
     #[cfg(test)]
     pub fn with_runner(root: PathBuf, runner: Box<dyn Runner>) -> Self {
-        Self::spawn(root, runner, Box::new(Entry::write))
-    }
-
-    /// Like `with_runner`, but the failure Log entry goes to `log` instead of the real Log.
-    #[cfg(test)]
-    pub fn with_runner_and_log(
-        root: PathBuf,
-        runner: Box<dyn Runner>,
-        log: impl Fn(Entry) + Send + 'static,
-    ) -> Self {
-        Self::spawn(root, runner, Box::new(log))
+        crate::logging::ensure_test_subscriber();
+        Self::spawn(root, runner)
     }
 
     /// Queues `text` for `model`; the job runs when every earlier job has finished.
@@ -409,10 +401,12 @@ pub fn write_test_voice(root: &Path, voice: &str, bytes: &[u8]) -> Result<PathBu
     }
 }
 
-fn work(shared: &Shared, runner: &mut dyn Runner, root: &Path, log: &LogSink) {
+fn work(shared: &Shared, runner: &mut dyn Runner, root: &Path) {
+    let worker_span = tracing::info_span!("synthesis", source = "synthesis");
+    let _worker_guard = worker_span.enter();
     let unavailable = runner.unavailable_reason();
     if let Some(reason) = &unavailable {
-        log(Entry::new(Level::Error, Source::Synthesis, reason.clone()));
+        tracing::error!("{}", reason);
     }
     {
         let mut state = lock(shared);
@@ -469,15 +463,23 @@ fn work(shared: &Shared, runner: &mut dyn Runner, root: &Path, log: &LogSink) {
             return;
         };
 
-        let outcome = match run_job(runner, &mut resident, root, &job, &cancel, shared) {
-            _ if cancel.is_cancelled() => Outcome::Cancelled,
-            Ok(bytes) => Outcome::Audio(bytes),
-            Err(cause) => Outcome::Failed(cause),
+        let outcome = {
+            let job_span = tracing::info_span!(
+                "job",
+                model = %models::CATALOGUE[job.model].repo,
+                job = job.id
+            );
+            let _job_guard = job_span.enter();
+            let outcome = match run_job(runner, &mut resident, root, &job, &cancel, shared) {
+                _ if cancel.is_cancelled() => Outcome::Cancelled,
+                Ok(bytes) => Outcome::Audio(bytes),
+                Err(cause) => Outcome::Failed(cause),
+            };
+            if let Outcome::Failed(cause) = &outcome {
+                tracing::error!("{}", cause);
+            }
+            outcome
         };
-        if let Outcome::Failed(cause) = &outcome {
-            log(Entry::new(Level::Error, Source::Synthesis, cause.clone())
-                .model(models::CATALOGUE[job.model].repo));
-        }
 
         let mut state = lock(shared);
         state.running = None;
@@ -536,11 +538,19 @@ fn lock(shared: &Shared) -> MutexGuard<'_, State> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::logging::{Entry, Level, Source};
     use std::{
         sync::{Arc, Condvar, Mutex},
         thread,
         time::Duration,
     };
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    fn capture_layer(entries: Arc<Mutex<Vec<Entry>>>) -> impl tracing::Subscriber + Send + Sync {
+        tracing_subscriber::registry().with(crate::logging::LogLayer::new(move |entry| {
+            entries.lock().unwrap().push(entry)
+        }))
+    }
 
     const TIMEOUT_STEPS: usize = 5_000;
 
@@ -905,19 +915,20 @@ mod tests {
         let gate = Arc::new(Gate::default());
         gate.pause();
         let entries = Arc::new(Mutex::new(Vec::new()));
-        let log = Arc::clone(&entries);
-        let synthesis = Synthesis::with_runner_and_log(
-            PathBuf::from("cancel-log"),
-            Box::new(Fake {
-                recorded,
-                gate: Arc::clone(&gate),
-                load_gate: Arc::new(Gate::default()),
-                load_cause: None,
-                synth_cause: None,
-                unavailable: None,
-            }),
-            move |entry| log.lock().unwrap().push(entry),
-        );
+        let synthesis =
+            tracing::subscriber::with_default(capture_layer(Arc::clone(&entries)), || {
+                Synthesis::with_runner(
+                    PathBuf::from("cancel-log"),
+                    Box::new(Fake {
+                        recorded,
+                        gate: Arc::clone(&gate),
+                        load_gate: Arc::new(Gate::default()),
+                        load_cause: None,
+                        synth_cause: None,
+                        unavailable: None,
+                    }),
+                )
+            });
         let job = synthesis.submit(0, "text");
         gate.wait_entered();
         synthesis.cancel_ids(&[job]);
@@ -1095,7 +1106,6 @@ mod tests {
 
     fn probe_test(unavailable: Option<&'static str>) -> (Synthesis, Arc<Mutex<Vec<Entry>>>) {
         let entries = Arc::new(Mutex::new(Vec::new()));
-        let log = Arc::clone(&entries);
         let runner = Box::new(Fake {
             recorded: Arc::new(Mutex::new(Recorded::default())),
             gate: Arc::new(Gate::default()),
@@ -1105,8 +1115,8 @@ mod tests {
             unavailable,
         });
         let synthesis =
-            Synthesis::with_runner_and_log(PathBuf::from("probe"), runner, move |entry| {
-                log.lock().unwrap().push(entry)
+            tracing::subscriber::with_default(capture_layer(Arc::clone(&entries)), || {
+                Synthesis::with_runner(PathBuf::from("probe"), runner)
             });
         (synthesis, entries)
     }
@@ -1169,10 +1179,9 @@ mod tests {
                 unavailable: None,
             });
             let entries = Arc::new(Mutex::new(Vec::new()));
-            let log = Arc::clone(&entries);
             let synthesis =
-                Synthesis::with_runner_and_log(PathBuf::from("failure"), runner, move |entry| {
-                    log.lock().unwrap().push(entry)
+                tracing::subscriber::with_default(capture_layer(Arc::clone(&entries)), || {
+                    Synthesis::with_runner(PathBuf::from("failure"), runner)
                 });
 
             synthesis.submit(0, "text");

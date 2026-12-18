@@ -1,28 +1,42 @@
-//! The app's persistent Log: one JSON object per line, rotated by size, read back
-//! by the Logs page. Writes are synchronous because the app logs events, not
-//! progress; there is no queue to bound or flush on exit.
+//! The app's Log: tracing events written as JSON Lines by `tracing-appender`,
+//! rotated daily (UTC) and pruned to the last few days. A custom layer also feeds
+//! the in-app Logs page; file writes run on `tracing-appender`'s worker thread.
 
 use std::{
     collections::VecDeque,
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{self, BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::Command,
     sync::{
         mpsc::{self, Receiver, SyncSender, TrySendError},
-        Mutex, OnceLock,
+        Arc, Mutex, OnceLock,
     },
 };
 
 use serde::{Deserialize, Serialize};
+use tracing::{
+    field::{Field, Visit},
+    Level as TracingLevel, Subscriber,
+};
+use tracing_appender::{
+    non_blocking::{NonBlockingBuilder, WorkerGuard},
+    rolling::{RollingFileAppender, Rotation},
+};
+use tracing_subscriber::{
+    filter::{LevelFilter, Targets},
+    fmt,
+    layer::{Context, Layer, SubscriberExt as _},
+    registry::LookupSpan,
+};
 
-/// A log file rotates once it passes this size.
-const MAX_BYTES: u64 = 2 * 1024 * 1024;
-/// `bedub.jsonl` plus two rotated files.
-const KEEP_FILES: usize = 3;
+/// The Log file prefix and suffix used by the rolling appender.
+const PREFIX: &str = "bedub";
+const SUFFIX: &str = "jsonl";
+/// The rolling appender keeps at most this many daily files.
+const KEEP_FILES: usize = 4;
 /// How many entries the Logs page keeps in memory.
 pub const RECENT_LIMIT: usize = 5_000;
-pub(crate) const FILE_NAME: &str = "bedub.jsonl";
 
 /// How serious an entry is; the Logs page filters on it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -73,6 +87,26 @@ impl Source {
             Self::Synthesis => "Synthesis",
         }
     }
+
+    /// The value used for the `source` tracing field.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::App => "app",
+            Self::Project => "project",
+            Self::Download => "download",
+            Self::Synthesis => "synthesis",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "app" => Some(Self::App),
+            "project" => Some(Self::Project),
+            "download" => Some(Self::Download),
+            "synthesis" => Some(Self::Synthesis),
+            _ => None,
+        }
+    }
 }
 
 /// One recorded event. Ids, never names or Script text, may be attached.
@@ -106,6 +140,7 @@ impl Entry {
     }
 
     /// Attaches the Project id the event belongs to.
+    #[cfg(test)]
     pub fn project(mut self, id: impl Into<String>) -> Self {
         self.project = Some(id.into());
         self
@@ -130,86 +165,226 @@ impl Entry {
                 .is_some_and(|model| model.to_lowercase().contains(query))
     }
 
-    /// Writes the entry to the Log and any open Logs page.
-    pub fn write(self) {
-        write(self);
+    /// Emits this entry through `tracing`; used where an operation collects entries
+    /// before they are logged.
+    pub fn emit(self) {
+        let source = self.source.as_str();
+        macro_rules! emit {
+            ($level:ident) => {
+                if let (Some(project), Some(model)) =
+                    (self.project.as_deref(), self.model.as_deref())
+                {
+                    tracing::$level!(
+                        source = source,
+                        project = project,
+                        model = model,
+                        "{}",
+                        self.message
+                    );
+                } else if let Some(project) = self.project.as_deref() {
+                    tracing::$level!(source = source, project = project, "{}", self.message);
+                } else if let Some(model) = self.model.as_deref() {
+                    tracing::$level!(source = source, model = model, "{}", self.message);
+                } else {
+                    tracing::$level!(source = source, "{}", self.message);
+                }
+            };
+        }
+        match self.level {
+            Level::Error => emit!(error),
+            Level::Warn => emit!(warn),
+            Level::Info => emit!(info),
+        }
     }
 }
 
-static SINK: OnceLock<Mutex<Option<Sink>>> = OnceLock::new();
 static SUBSCRIBERS: OnceLock<Mutex<Vec<SyncSender<Entry>>>> = OnceLock::new();
-/// The first reason logging stopped or degraded, shown on the Logs page.
-static FAILURE: OnceLock<Mutex<Option<Failure>>> = OnceLock::new();
-
-/// Why logging is degraded or stopped, and which of the two it is.
-struct Failure {
-    reason: String,
-    /// Once entries are no longer saved, a stop outranks an earlier rotation warning.
-    stopped: bool,
-}
 
 /// The folder holding the Log files.
 pub fn dir() -> PathBuf {
     crate::project::app_data_dir().join("logs")
 }
 
-/// Why logging stopped or degraded, until a Clear recovers it.
-pub fn failure() -> Option<String> {
-    failure_slot()
-        .lock()
-        .ok()?
-        .as_ref()
-        .map(|failure| failure.reason.clone())
+/// Keeps a permissive global subscriber alive in tests so scoped test subscribers
+/// never race with a no-op subscriber over tracing's callsite interest cache.
+#[cfg(test)]
+pub(crate) fn ensure_test_subscriber() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
+    });
 }
 
-fn failure_slot() -> &'static Mutex<Option<Failure>> {
-    FAILURE.get_or_init(|| Mutex::new(None))
+/// Builds a subscriber that captures Bedub events into Entries.
+pub struct LogLayer {
+    on_entry: Arc<dyn Fn(Entry) + Send + Sync>,
 }
 
-fn record_failure(reason: String) {
-    record(reason, false);
-}
-
-/// A stop replaces an earlier degraded reason: it says entries are no longer saved.
-fn record_stop(reason: String) {
-    record(reason, true);
-}
-
-fn record(reason: String, stopped: bool) {
-    let Ok(mut failure) = failure_slot().lock() else {
-        return;
-    };
-    match failure.as_mut() {
-        // The first stop is the one worth showing; a later stop cannot say more.
-        Some(existing) if existing.stopped => {}
-        Some(existing) if stopped => *existing = Failure { reason, stopped },
-        Some(_) => {}
-        None => *failure = Some(Failure { reason, stopped }),
+impl LogLayer {
+    /// Creates a layer that hands each Info+ Bedub event to `on_entry`.
+    pub fn new(on_entry: impl Fn(Entry) + Send + Sync + 'static) -> Self {
+        Self {
+            on_entry: Arc::new(on_entry),
+        }
     }
 }
 
-fn clear_failure() {
-    let Ok(mut failure) = failure_slot().lock() else {
-        return;
+#[derive(Default)]
+struct SpanFields {
+    source: Option<String>,
+    project: Option<String>,
+    model: Option<String>,
+}
+
+#[derive(Default)]
+struct Fields {
+    message: Option<String>,
+    source: Option<String>,
+    project: Option<String>,
+    model: Option<String>,
+}
+
+impl Fields {
+    fn set(&mut self, name: &str, value: String) {
+        match name {
+            "message" => self.message = Some(value),
+            "source" => self.source = Some(value),
+            "project" => self.project = Some(value),
+            "model" => self.model = Some(value),
+            _ => {}
+        }
+    }
+
+    fn span_fields(&self) -> SpanFields {
+        SpanFields {
+            source: self.source.clone(),
+            project: self.project.clone(),
+            model: self.model.clone(),
+        }
+    }
+}
+
+impl Visit for Fields {
+    fn record_str(&mut self, field: &Field, value: &str) {
+        self.set(field.name(), value.to_owned());
+    }
+
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        self.set(field.name(), format!("{value:?}"));
+    }
+}
+
+impl<S> Layer<S> for LogLayer
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+{
+    fn on_new_span(
+        &self,
+        attrs: &tracing::span::Attributes<'_>,
+        id: &tracing::span::Id,
+        ctx: Context<'_, S>,
+    ) {
+        if !attrs.metadata().target().starts_with("bedub") {
+            return;
+        }
+        let mut fields = Fields::default();
+        attrs.record(&mut fields);
+        if let Some(span) = ctx.span(id) {
+            span.extensions_mut().insert(fields.span_fields());
+        }
+    }
+
+    fn on_event(&self, event: &tracing::Event<'_>, ctx: Context<'_, S>) {
+        if !event.metadata().target().starts_with("bedub") {
+            return;
+        }
+        let level = match *event.metadata().level() {
+            TracingLevel::ERROR => Level::Error,
+            TracingLevel::WARN => Level::Warn,
+            TracingLevel::INFO => Level::Info,
+            _ => return,
+        };
+        let mut fields = Fields::default();
+        event.record(&mut fields);
+        let (mut source, mut project, mut model) = (fields.source, fields.project, fields.model);
+        if let Some(span) = ctx.event_span(event) {
+            for span in span.scope().collect::<Vec<_>>().into_iter().rev() {
+                let extensions = span.extensions();
+                let Some(span_fields) = extensions.get::<SpanFields>() else {
+                    continue;
+                };
+                if source.is_none() {
+                    source.clone_from(&span_fields.source);
+                }
+                if project.is_none() {
+                    project.clone_from(&span_fields.project);
+                }
+                if model.is_none() {
+                    model.clone_from(&span_fields.model);
+                }
+            }
+        }
+        let Some(source) = source.as_deref().and_then(Source::parse) else {
+            return;
+        };
+        let message = fields.message.unwrap_or_default();
+        (self.on_entry)(Entry {
+            time: crate::project::now_millis() as i64,
+            level,
+            source,
+            message: redact(&message),
+            project,
+            model,
+        });
+    }
+}
+
+/// Opens the Log and installs the global subscriber; keep the guard alive until exit.
+pub fn init() -> Option<WorkerGuard> {
+    let dir = dir();
+    let writer: Box<dyn Write + Send> = match RollingFileAppender::builder()
+        .rotation(Rotation::DAILY)
+        .filename_prefix(PREFIX)
+        .filename_suffix(SUFFIX)
+        .max_log_files(KEEP_FILES)
+        .build(&dir)
+    {
+        Ok(appender) => Box::new(RedactingWriter::new(appender)),
+        Err(error) => {
+            eprintln!("Could not open the Log: {error}");
+            Box::new(io::sink())
+        }
     };
-    *failure = None;
+    let (non_blocking, guard) = NonBlockingBuilder::default().finish(writer);
+    let file_layer = fmt::layer()
+        .json()
+        .flatten_event(true)
+        .with_current_span(false)
+        .with_writer(non_blocking)
+        .with_filter(Targets::new().with_target("bedub", LevelFilter::INFO));
+    let log_layer = LogLayer::new(broadcast);
+    #[cfg(debug_assertions)]
+    let dev_layer = fmt::layer()
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .with_span_events(fmt::format::FmtSpan::NEW | fmt::format::FmtSpan::CLOSE)
+        .with_filter(Targets::new().with_target("bedub", LevelFilter::DEBUG));
+    #[cfg(debug_assertions)]
+    let subscriber = tracing_subscriber::registry()
+        .with(file_layer)
+        .with(log_layer)
+        .with(dev_layer);
+    #[cfg(not(debug_assertions))]
+    let subscriber = tracing_subscriber::registry()
+        .with(file_layer)
+        .with(log_layer);
+    if let Err(error) = tracing::subscriber::set_global_default(subscriber) {
+        eprintln!("Could not install the Log subscriber: {error}");
+    }
+    Some(guard)
 }
 
-fn stopped_message(error: &io::Error) -> String {
-    format!("Logging stopped: {error}")
-}
-
-/// Opens the Log for appending; safe to call once at startup.
-pub fn init() {
-    clear_failure();
-    let sink = Sink::open(&dir())
-        .map_err(|error| record_stop(stopped_message(&error)))
-        .ok();
-    let _ = SINK.set(Mutex::new(sink));
-    let _ = SUBSCRIBERS.set(Mutex::new(Vec::new()));
-}
-
-/// Logs a panic through the same file, then runs the previous hook.
+/// Logs a panic through the same Log, then runs the previous hook.
 pub fn install_panic_hook() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -223,11 +398,7 @@ pub fn install_panic_hook() {
             .copied()
             .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
             .unwrap_or("panic");
-        write_on_panic(Entry::new(
-            Level::Error,
-            Source::App,
-            format!("Panic at {location}: {message}"),
-        ));
+        tracing::error!(source = "app", "Panic at {}: {}", location, message);
         previous(info);
     }));
 }
@@ -237,76 +408,86 @@ pub fn read_recent(dir: &Path, limit: usize) -> Vec<Entry> {
     if limit == 0 {
         return Vec::new();
     }
+    let mut files: Vec<PathBuf> = match fs::read_dir(dir) {
+        Ok(readable) => readable
+            .filter_map(|entry| {
+                let path = entry.ok()?.path();
+                let name = path.file_name()?.to_str()?;
+                (path.is_file()
+                    && name.starts_with(&format!("{PREFIX}."))
+                    && name.ends_with(&format!(".{SUFFIX}"))
+                    && name != format!("{PREFIX}.{SUFFIX}"))
+                .then_some(path)
+            })
+            .collect(),
+        Err(_) => return Vec::new(),
+    };
+    files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
     let mut entries = VecDeque::with_capacity(limit);
-    for number in (1..KEEP_FILES).rev() {
-        read_into(
-            &dir.join(format!("{FILE_NAME}.{number}")),
-            limit,
-            &mut entries,
-        );
+    for path in files {
+        read_into(&path, limit, &mut entries);
     }
-    read_into(&dir.join(FILE_NAME), limit, &mut entries);
     entries.into()
 }
 
-/// Deletes every kept file under `dir`, and starts a fresh one when the live Log
-/// belongs to that folder or is stopped with `dir` as its folder.
-pub fn clear(dir: &Path) -> io::Result<()> {
-    let Some(global) = SINK.get() else {
-        // Tests never call `init`, so clear only the folder the page asked for.
-        return remove_files(dir);
+fn read_into(path: &Path, limit: usize, entries: &mut VecDeque<Entry>) {
+    let Ok(file) = File::open(path) else {
+        return;
     };
-    let mut sink = global.lock().unwrap_or_else(|error| error.into_inner());
-    if clear_sink(&mut sink, dir)? {
-        clear_failure();
-    }
-    Ok(())
-}
-
-/// Clears `dir`, touching the live sink only when it belongs to that folder.
-/// Returns whether the live Log was cleared or reopened, so the caller knows a
-/// failure reason no longer applies.
-fn clear_sink(sink: &mut Option<Sink>, dir: &Path) -> io::Result<bool> {
-    match sink {
-        // A sink pointed elsewhere (a test's temp folder) must keep writing.
-        Some(open) if open.dir != dir => {
-            remove_files(dir)?;
-            Ok(false)
+    for line in BufReader::new(file).lines() {
+        let Ok(line) = line else {
+            break;
+        };
+        let Some(entry) = parse_entry(&line) else {
+            // A crash can leave one partial line; skip it and keep the rest.
+            continue;
+        };
+        if entries.len() == limit {
+            entries.pop_front();
         }
-        Some(open) => {
-            open.clear()?;
-            Ok(true)
-        }
-        None => {
-            // Logging is off; clearing the app's own folder is the retry that reopens it.
-            let removed = remove_files(dir);
-            if dir != self::dir() {
-                removed?;
-                return Ok(false);
-            }
-            match Sink::open(dir) {
-                Ok(open) => {
-                    *sink = Some(open);
-                    // The warning is about logging, so it goes even if a delete failed.
-                    clear_failure();
-                    removed?;
-                    Ok(true)
-                }
-                Err(error) => {
-                    record_stop(stopped_message(&error));
-                    Err(error)
-                }
-            }
-        }
+        entries.push_back(entry);
     }
 }
 
-fn remove_files(dir: &Path) -> io::Result<()> {
-    remove_if_present(&dir.join(FILE_NAME))?;
-    for number in 1..KEEP_FILES {
-        remove_if_present(&dir.join(format!("{FILE_NAME}.{number}")))?;
-    }
-    Ok(())
+fn parse_entry(line: &str) -> Option<Entry> {
+    let value: serde_json::Value = serde_json::from_str(line).ok()?;
+    let time = value
+        .get("timestamp")?
+        .as_str()
+        .and_then(|time| chrono::DateTime::parse_from_rfc3339(time).ok())?
+        .timestamp_millis();
+    let level = match value.get("level")?.as_str()? {
+        "ERROR" => Level::Error,
+        "WARN" => Level::Warn,
+        "INFO" => Level::Info,
+        _ => return None,
+    };
+    let spans = value.get("spans").and_then(serde_json::Value::as_array);
+    let lookup = |key: &str| {
+        value
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| {
+                spans.and_then(|spans| {
+                    spans.iter().rev().find_map(|span| {
+                        span.get(key)
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned)
+                    })
+                })
+            })
+    };
+    let message = value.get("message")?.as_str()?.to_owned();
+    let source = Source::parse(lookup("source")?.as_str())?;
+    Some(Entry {
+        time,
+        level,
+        source,
+        message,
+        project: lookup("project"),
+        model: lookup("model"),
+    })
 }
 
 /// The platform program that opens a path with its default application.
@@ -331,61 +512,20 @@ pub fn open_file(file: &Path) -> io::Result<()> {
 /// A live feed of entries written from now on; dropping the receiver ends it.
 pub fn subscribe() -> Receiver<Entry> {
     let (sender, receiver) = mpsc::sync_channel(256);
-    if let Some(subscribers) = SUBSCRIBERS.get() {
-        if let Ok(mut subscribers) = subscribers.lock() {
-            subscribers.push(sender);
-        }
+    if let Ok(mut subscribers) = subscribers().lock() {
+        subscribers.push(sender);
     }
     receiver
 }
 
-fn write(mut entry: Entry) {
-    entry.message = redact(&entry.message);
-    if let Some(sink) = SINK.get() {
-        let mut sink = sink.lock().unwrap_or_else(|error| error.into_inner());
-        let failure = match sink.as_mut() {
-            Some(sink) => sink.write(&entry).err(),
-            None => None,
-        };
-        // A failed write (full disk, removed folder) disables logging instead of
-        // retrying and spamming every call site; Clear retries the open.
-        if let Some(error) = failure {
-            *sink = None;
-            record_stop(stopped_message(&error));
-        }
-    }
-    broadcast(&entry);
+fn subscribers() -> &'static Mutex<Vec<SyncSender<Entry>>> {
+    SUBSCRIBERS.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-/// The panic path: takes no lock it could wait on, since a panic may hold one.
-fn write_on_panic(mut entry: Entry) {
-    entry.message = redact(&entry.message);
-    if let Some(sink) = SINK.get() {
-        if let Ok(mut sink) = sink.try_lock() {
-            if let Some(sink) = sink.as_mut() {
-                // A failed panic write must not replace the panic being reported.
-                let _ = sink.write_line(&entry);
-            }
-        }
-    }
-    if let Some(subscribers) = SUBSCRIBERS.get() {
-        if let Ok(mut subscribers) = subscribers.try_lock() {
-            broadcast_to(&mut subscribers, &entry);
-        }
-    }
-}
-
-fn broadcast(entry: &Entry) {
-    let Some(subscribers) = SUBSCRIBERS.get() else {
+fn broadcast(entry: Entry) {
+    let Ok(mut subscribers) = subscribers().lock() else {
         return;
     };
-    let Ok(mut subscribers) = subscribers.lock() else {
-        return;
-    };
-    broadcast_to(&mut subscribers, entry);
-}
-
-fn broadcast_to(subscribers: &mut Vec<SyncSender<Entry>>, entry: &Entry) {
     subscribers.retain(|subscriber| match subscriber.try_send(entry.clone()) {
         // shortcut: a full 256-entry buffer drops the entry from this page only; it is
         // still on disk and the page shows the newest 5,000. Raise or count the drops if
@@ -397,13 +537,17 @@ fn broadcast_to(subscribers: &mut Vec<SyncSender<Entry>>, entry: &Entry) {
 
 /// Replaces the user's home folder with `~` in anything that may carry a path.
 fn redact(message: &str) -> String {
-    let home = std::env::var("USERPROFILE")
-        .or_else(|_| std::env::var("HOME"))
-        .ok();
-    match home {
-        Some(home) if !home.is_empty() => redact_with(message, &home),
-        _ => message.to_owned(),
+    match home_dir() {
+        Some(home) => redact_with(message, &home),
+        None => message.to_owned(),
     }
+}
+
+fn home_dir() -> Option<String> {
+    std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .ok()
+        .filter(|home| !home.is_empty())
 }
 
 fn redact_with(message: &str, home: &str) -> String {
@@ -411,136 +555,65 @@ fn redact_with(message: &str, home: &str) -> String {
     message.replace(home, "~").replace(&forward, "~")
 }
 
-fn read_into(path: &Path, limit: usize, entries: &mut VecDeque<Entry>) {
-    let Ok(file) = File::open(path) else {
-        return;
-    };
-    for line in BufReader::new(file).lines() {
-        let Ok(line) = line else {
-            break;
+/// Redacts the home folder from a serialized JSON line, including its escaped form.
+fn redact_serialized(line: &str, home: &str) -> String {
+    let escaped = home.replace('\\', "\\\\");
+    let forward = home.replace('\\', "/");
+    line.replace(&escaped, "~")
+        .replace(home, "~")
+        .replace(&forward, "~")
+}
+
+struct RedactingWriter<W> {
+    inner: W,
+    home: Option<String>,
+    buffer: Vec<u8>,
+}
+
+impl<W: Write> RedactingWriter<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            home: home_dir(),
+            buffer: Vec::new(),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_home(inner: W, home: Option<String>) -> Self {
+        Self {
+            inner,
+            home,
+            buffer: Vec::new(),
+        }
+    }
+
+    fn write_line(&mut self, line: &[u8]) -> io::Result<()> {
+        let text = String::from_utf8_lossy(line);
+        let text = match &self.home {
+            Some(home) => redact_serialized(&text, home),
+            None => text.into_owned(),
         };
-        let Ok(entry) = serde_json::from_str::<Entry>(&line) else {
-            // A crash can leave one partial line; skip it and keep the rest.
-            continue;
-        };
-        if entries.len() == limit {
-            entries.pop_front();
+        self.inner.write_all(text.as_bytes())
+    }
+}
+
+impl<W: Write> Write for RedactingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.buffer.extend_from_slice(buf);
+        while let Some(pos) = self.buffer.iter().position(|&byte| byte == b'\n') {
+            let line: Vec<u8> = self.buffer.drain(..=pos).collect();
+            self.write_line(&line)?;
         }
-        entries.push_back(entry);
-    }
-}
-
-struct Sink {
-    dir: PathBuf,
-    file: Option<File>,
-    bytes: u64,
-    limit: u64,
-}
-
-impl Sink {
-    fn open(dir: &Path) -> io::Result<Self> {
-        Self::open_with_limit(dir, MAX_BYTES)
+        Ok(buf.len())
     }
 
-    fn open_with_limit(dir: &Path, limit: u64) -> io::Result<Self> {
-        fs::create_dir_all(dir)?;
-        let file = append_file(dir)?;
-        let bytes = file.metadata()?.len();
-        Ok(Self {
-            dir: dir.to_owned(),
-            file: Some(file),
-            bytes,
-            limit,
-        })
-    }
-
-    /// Appends one line. The panic path calls this directly so it skips rotation,
-    /// which can take the blocking failure lock a panic may have interrupted.
-    fn write_line(&mut self, entry: &Entry) -> io::Result<()> {
-        let mut line = serde_json::to_vec(entry).map_err(io::Error::other)?;
-        line.push(b'\n');
-        let file = self
-            .file
-            .as_mut()
-            .ok_or_else(|| io::Error::other("the log file is closed"))?;
-        file.write_all(&line)?;
-        file.flush()?;
-        self.bytes += line.len() as u64;
-        Ok(())
-    }
-
-    fn write(&mut self, entry: &Entry) -> io::Result<()> {
-        self.write_line(entry)?;
-        if self.bytes >= self.limit {
-            // Rotation is maintenance: the current file still takes writes, so logging
-            // continues and the next write retries. A rotation that leaves no file open
-            // has stopped logging, so report it as a write failure instead.
-            if let Err(error) = self.rotate() {
-                if self.file.is_none() {
-                    return Err(error);
-                }
-                record_failure(format!("Log rotation failed: {error}"));
-            }
+    fn flush(&mut self) -> io::Result<()> {
+        if !self.buffer.is_empty() {
+            let line = std::mem::take(&mut self.buffer);
+            self.write_line(&line)?;
         }
-        Ok(())
-    }
-
-    fn rotate(&mut self) -> io::Result<()> {
-        self.file = None;
-        let base = self.dir.join(FILE_NAME);
-        let _ = fs::remove_file(self.dir.join(format!("{FILE_NAME}.{}", KEEP_FILES - 1)));
-        let rotated = (|| {
-            for number in (1..KEEP_FILES - 1).rev() {
-                let from = self.dir.join(format!("{FILE_NAME}.{number}"));
-                let to = self.dir.join(format!("{FILE_NAME}.{}", number + 1));
-                rename_if_present(&from, &to)?;
-            }
-            rename_if_present(&base, &self.dir.join(format!("{FILE_NAME}.1")))
-        })();
-        match rotated {
-            Ok(()) => {
-                self.file = Some(File::create(&base)?);
-                self.bytes = 0;
-                Ok(())
-            }
-            Err(error) => {
-                // The current file must keep taking writes after a failed rename.
-                self.file = Some(append_file(&self.dir)?);
-                Err(error)
-            }
-        }
-    }
-
-    fn clear(&mut self) -> io::Result<()> {
-        self.file = None;
-        let removed = remove_files(&self.dir);
-        // Reopen even after a failed delete, so logging keeps working.
-        self.file = Some(File::create(self.dir.join(FILE_NAME))?);
-        self.bytes = 0;
-        removed
-    }
-}
-
-fn append_file(dir: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join(FILE_NAME))
-}
-
-fn rename_if_present(from: &Path, to: &Path) -> io::Result<()> {
-    match fs::rename(from, to) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
-    }
-}
-
-fn remove_if_present(path: &Path) -> io::Result<()> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
+        self.inner.flush()
     }
 }
 
@@ -555,155 +628,126 @@ mod tests {
         dir
     }
 
-    fn entry(message: &str) -> Entry {
-        Entry::new(Level::Info, Source::App, message)
+    #[test]
+    fn log_layer_maps_levels_and_inherits_span_fields() {
+        let entries = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry().with(LogLayer::new({
+            let entries = Arc::clone(&entries);
+            move |entry| entries.lock().unwrap().push(entry)
+        }));
+        tracing::subscriber::with_default(subscriber, || {
+            let project = tracing::info_span!("project", source = "project", project = %"42");
+            let _project = project.enter();
+            let job = tracing::info_span!("job", model = %"repo");
+            let _job = job.enter();
+            tracing::warn!("Opened project");
+            tracing::error!(source = "app", "Explicit source wins");
+        });
+        let entries = entries.lock().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].level, Level::Warn);
+        assert_eq!(entries[0].source, Source::Project);
+        assert_eq!(entries[0].project.as_deref(), Some("42"));
+        assert_eq!(entries[0].model.as_deref(), Some("repo"));
+        assert_eq!(entries[0].message, "Opened project");
+        assert_eq!(entries[1].source, Source::App);
+        assert_eq!(entries[1].project.as_deref(), Some("42"));
     }
 
     #[test]
-    fn writes_and_reads_entries_in_order() {
-        let dir = temp_dir("order");
-        let mut sink = Sink::open(&dir).unwrap();
-        for message in ["first", "second", "third"] {
-            sink.write(&entry(message)).unwrap();
-        }
-
-        let entries = read_recent(&dir, 10);
-        assert_eq!(
-            entries
-                .iter()
-                .map(|entry| entry.message.as_str())
-                .collect::<Vec<_>>(),
-            ["first", "second", "third"]
-        );
-        let _ = fs::remove_dir_all(&dir);
+    fn log_layer_ignores_lower_levels_and_missing_sources() {
+        let entries = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry().with(LogLayer::new({
+            let entries = Arc::clone(&entries);
+            move |entry| entries.lock().unwrap().push(entry)
+        }));
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::debug!(source = "app", "not a Log level");
+            tracing::trace!(source = "app", "not a Log level");
+            tracing::info!("missing source");
+            tracing::info!(source = "unknown", "unknown source");
+            tracing::info!(source = "app", "kept");
+        });
+        let entries = entries.lock().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].message, "kept");
     }
 
     #[test]
-    fn rotation_keeps_the_newest_entries() {
-        let dir = temp_dir("rotate");
-        let mut sink = Sink::open_with_limit(&dir, 120).unwrap();
-        for number in 0..20 {
-            sink.write(&entry(&format!("entry-{number:02}"))).unwrap();
-        }
-
-        assert!(dir.join(format!("{FILE_NAME}.1")).exists());
-        let entries = read_recent(&dir, 100);
-        assert_eq!(entries.last().unwrap().message, "entry-19");
-        assert!(entries.len() < 20);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn read_recent_keeps_the_newest_limit() {
-        let dir = temp_dir("limit");
-        let mut sink = Sink::open(&dir).unwrap();
-        for number in 0..5 {
-            sink.write(&entry(&format!("entry-{number}"))).unwrap();
-        }
-
-        let entries = read_recent(&dir, 2);
-        assert_eq!(
-            entries
-                .iter()
-                .map(|entry| entry.message.as_str())
-                .collect::<Vec<_>>(),
-            ["entry-3", "entry-4"]
-        );
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn read_recent_skips_a_partial_line() {
-        let dir = temp_dir("partial");
+    fn read_recent_parses_tracing_json_and_skips_partial_lines() {
+        let dir = temp_dir("read");
         fs::write(
-            dir.join(FILE_NAME),
-            "not json\n{\"time\":1,\"level\":\"info\",\"source\":\"app\",\"message\":\"ok\"}\n",
+            dir.join("bedub.jsonl"),
+            "{\"timestamp\":\"2026-12-16T10:00:00.000Z\",\"level\":\"INFO\",\"message\":\"legacy\",\"source\":\"app\"}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("bedub.2026-12-17.jsonl"),
+            "not json\n{\"timestamp\":\"2026-12-17T10:00:00.000Z\",\"level\":\"INFO\",\"message\":\"first\",\"source\":\"app\"}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("bedub.2026-12-18.jsonl"),
+            "{\"timestamp\":\"2026-12-18T10:00:00.000Z\",\"level\":\"ERROR\",\"message\":\"second\",\"target\":\"bedub\",\"spans\":[{\"name\":\"job\",\"source\":\"synthesis\",\"model\":\"repo\"}]}\n",
         )
         .unwrap();
 
         let entries = read_recent(&dir, 10);
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].message, "ok");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].message, "first");
+        assert_eq!(entries[0].source, Source::App);
+        assert_eq!(entries[1].message, "second");
+        assert_eq!(entries[1].level, Level::Error);
+        assert_eq!(entries[1].source, Source::Synthesis);
+        assert_eq!(entries[1].model.as_deref(), Some("repo"));
+        assert_eq!(entries[1].time, 1_797_588_000_000);
+
+        let newest = read_recent(&dir, 1);
+        assert_eq!(newest.len(), 1);
+        assert_eq!(newest[0].message, "second");
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn clear_removes_every_file() {
-        let dir = temp_dir("clear");
-        let mut sink = Sink::open_with_limit(&dir, 120).unwrap();
-        for number in 0..10 {
-            sink.write(&entry(&format!("entry-{number}"))).unwrap();
-        }
-
-        sink.clear().unwrap();
-        assert!(read_recent(&dir, 10).is_empty());
-        assert!(!dir.join(format!("{FILE_NAME}.1")).exists());
-        // Clear leaves a fresh, writable Log behind.
-        sink.write(&entry("after clear")).unwrap();
-        assert_eq!(read_recent(&dir, 10).last().unwrap().message, "after clear");
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn rotation_failure_keeps_writing() {
-        let dir = temp_dir("rotate-failure");
-        // A directory where the first rotation step renames, so the rename fails.
-        fs::write(dir.join(format!("{FILE_NAME}.1")), "old\n").unwrap();
-        fs::create_dir_all(dir.join(format!("{FILE_NAME}.2"))).unwrap();
-
-        let mut sink = Sink::open_with_limit(&dir, 120).unwrap();
-        for number in 0..20 {
-            sink.write(&entry(&format!("entry-{number:02}"))).unwrap();
-        }
-
-        let entries = read_recent(&dir, 100);
-        assert_eq!(entries.last().unwrap().message, "entry-19");
-        assert!(
-            failure().is_some_and(|failure| failure.starts_with("Log rotation failed:")),
-            "the failed rotation is remembered"
-        );
-        clear_failure();
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn clear_leaves_a_sink_in_another_folder_writing() {
-        let live = temp_dir("clear-live");
-        let page = temp_dir("clear-page");
-        let mut sink = Some(Sink::open(&live).unwrap());
-        sink.as_mut()
-            .unwrap()
-            .write(&entry("before clear"))
+    fn file_layer_writes_json_lines_read_back_with_span_context_and_redaction() {
+        let dir = temp_dir("file-layer");
+        let appender = RollingFileAppender::builder()
+            .rotation(Rotation::DAILY)
+            .filename_prefix(PREFIX)
+            .filename_suffix(SUFFIX)
+            .max_log_files(KEEP_FILES)
+            .build(&dir)
             .unwrap();
-        fs::write(page.join(FILE_NAME), "page\n").unwrap();
+        let (writer, guard) = NonBlockingBuilder::default().finish(RedactingWriter::with_home(
+            appender,
+            Some("C:\\Users\\max".to_owned()),
+        ));
+        let subscriber = tracing_subscriber::registry().with(
+            fmt::layer()
+                .json()
+                .flatten_event(true)
+                .with_current_span(false)
+                .with_writer(writer)
+                .with_filter(Targets::new().with_target("bedub", LevelFilter::INFO)),
+        );
+        tracing::subscriber::with_default(subscriber, || {
+            let span = tracing::info_span!(
+                "synthesis",
+                source = "synthesis",
+                model = %"repo"
+            );
+            let _guard = span.enter();
+            tracing::error!("failed in C:\\Users\\max\\Bedub");
+        });
+        drop(guard);
 
-        assert!(!clear_sink(&mut sink, &page).unwrap());
-
-        let mut live_sink = sink.unwrap();
-        live_sink.write(&entry("after clear")).unwrap();
-        let messages = read_recent(&live, 10)
-            .into_iter()
-            .map(|entry| entry.message)
-            .collect::<Vec<_>>();
-        assert_eq!(messages, ["before clear", "after clear"]);
-        assert!(!page.join(FILE_NAME).exists());
-        let _ = fs::remove_dir_all(&live);
-        let _ = fs::remove_dir_all(&page);
-    }
-
-    #[test]
-    fn clear_only_touches_the_given_dir_before_init() {
-        let dir = temp_dir("clear-given");
-        let other = temp_dir("clear-other");
-        fs::write(dir.join(FILE_NAME), "given\n").unwrap();
-        fs::write(other.join(FILE_NAME), "other\n").unwrap();
-
-        clear(&dir).unwrap();
-
-        assert!(!dir.join(FILE_NAME).exists());
-        assert!(other.join(FILE_NAME).exists());
+        let entries = read_recent(&dir, 10);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].level, Level::Error);
+        assert_eq!(entries[0].source, Source::Synthesis);
+        assert_eq!(entries[0].model.as_deref(), Some("repo"));
+        assert_eq!(entries[0].message, "failed in ~\\Bedub");
         let _ = fs::remove_dir_all(&dir);
-        let _ = fs::remove_dir_all(&other);
     }
 
     #[test]
@@ -719,11 +763,15 @@ mod tests {
             redact_with("could not open C:/Users/max/Bedub", "C:\\Users\\max"),
             "could not open ~/Bedub"
         );
+        assert_eq!(
+            redact_serialized(r#"{"message":"C:\\Users\\max\\Bedub"}"#, "C:\\Users\\max"),
+            r#"{"message":"~\\Bedub"}"#
+        );
     }
 
     #[test]
     fn search_matches_message_project_and_model() {
-        let entry = entry("Download failed")
+        let entry = Entry::new(Level::Info, Source::App, "Download failed")
             .project("1700000000000")
             .model("dialoglk/SinhalaVITS-TTS-M1");
         assert!(entry.matches("download"));

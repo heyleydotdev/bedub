@@ -2,7 +2,8 @@
 
 ## Status
 
-Accepted.
+Superseded in part by ADR 0007. The JSON Lines file, Logs page and redaction remain; the
+file writer, rotation, Clear action and failure banner are superseded by the tracing stack.
 
 ## Context
 

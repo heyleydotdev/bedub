@@ -239,6 +239,11 @@ _Avoid_: Line, message, row
 The part of Bedub a Log entry came from: the app itself, a Project, a Model download, or a Synthesis.
 _Avoid_: Category, module, target
 
+**Trace**:
+A developer-only stream of structured events and spans emitted while Bedub runs, kept out
+of the Log.
+_Avoid_: Log, debug log, console
+
 **Logs page**:
 The screen, opened from Help > Logs, that shows the Log newest first and filters it by
 level, source and text.
