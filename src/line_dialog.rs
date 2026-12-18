@@ -26,6 +26,20 @@ use crate::{
     time_input::{TimeEdited, TimeInput, TimeInputState},
 };
 
+const TEXT_MIN_HEIGHT: f32 = 96.;
+const TEXT_MAX_HEIGHT: f32 = 400.;
+const TEXT_RESIZE_HANDLE_HEIGHT: f32 = 8.;
+const VOICE_TRAY_MIN_WIDTH: f32 = 160.;
+
+#[derive(Clone, Copy)]
+struct TextResizeDrag;
+
+impl Render for TextResizeDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
 /// The Line dialog body.
 pub struct LineDialog {
     app: WeakEntity<BedubApp>,
@@ -37,6 +51,8 @@ pub struct LineDialog {
     initial_end_ms: u64,
     initial_voice: Option<String>,
     text: Entity<TextareaState>,
+    text_height: f32,
+    text_resize_start: Option<(f32, Pixels)>,
     typing: crate::transliterate::LatinTyping,
     start: Entity<TimeInputState>,
     end: Entity<TimeInputState>,
@@ -153,6 +169,8 @@ impl LineDialog {
             initial_end_ms: end_ms,
             initial_voice: line.voice.clone(),
             text,
+            text_height: TEXT_MIN_HEIGHT,
+            text_resize_start: None,
             typing: crate::transliterate::LatinTyping::default(),
             start,
             end,
@@ -320,6 +338,23 @@ impl LineDialog {
         cx.notify();
     }
 
+    fn on_text_resize(
+        &mut self,
+        event: &DragMoveEvent<TextResizeDrag>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((start_height, start_y)) = self.text_resize_start else {
+            return;
+        };
+        let delta = f32::from(event.event.position.y - start_y);
+        let height = (start_height + delta).clamp(TEXT_MIN_HEIGHT, TEXT_MAX_HEIGHT);
+        if (height - self.text_height).abs() > f32::EPSILON {
+            self.text_height = height;
+            cx.notify();
+        }
+    }
+
     /// Space and Left/Right while the player is focused or this line is playing,
     /// unless a text field owns the keyboard.
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -457,35 +492,61 @@ impl LineDialog {
         let menu_view = cx.entity();
         let menu_app = app.clone();
         let danger = cx.theme().danger;
+        let border = cx.theme().border;
 
-        let text_field = Textarea::new(&self.text)
-            .aria_label("Text")
-            .h(px(96.))
+        let text_field = div()
+            .id("line-dialog-text-field")
+            .test_support()
             .w_full()
-            .font_family(SINHALA_FONT)
-            .bg(cx.theme().muted)
-            .disabled(read_only);
-
-        let times =
-            div()
-                .flex()
-                .items_start()
-                .gap_3()
-                .w_full()
-                .child(div().flex_1().min_w(px(0.)).child(
-                    TimeInput::new(&self.start, "line-dialog-start", "Start").disabled(read_only),
-                ))
-                .child(div().flex_1().min_w(px(0.)).child(
-                    TimeInput::new(&self.end, "line-dialog-end", "End").disabled(read_only),
-                ));
+            .child(
+                Textarea::new(&self.text)
+                    .aria_label("Text")
+                    .h(px(self.text_height))
+                    .w_full()
+                    .font_family(SINHALA_FONT)
+                    .bg(cx.theme().muted)
+                    .disabled(read_only),
+            );
+        let resize_handle = div()
+            .id("line-dialog-text-resize")
+            .test_support()
+            .h(px(TEXT_RESIZE_HANDLE_HEIGHT))
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_row_resize()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _, _| {
+                    this.text_resize_start = Some((this.text_height, event.position.y));
+                }),
+            )
+            .on_drag(TextResizeDrag, |drag, _, _, cx| cx.new(|_| *drag))
+            .on_drag_move(cx.listener(Self::on_text_resize))
+            .child(div().w(px(36.)).h(px(2.)).rounded_full().bg(border));
+        let text_box = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .child(text_field)
+            .child(resize_handle);
 
         let selector_width = self.voice_width.clone();
         let measured_width = selector_width.clone();
-        let voice_row = div()
+        let controls = div()
             .flex()
             .items_center()
             .gap_2()
             .w_full()
+            .child(div().flex_none().child(
+                TimeInput::new(&self.start, "line-dialog-start", "Start").disabled(read_only),
+            ))
+            .child(
+                div()
+                    .flex_none()
+                    .child(TimeInput::new(&self.end, "line-dialog-end", "End").disabled(read_only)),
+            )
             .child(
                 div()
                     .flex_1()
@@ -506,7 +567,8 @@ impl LineDialog {
                                 let names = menu_app
                                     .read_with(cx, |app, _| app.downloaded_voice_names())
                                     .unwrap_or_default();
-                                let width = selector_width.get();
+                                let width =
+                                    px(selector_width.get().as_f32().max(VOICE_TRAY_MIN_WIDTH));
                                 let mut menu = menu.min_w(width).max_w(width);
                                 if names.is_empty() {
                                     return menu.item(
@@ -548,9 +610,8 @@ impl LineDialog {
             .flex_col()
             .gap_3()
             .w_full()
-            .child(text_field)
-            .child(times)
-            .child(voice_row)
+            .child(text_box)
+            .child(controls)
             .when_some(message, |this, message| {
                 this.child(
                     div()
