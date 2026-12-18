@@ -60,9 +60,14 @@ a new line reads Add line instead.
 _Avoid_: Update, Save, Apply, Submit
 
 **Script row control**:
-One of the 28px circular ghost icon controls at the right end of a Script line's meta row: Play/Stop, Render line and
+One of the 28px circular ghost icon controls at the right end of a Script line's row: Play/Stop, Render line and
 Expand. Its progress ring sits at the button edge and shows only while that control's playback or render is active.
 _Avoid_: Row button, toolbar icon, action button
+
+**Loaded line**:
+The Script line whose values are loaded into the Composer for editing, shown selected in the Editor list; Add line
+becomes Save Changes while one is loaded.
+_Avoid_: Active line, current line, selected line
 
 **Composer**:
 The Editor's single rounded box for writing the next Script line: the line's text at the top,
@@ -99,6 +104,12 @@ _Avoid_: Checkpoint, weights, model file, upstream repository
 **Model catalogue**:
 The fixed, app-defined set of Models the Models section lists. Only Models in the catalogue can be downloaded.
 _Avoid_: Model store, repository list
+
+**Model colour**:
+A Model's fixed identity colour, shown as a dot beside its name in the Model catalogue and Voice selectors and as the
+colour of the badge naming it on Script lines. A Model that is not downloaded keeps the colour dimmed; a Voice naming no
+catalogue Model has none.
+_Avoid_: Voice colour, tag colour, random colour
 
 **Voice**:
 The speaker a Model speaks with. Today each Model has exactly one Voice; a Model may later carry several.

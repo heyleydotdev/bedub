@@ -11,7 +11,7 @@ use gpui_kit::{
     MouseUpEvent, Render, RenderOnce, Role, SharedString, TestSupportExt as _, Window,
 };
 
-use crate::script;
+use crate::{app::STATUS_FONT, script};
 
 /// The key context of a time field's own bindings.
 pub const CONTEXT: &str = "composer-time";
@@ -393,6 +393,7 @@ impl RenderOnce for TimeInput {
             .h_8()
             .px_2p5()
             .text_sm()
+            .font_family(STATUS_FONT)
             .font_features(tabular_figures())
             .bg(theme.input_background())
             .text_color(theme.foreground)

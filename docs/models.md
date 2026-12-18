@@ -11,9 +11,15 @@ Downloads go to `<app-data>/Bedub/models/<repository>/` (APPDATA on Windows,
 - A responsive grid of Model cards on the Project Browser's column math, with a 280px
   minimum because a card carries more, capped at four columns. Cards size to their content;
   the tags section has no fixed height.
-- Card: voice name, Hugging Face repository, wrapping chips (`Male`/`Female`, `Sinhala`,
-  `VITS · 22 kHz`, `MPL-2.0`), then a split `DropdownButton` pinned to the bottom-right.
+- Card: voice name preceded by the Model's 8px identity-colour dot (Sanjaya blue `#60a5fa`,
+  Roshan emerald `#34d399`, Nipunika pink `#f472b6`, Sanuki amber `#fbbf24`), Hugging Face
+  repository, wrapping chips (`Male`/`Female`, `Sinhala`, `VITS · 22 kHz`, `MPL-2.0`), then
+  a split `DropdownButton` pinned to the bottom-right.
   The card has no progress bar or status line.
+- Model dots are 8px circles beside the visible name: in Models card titles, before the
+  selected Voice in the closed Composer and Line dialog selectors, and beside each option in
+  both Voice menus. A Voice matching no catalogue Model renders without a dot; `None` and
+  missing Voices show no coloured dot.
 - The split button's action half follows the state: `Download`, `Pause` or `Resume` with
   the same circular progress, `Retry`, or a disabled `Downloaded`. Its caret opens the
   Model options menu.
