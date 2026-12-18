@@ -924,6 +924,7 @@ mod tests {
                 name: "Test",
                 female: false,
             },
+            color: "#60a5fa",
             upstream: "former/upstream",
             repo: "test/repo",
             revision: "v1",

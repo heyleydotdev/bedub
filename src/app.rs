@@ -35,6 +35,8 @@ use gpui_kit::component::{
     sidebar::{Sidebar, SidebarMenu, SidebarMenuItem},
     switch::Switch,
     tag::Tag,
+    theme::try_parse_color,
+    tooltip::Tooltip,
     v_virtual_list, ActiveTheme as _, Disableable as _, GlobalState, Icon, Selectable as _,
     Sizable as _, ThemeStyled as _, TitleBar, VirtualListScrollHandle, WindowExt as _,
     TITLE_BAR_HEIGHT,
@@ -91,10 +93,22 @@ const LOG_SOURCES: [LogSource; 4] = [
 ];
 /// The Settings page's section sidebar; the content column takes the rest.
 const SETTINGS_SIDEBAR_WIDTH: f32 = 240.;
-/// The Editor composer's Start and End fields.
-pub(crate) const TIME_COLUMN_WIDTH: f32 = 150.;
 /// The Editor composer's Voice button.
 pub(crate) const VOICE_COLUMN_WIDTH: f32 = 160.;
+/// Compact Script line row height: 28px controls over py_2, fixed for the virtual list.
+const SCRIPT_ROW_HEIGHT: f32 = 44.;
+/// The extra danger line a failed Script line adds under its row.
+const SCRIPT_ROW_FAILURE_LINE_HEIGHT: f32 = 20.;
+/// A failed Script line's fixed row height; never measured.
+const SCRIPT_ROW_FAILED_HEIGHT: f32 = SCRIPT_ROW_HEIGHT + SCRIPT_ROW_FAILURE_LINE_HEIGHT;
+/// Compact text size for Script line row meta, text and badge.
+const SCRIPT_ROW_FONT_SIZE: f32 = 12.;
+/// Fixed width of the Voice badge column in a Script line row.
+const SCRIPT_VOICE_WIDTH: f32 = 72.;
+/// Height of the Model badge in a Script line row.
+const SCRIPT_BADGE_HEIGHT: f32 = 20.;
+/// Diameter of a Model identity dot in cards and Voice selectors.
+const MODEL_DOT_SIZE: f32 = 8.;
 /// Shared base size of the Script line's Play, Render line and Expand controls.
 const ROW_CONTROL_SIZE: f32 = 28.;
 /// Glyph size inside those controls.
@@ -122,6 +136,15 @@ const HEADING_WEIGHT: FontWeight = FontWeight(530.);
 pub(crate) const BODY_WEIGHT: FontWeight = FontWeight(440.);
 /// The font that carries Sinhala; Geist has no Sinhala glyphs.
 pub(crate) const SINHALA_FONT: &str = "Noto Sans Sinhala";
+
+/// One Script line row's fixed height, with or without its failure line.
+fn script_row_height(failed: bool) -> Pixels {
+    px(if failed {
+        SCRIPT_ROW_FAILED_HEIGHT
+    } else {
+        SCRIPT_ROW_HEIGHT
+    })
+}
 
 /// The `සිං`/`EN` Input mode toggle's label, tooltip and accessible name.
 pub(crate) fn input_mode_toggle(sinhala_input: bool) -> (&'static str, &'static str, &'static str) {
@@ -689,6 +712,75 @@ pub(crate) fn voice_label(voice: Option<&str>, downloaded: &[&str]) -> String {
     }
 }
 
+/// The catalogue Model a Voice name belongs to, whether or not it is downloaded.
+pub(crate) fn catalogue_model(voice: &str) -> Option<&'static models::Model> {
+    models::CATALOGUE
+        .iter()
+        .find(|model| model.voice.name == voice)
+}
+
+/// The parsed identity colour of a catalogue Model.
+pub(crate) fn model_color(model: &models::Model) -> Hsla {
+    try_parse_color(model.color).expect("catalogue Model colour")
+}
+
+/// A Model's identity dot in cards and Voice selectors.
+pub(crate) fn color_dot(color: Hsla, size: f32) -> AnyElement {
+    div()
+        .size(px(size))
+        .flex_none()
+        .rounded_full()
+        .bg(color)
+        .into_any_element()
+}
+
+/// The closed Voice selector's content: a Model dot before the selected label.
+pub(crate) fn voice_select_label(voice: Option<&str>, downloaded: &[&str]) -> AnyElement {
+    let mut row = div().flex().items_center().gap_2().min_w(px(0.));
+    if let Some(color) = voice.and_then(catalogue_model).map(model_color) {
+        row = row.child(color_dot(color, MODEL_DOT_SIZE));
+    }
+    row.child(Label::new(voice_label(voice, downloaded)).truncate())
+        .into_any_element()
+}
+
+/// One downloaded-Voice option in a Voice selector menu, with its Model dot.
+pub(crate) fn voice_menu_item(voice: &'static str) -> PopupMenuItem {
+    let color = catalogue_model(voice).map(model_color);
+    PopupMenuItem::element(move |_, _| {
+        let mut row = div().flex().items_center().gap_2();
+        if let Some(color) = color {
+            row = row.child(color_dot(color, MODEL_DOT_SIZE));
+        }
+        row.child(Label::new(voice))
+    })
+    .accessibility_label(voice)
+}
+
+/// The Model badge naming a Voice in a Script line row.
+fn model_badge(model: &models::Model, downloaded: bool) -> AnyElement {
+    let color = model_color(model);
+    div()
+        .flex()
+        .items_center()
+        .h(px(SCRIPT_BADGE_HEIGHT))
+        .max_w(px(SCRIPT_VOICE_WIDTH))
+        .px(px(6.))
+        .rounded_full()
+        .bg(color.opacity(0.12))
+        .border_1()
+        .border_color(color.opacity(0.35))
+        .when(!downloaded, |this| this.opacity(0.5))
+        .child(
+            Label::new(model.voice.name)
+                .min_w(px(0.))
+                .truncate()
+                .text_size(px(SCRIPT_ROW_FONT_SIZE))
+                .text_color(color),
+        )
+        .into_any_element()
+}
+
 fn log_render_failure(model: Option<usize>, cause: &str) {
     match model {
         Some(model) => tracing::error!(
@@ -1066,8 +1158,10 @@ pub struct BedubApp {
     /// Opens a finished Test voice WAV; tests swap in a no-op.
     open_test_voice: fn(&Path) -> std::io::Result<()>,
     composer: Composer,
+    /// Fixed row heights for the Editor's virtual Script list.
+    script_row_sizes: Rc<Vec<Size<Pixels>>>,
     /// The Editor list's scroll position; adding a line jumps it to the bottom.
-    editor_scroll: ScrollHandle,
+    editor_scroll: VirtualListScrollHandle,
     /// The focus active when a title-bar menu trigger was pressed; its dropdown
     /// dispatches there so Edit reaches the field being edited.
     menu_focus: Option<FocusHandle>,
@@ -1266,7 +1360,8 @@ impl BedubApp {
                 editing: None,
                 error: None,
             },
-            editor_scroll: ScrollHandle::new(),
+            script_row_sizes: Rc::new(Vec::new()),
+            editor_scroll: VirtualListScrollHandle::new(),
             menu_focus: None,
             menu_text: None,
             error: None,
@@ -1449,6 +1544,7 @@ impl BedubApp {
             self.last_render_failures = vec![None; project.script.len()];
         }
         self.open = Some(project.clone());
+        self.rebuild_script_row_sizes();
         self.reset_composer(window, cx);
         window.focus(&self.composer.text.read(cx).focus_handle(cx), cx);
         self.settings_open = false;
@@ -1500,7 +1596,32 @@ impl BedubApp {
         if self.last_render_failures.len() <= index {
             self.last_render_failures.resize(index + 1, None);
         }
+        let was_failed = self.last_render_failures[index].is_some();
+        let failed = failure.is_some();
         self.last_render_failures[index] = failure;
+        if was_failed != failed {
+            let sizes = Rc::make_mut(&mut self.script_row_sizes);
+            if sizes.len() <= index {
+                sizes.resize(index + 1, size(px(0.), script_row_height(false)));
+            }
+            sizes[index] = size(px(0.), script_row_height(failed));
+        }
+    }
+
+    /// Rebuilds the virtual Script list's fixed row heights from the open Script.
+    fn rebuild_script_row_sizes(&mut self) {
+        let len = self.open.as_ref().map_or(0, |project| project.script.len());
+        self.script_row_sizes = Rc::new(
+            (0..len)
+                .map(|index| {
+                    let failed = self
+                        .last_render_failures
+                        .get(index)
+                        .is_some_and(Option::is_some);
+                    size(px(0.), script_row_height(failed))
+                })
+                .collect(),
+        );
     }
 
     fn remove_line_audio(&mut self, index: usize, cx: &mut Context<Self>) -> Result<(), String> {
@@ -1572,6 +1693,7 @@ impl BedubApp {
                 self.stop_line_playback(cx);
                 self.rendered_lines.clear();
                 self.last_render_failures.clear();
+                self.rebuild_script_row_sizes();
                 self.settings_open = false;
                 self.error = None;
                 // The Browser shows no text field, so no hidden field may keep focus and Edit's target.
@@ -1596,6 +1718,7 @@ impl BedubApp {
                     self.show_editor(&project, window, cx);
                 } else {
                     self.open = None;
+                    self.rebuild_script_row_sizes();
                 }
                 self.settings_open = true;
                 self.error = None;
@@ -2128,6 +2251,7 @@ impl BedubApp {
         self.stop_line_playback(cx);
         self.render_export.reset();
         self.last_render_failures = vec![None; project.script.len()];
+        self.rebuild_script_row_sizes();
         let mut render = RenderBatch {
             project_id: project.id.clone(),
             kind: RenderKind::All,
@@ -2640,6 +2764,7 @@ impl BedubApp {
             None => {
                 self.rendered_lines.push(None);
                 self.last_render_failures.push(None);
+                self.rebuild_script_row_sizes();
             }
         }
         self.save_after_change();
@@ -2680,6 +2805,7 @@ impl BedubApp {
         if index < self.last_render_failures.len() {
             self.last_render_failures.remove(index);
         }
+        self.rebuild_script_row_sizes();
         self.render_export.reset();
         self.save_after_change();
         match self.composer.editing {
@@ -3620,9 +3746,16 @@ impl BedubApp {
                             .min_w(px(0.))
                             .gap_1()
                             .child(
-                                Label::new(model.voice.name)
-                                    .text_base()
-                                    .font_weight(HEADING_WEIGHT),
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(color_dot(model_color(model), MODEL_DOT_SIZE))
+                                    .child(
+                                        Label::new(model.voice.name)
+                                            .text_base()
+                                            .font_weight(HEADING_WEIGHT),
+                                    ),
                             )
                             .child(
                                 Label::new(model.repo)
@@ -4374,7 +4507,6 @@ impl BedubApp {
     }
 
     fn editor_view(&self, project: &Project, cx: &mut Context<Self>) -> AnyElement {
-        let voices = self.downloaded_voice_names();
         let controls = vec![self.render_all_button(cx), self.export_button(cx)];
         let playback_error = if self.line_dialog.is_none() {
             self.line_player.read(cx).error().map(str::to_owned)
@@ -4396,18 +4528,30 @@ impl BedubApp {
                 )
                 .into_any_element()
         } else {
+            let list = v_virtual_list(
+                cx.entity(),
+                "editor-script",
+                self.script_row_sizes.clone(),
+                move |this, range, _, cx| {
+                    let downloaded = this.downloaded_voice_names();
+                    range
+                        .filter_map(|index| {
+                            let line = this.open.as_ref()?.script.get(index)?;
+                            Some(this.script_row(index, line, &downloaded, cx))
+                        })
+                        .collect()
+                },
+            )
+            .track_scroll(&self.editor_scroll);
             div()
-                .id("editor-script")
+                .relative()
                 .flex_1()
                 .min_h(px(0.))
-                .overflow_y_scroll()
-                .track_scroll(&self.editor_scroll)
-                .children(
-                    project
-                        .script
-                        .iter()
-                        .enumerate()
-                        .map(|(index, line)| self.script_row(index, line, &voices, cx)),
+                .child(list)
+                .child(
+                    Scrollbar::vertical(&self.editor_scroll)
+                        .id("editor-script-scrollbar")
+                        .viewport_from_layout(),
                 )
                 .into_any_element()
         };
@@ -4447,7 +4591,7 @@ impl BedubApp {
     fn composer_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let locked = self.render_active();
         let downloaded = self.downloaded_voice_names();
-        let voice = voice_label(self.composer.voice.as_deref(), &downloaded);
+        let voice = voice_select_label(self.composer.voice.as_deref(), &downloaded);
         let app = cx.entity();
         let danger = cx.theme().danger;
         let text = self.composer.text.read(cx);
@@ -4510,7 +4654,7 @@ impl BedubApp {
                             .child(
                                 div().w(px(VOICE_COLUMN_WIDTH)).flex_none().child(
                                     Button::new("composer-voice")
-                                        .label(voice)
+                                        .child(voice)
                                         .w_full()
                                         .justify_start()
                                         .dropdown_caret(true)
@@ -4535,8 +4679,8 @@ impl BedubApp {
                                                 for name in names {
                                                     let app = app.clone();
                                                     let chosen = name.to_owned();
-                                                    menu = menu.item(
-                                                        PopupMenuItem::new(name).on_click(
+                                                    menu =
+                                                        menu.item(voice_menu_item(name).on_click(
                                                             move |_, _, cx| {
                                                                 app.update(cx, |this, cx| {
                                                                     this.composer.voice =
@@ -4544,8 +4688,7 @@ impl BedubApp {
                                                                     cx.notify();
                                                                 });
                                                             },
-                                                        ),
-                                                    );
+                                                        ));
                                                 }
                                                 menu
                                             },
@@ -4603,7 +4746,6 @@ impl BedubApp {
         disabled: bool,
     ) -> AnyElement {
         div()
-            .w(px(TIME_COLUMN_WIDTH))
             .flex_none()
             .child(TimeInput::new(state, id, label).disabled(disabled))
             .into_any_element()
@@ -4750,9 +4892,16 @@ impl BedubApp {
         let menu_app = app;
         let hover = cx.theme().muted;
         let muted = cx.theme().muted_foreground;
+        let accent = cx.theme().accent;
         let danger = cx.theme().danger;
         let locked = self.render_active();
-        let failure = self.last_render_failures.get(index).and_then(Clone::clone);
+        let selected = self.composer.editing == Some(index);
+        let failure = self
+            .last_render_failures
+            .get(index)
+            .and_then(|failure| failure.as_deref())
+            .map(|cause| SharedString::from(format!("Last render failed: {cause}")));
+        let failed = failure.is_some();
         let start = line
             .start_ms
             .map(script::format_time)
@@ -4763,6 +4912,41 @@ impl BedubApp {
             .unwrap_or_else(|| "\u{2014}".to_owned());
         let voice = voice_label(line.voice.as_deref(), downloaded);
         let label = format!("Start {start}, End {end}, Voice {voice}, {}", line.text);
+        let voice_content = match line.voice.as_deref() {
+            Some(name) => match catalogue_model(name) {
+                Some(model) => model_badge(model, downloaded.contains(&name)),
+                None => Label::new(voice_label(Some(name), downloaded))
+                    .w_full()
+                    .min_w(px(0.))
+                    .truncate()
+                    .text_size(px(SCRIPT_ROW_FONT_SIZE))
+                    .text_color(muted)
+                    .into_any_element(),
+            },
+            None => Label::new("None")
+                .text_size(px(SCRIPT_ROW_FONT_SIZE))
+                .text_color(muted)
+                .into_any_element(),
+        };
+        let voice_tooltip = line.voice.as_deref().and_then(|name| {
+            (catalogue_model(name).is_none() || !downloaded.contains(&name))
+                .then(|| voice_label(Some(name), downloaded))
+        });
+        let mut voice_cell = div()
+            .id(ElementId::Name(format!("script-line-{index}-voice").into()))
+            .test_support()
+            .w(px(SCRIPT_VOICE_WIDTH))
+            .flex_none()
+            .flex()
+            .items_center()
+            .min_w(px(0.))
+            .child(voice_content);
+        if let Some(tip) = voice_tooltip {
+            voice_cell =
+                voice_cell.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx));
+        }
+        let text: SharedString = line.text.clone().into();
+        let tooltip_text = text.clone();
         let play = self.play_control(index, cx);
         let render = self.render_line_control(index, line, downloaded, cx);
         let expand = row_control_button(
@@ -4789,14 +4973,17 @@ impl BedubApp {
             })
             .test_support()
             .aria_label(label)
+            .aria_selected(selected)
+            .w_full()
             .flex()
             .flex_col()
-            .gap_1()
+            .h(script_row_height(failed))
             .px_4()
-            .py_3()
+            .py_2()
             .border_b_1()
             .border_color(cx.theme().border)
-            .hover(move |style| style.bg(hover))
+            .when(selected, |this| this.bg(accent))
+            .when(!selected, |this| this.hover(move |style| style.bg(hover)))
             .context_menu(move |menu, _, _| {
                 let app = menu_app.clone();
                 menu.min_w(px(180.)).item(
@@ -4813,34 +5000,87 @@ impl BedubApp {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(Label::new(start).text_sm().text_color(muted))
-                    .child(Label::new("\u{2192}").text_sm().text_color(muted))
-                    .child(Label::new(end).text_sm().text_color(muted))
-                    .child(Label::new("\u{00b7}").text_sm().text_color(muted))
-                    .child(Label::new(voice).text_sm().text_color(muted))
-                    .child(div().flex_1())
+                    .h(px(ROW_CONTROL_SIZE))
+                    .child(
+                        Label::new(start)
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .text_size(px(SCRIPT_ROW_FONT_SIZE))
+                            .font_family(STATUS_FONT)
+                            .text_color(muted),
+                    )
+                    .child(
+                        Label::new("\u{2192}")
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .text_size(px(SCRIPT_ROW_FONT_SIZE))
+                            .text_color(muted),
+                    )
+                    .child(
+                        Label::new(end)
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .text_size(px(SCRIPT_ROW_FONT_SIZE))
+                            .font_family(STATUS_FONT)
+                            .text_color(muted),
+                    )
+                    .child(
+                        Label::new("\u{00b7}")
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .text_size(px(SCRIPT_ROW_FONT_SIZE))
+                            .text_color(muted),
+                    )
+                    .child(voice_cell)
+                    .child(
+                        div()
+                            .id(ElementId::Name(format!("script-line-{index}-text").into()))
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(
+                                Label::new(text)
+                                    .w_full()
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .text_size(px(SCRIPT_ROW_FONT_SIZE))
+                                    .font_family(SINHALA_FONT),
+                            )
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(tooltip_text.clone()).build(window, cx)
+                            }),
+                    )
                     .child(
                         div()
                             .flex()
+                            .flex_none()
                             .items_center()
-                            .gap_1()
+                            .gap(px(2.))
                             .child(play)
                             .child(render)
                             .child(expand),
                     ),
             )
-            .child(
-                Label::new(line.text.clone())
-                    .w_full()
-                    .min_w(px(0.))
-                    .text_sm()
-                    .font_family(SINHALA_FONT),
-            )
-            .when_some(failure, |this, cause| {
+            .when_some(failure, |this, failure| {
+                let tooltip_failure = failure.clone();
                 this.child(
-                    Label::new(format!("Last render failed: {cause}"))
-                        .text_sm()
-                        .text_color(danger),
+                    div()
+                        .id(ElementId::Name(
+                            format!("script-line-{index}-failure").into(),
+                        ))
+                        .w_full()
+                        .h(px(SCRIPT_ROW_FAILURE_LINE_HEIGHT))
+                        .min_w(px(0.))
+                        .child(
+                            Label::new(failure)
+                                .w_full()
+                                .min_w(px(0.))
+                                .truncate()
+                                .text_size(px(SCRIPT_ROW_FONT_SIZE))
+                                .text_color(danger),
+                        )
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(tooltip_failure.clone()).build(window, cx)
+                        }),
                 )
             })
             .into_any_element()
@@ -5383,7 +5623,8 @@ mod tests {
         queue_actions, queue_tone, BedubApp, Format, History, Location, MenuItem, MenuState,
         QueueAction, QueueTone, RenderBatch, RenderKind, RenderedLine, RenderedState, ScriptLine,
         SettingsSection, TextFieldSnapshot, CARD_MIN_WIDTH, GRID_MAX_COLS, HEADER_HEIGHT,
-        HEADER_SIDE_WIDTH, MODEL_CARD_MIN_WIDTH, MODEL_GRID_MAX_COLS, SEARCH_WIDTH,
+        HEADER_SIDE_WIDTH, MODEL_CARD_MIN_WIDTH, MODEL_GRID_MAX_COLS, SCRIPT_ROW_FAILED_HEIGHT,
+        SCRIPT_ROW_HEIGHT, SCRIPT_VOICE_WIDTH, SEARCH_WIDTH,
     };
     use crate::{
         downloads::{self, Download, DownloadState, Downloads},
@@ -8892,6 +9133,26 @@ mod tests {
             );
             let mode_width = window.find("line-dialog-input-mode").bounds().size.width;
             let voice_width = window.find("line-dialog-voice").bounds().size.width;
+            let selector = window.find("line-dialog-voice").bounds();
+            window.click("line-dialog-voice", cx);
+            window.render_frame(cx);
+            let menu = window.find("popup-menu").bounds();
+            assert!(
+                (menu.size.width - selector.size.width).abs() <= px(0.5),
+                "the Voice menu matches the selector's width: {:?} vs {:?}",
+                menu.size.width,
+                selector.size.width
+            );
+            assert!(
+                menu.top() >= selector.bottom(),
+                "the Voice menu opens below the selector"
+            );
+            window.press("escape", cx);
+            window.render_frame(cx);
+            assert!(
+                app.read(cx).line_dialog.is_some(),
+                "Escape closes the Voice menu before the dialog"
+            );
             window.click("line-dialog-input-mode", cx);
             window.render_frame(cx);
             assert_eq!(
@@ -10027,6 +10288,157 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn script_rows_keep_a_fixed_compact_height_with_an_optional_failure_line(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "compact-rows");
+        let long_text = "A very long Script line that must not make its row taller ".repeat(3);
+        let lines = [
+            ScriptLine {
+                text: long_text.clone(),
+                start_ms: Some(0),
+                end_ms: Some(2_000),
+                voice: None,
+            },
+            ScriptLine {
+                text: "Second".to_owned(),
+                start_ms: Some(2_000),
+                end_ms: Some(4_000),
+                voice: None,
+            },
+        ];
+        app.update(cx, |app, _| {
+            app.store.save_script(&project.id, &lines).unwrap();
+        });
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let row_bounds = window.find("script-line-0").bounds();
+            let viewport_width = window.viewport_size().width;
+            assert!(
+                (row_bounds.size.width - viewport_width).abs() <= px(0.5),
+                "the row stretches across the viewport: {:?} vs {viewport_width:?}",
+                row_bounds.size.width
+            );
+            let first = row_bounds.size.height.as_f32();
+            let second = window.find("script-line-1").bounds().size.height.as_f32();
+            assert!(
+                (first - SCRIPT_ROW_HEIGHT).abs() <= 0.5,
+                "base row height: {first}"
+            );
+            assert_eq!(
+                window.find("script-line-0-voice").bounds().size.width,
+                px(SCRIPT_VOICE_WIDTH),
+                "the Voice badge slot is compact"
+            );
+            assert!(
+                SCRIPT_VOICE_WIDTH < 110.,
+                "the Voice badge slot no longer reserves 110px"
+            );
+            assert!(
+                (second - SCRIPT_ROW_HEIGHT).abs() <= 0.5,
+                "wrapped text must not grow the row"
+            );
+            assert!(
+                window
+                    .find("script-line-0")
+                    .label()
+                    .is_some_and(|label| label.contains(&long_text)),
+                "the full line text stays in the row's accessible label"
+            );
+            app.update(cx, |app, cx| {
+                app.set_line_failure(1, Some("boom".to_owned()));
+                cx.notify();
+            });
+            window.render_frame(cx);
+            let failed = window.find("script-line-1").bounds().size.height.as_f32();
+            assert!(
+                (failed - SCRIPT_ROW_FAILED_HEIGHT).abs() <= 0.5,
+                "a failed row adds one fixed danger line: {failed}"
+            );
+            assert!(drawn(window, "Last render failed: boom"));
+            app.update(cx, |app, cx| {
+                app.set_line_failure(1, None);
+                cx.notify();
+            });
+            window.render_frame(cx);
+            let cleared = window.find("script-line-1").bounds().size.height.as_f32();
+            assert!((cleared - SCRIPT_ROW_HEIGHT).abs() <= 0.5);
+        })
+        .unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn script_list_renders_only_its_visible_rows(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "virtual-script");
+        app.update(cx, |app, _| {
+            app.store
+                .save_script(&project.id, &forty_line_script())
+                .unwrap();
+        });
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(window.try_find("script-line-0").is_some());
+            assert!(
+                window.try_find("script-line-39").is_none(),
+                "rows far below the viewport are not built"
+            );
+            app.update(cx, |app, cx| {
+                app.editor_scroll.scroll_to_bottom();
+                cx.notify();
+            });
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(window.try_find("script-line-39").is_some());
+            assert!(
+                window.try_find("script-line-0").is_none(),
+                "rows scrolled out of view leave the element tree"
+            );
+        })
+        .unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn the_line_loaded_into_the_composer_is_marked_selected(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "selected-line");
+        app.update(cx, |app, _| {
+            app.store
+                .save_script(&project.id, &forty_line_script()[..2])
+                .unwrap();
+        });
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+            window.render_frame(cx);
+            assert_eq!(window.find("script-line-0").selected(), Some(false));
+            window.click("script-line-0", cx);
+            window.render_frame(cx);
+            assert_eq!(window.find("script-line-0").selected(), Some(true));
+            assert_eq!(window.find("script-line-1").selected(), Some(false));
+            window.click("script-line-1", cx);
+            window.render_frame(cx);
+            assert_eq!(window.find("script-line-0").selected(), Some(false));
+            assert_eq!(window.find("script-line-1").selected(), Some(true));
+            window.press("escape", cx);
+            window.render_frame(cx);
+            assert_eq!(window.find("script-line-1").selected(), Some(false));
+        })
+        .unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
     fn editor_scrolls_to_the_newest_line_after_adding(cx: &mut TestAppContext) {
         let (window, app, dir, project) = open_bedub_with_project(cx, "composer-scroll");
         let lines = forty_line_script();
@@ -10499,6 +10911,16 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
             window.render_frame(cx);
+            let start_width = window.find("composer-start").bounds().size.width;
+            let end_width = window.find("composer-end").bounds().size.width;
+            assert_eq!(
+                start_width, end_width,
+                "the Start and End fields keep equal natural widths"
+            );
+            assert!(
+                start_width < px(150.),
+                "the time fields size to their mono value instead of a fixed 150px: {start_width:?}"
+            );
             window.click("composer-start-seconds", cx);
         })
         .unwrap();

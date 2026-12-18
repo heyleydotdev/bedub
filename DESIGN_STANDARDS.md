@@ -12,13 +12,14 @@ Bedub's dark desktop component library and style rules. Entry: rule, use, semant
 - **Emphasis** — button_primary*; darker hover/press. Use: Main action. Sem: primary.
 - **Lines** — 1px border/ring; never 3px; caret; selection. Use: edges/focus/edit. Sem: separator/focus.
 - **Feedback** — danger error/destructive; warning pause; info download; danger_foreground close hover. Use: status. Sem: tone.
+- **Model colours** — catalogue Models have identity hues: Sanjaya blue `#60a5fa`, Roshan emerald `#34d399`, Nipunika pink `#f472b6`, Sanuki amber `#fbbf24`; dot/badge paired with the name, never colour alone. Use: Model identity. Sem: identity.
 
 ### Typography
 
 - **Family** — Geist. Use: all text. Sem: default.
-- **Roles** — Heading 15/530; Body 13.125/440; Status text_xs/440 queue only; never 700. Use: hierarchy. Sem: roles.
+- **Roles** — Heading 15/530; Body 13.125/440; Compact Script row 12/440; Status text_xs/440 queue only; never 700. Use: hierarchy. Sem: roles.
 - **Sinhala** — SINHALA_FONT: Test voice, Script text, සිං/EN. Use: speech. Sem: language face.
-- **Mono** — STATUS_FONT: queue %, Cause box, player times, Logs time. Use: fixed data. Sem: tabular; rest Geist.
+- **Mono** — STATUS_FONT: queue %, Cause box, player times, Start/End time fields, Script row times, Logs time. Use: fixed data. Sem: tabular; rest Geist.
 
 ### Spacing and Interaction
 
@@ -48,7 +49,7 @@ Bedub's dark desktop component library and style rules. Entry: rule, use, semant
 
 - **Text** — filled chrome; placeholder; single line. Use: name/location/path. Sem: textbox; accessible name.
 - **Search** — Search zone; muted bg; icon prefix; max 480px. Use: Projects/Logs. Sem: search textbox.
-- **Time field** — HH:MM:SS.mmm; one tab stop; keys/drag per Binding. Use: Start/End. Sem: composite; labelled; max 99:59:59.999.
+- **Time field** — HH:MM:SS.mmm in STATUS_FONT at natural width; one tab stop; keys/drag per Binding. Use: Start/End. Sem: composite; labelled; max 99:59:59.999.
 - **Combobox** — multi-select; non-searchable; All sources; comma labels; cleanable; stays open. Use: Logs Source. Sem: combobox; multiple.
 
 ### Textarea
@@ -83,6 +84,8 @@ Bedub's dark desktop component library and style rules. Entry: rule, use, semant
 
 - **Field/Switch** — label+description left, control right; label above in forms; switch checked. Use: settings/dialogs. Sem: labelled; switch.
 - **Tag** — secondary outline chip. Use: Model facts. Sem: static metadata.
+- **Model dot** — 8px Model-colour dot before the name in Models card titles and Voice selectors (closed field and menu options); omitted when no Model matches. Use: identity. Sem: paired with visible name.
+- **Model badge** — 20px rounded pill in the 72px Script row Voice slot: 12px Model-colour name, 12% colour fill, 35% colour border (no dot); dimmed to 50% when not downloaded with tooltip/aria `Name (not downloaded)`. Use: Script row Voice. Sem: Model tag; full label in row aria.
 
 ### Progress and Player
 
@@ -123,8 +126,8 @@ Bedub's dark desktop component library and style rules. Entry: rule, use, semant
 ### Editor
 
 - **Stack** — Page header (identity detail `N lines · R rendered` or `Rendering S of N…`), Danger band, Script lines, Composer pinned; only list scrolls. Empty: `No lines yet. Type below and press Enter.` muted Body. Use: Editor. Sem: regions.
-- **Script line** — full bleed; no header; 16×12px; 1px bottom border; muted Meta (Start → End · Voice, —, (not downloaded)) above wrapped Sinhala Body; hover fill `muted`, arrow cursor; single click loads Composer when idle, double-click opens Line dialog; Delete danger disabled while rendering; failure line danger `Last render failed: cause`. Meta right end: always-visible ghost icon controls Play/Stop with row ring, Render line with busy/cancel indicator, Expand — tooltips, accessibility labels, click isolation. Use: line. Sem: list item.
-- **Composer** — no outer surface; 16px pad; muted box, 1px border, kit radius; 3-row textarea over controls: Start/End Time, Voice, compact සිං/EN, circular primary up-arrow; Voice upward; fields/submit disabled during a render. Use: write. Sem: form.
+- **Script line** — full-width, full-bleed; no header; no line numbers; virtualized; fixed 44px row (64px failed): 16×8px, 1px bottom border; one line at 12px: muted Meta Start → End in STATUS_FONT (natural width, natural arrow/dot), 72px Voice slot holding the Model badge (or muted `None`/unknown label), flexible Sinhala text one-line ellipsis with full-text tooltip, then controls with 2px gaps; selected `accent` fill while loaded in Composer, hover `muted`, arrow cursor; single click loads Composer when idle, double-click opens Line dialog; Delete danger disabled while rendering; failed row adds clamped danger `Last render failed: cause` line at 12px with full-cause tooltip. Meta right end: always-visible ghost icon controls Play/Stop with row ring, Render line with busy/cancel indicator, Expand — tooltips, accessibility labels, click isolation. Use: line. Sem: virtual list item.
+- **Composer** — no outer surface; 16px pad; muted box, 1px border, kit radius; 3-row textarea over controls: natural-width Start/End Time, Voice, compact සිං/EN, circular primary up-arrow; Voice upward; fields/submit disabled during a render. Use: write. Sem: form.
 - **Submit** — arrow disabled while trimmed Draft empty or a render is active; Add line/Save Changes; Enter/button appends/saves changes; Escape clears. Use: add/save. Sem: submit.
 - **Composer line** — danger; Refusal (rejected Draft, cause) or Advisory (Needs about 2.8 s — the line has 2.0 s., live, non-blocking); clears on submit/Time edit. Use: Draft feedback. Sem: inline feedback.
 - **Header actions** — Render all/Re-render all swapped for Cancel while active; disabled when Script empty or no usable Voice; Export primary disabled while active or before any line is rendered. Use: render/export. Sem: button; disabled.
@@ -142,16 +145,17 @@ Bare names = cx.theme() tokens.
 
 - gpui-kit patterns + @gpui-kit skill; kit classes p_3/gap_4/rounded/text_sm; 4px spacing.
 - src/theme.rs: Theme::change(ThemeMode::Dark, None, cx); Theme::update(cx, apply); colors = *ThemeColor::dark(), font_size px(15.), focus_ring false; overrides in apply(), button_primary* explicit.
-- Fonts (src/main.rs): Geist[wght].ttf, GeistMono[wght].ttf, NotoSansSinhala[wdth,wght].ttf; font_family Geist; text_base 15, text_sm 13.125, text_xs Status; headings HEADING_WEIGHT 530, body BODY_WEIGHT 440, SINHALA_FONT, STATUS_FONT.
+- Fonts (src/main.rs): Geist[wght].ttf, GeistMono[wght].ttf, NotoSansSinhala[wdth,wght].ttf; font_family Geist; text_base 15, text_sm 13.125, text_xs Status; SCRIPT_ROW_FONT_SIZE 12; headings HEADING_WEIGHT 530, body BODY_WEIGHT 440, SINHALA_FONT, STATUS_FONT.
+- src/models.rs: CATALOGUE Model.color hex; model_color via try_parse_color; color_dot; voice_select_label/voice_menu_item show dots; model_badge row badge.
 - src/assets.rs: icon_assets! layers Funnel, Download over default Assets; fallback kit bundle; named icons only; no SVGs. https://gpui-kit.com/docs/assets.md
 
 ### Button, Input and Menu
 
 - Button: .primary() (button_primary*), default, .outline(), .ghost(), .danger(), .selected/.disabled, .compact/.small(), ButtonCustomVariant; up-arrow .primary().rounded_full_style(cx), IconName::ArrowUp; icon-only .tooltip+.accessibility_label.
 - Segmented: ButtonGroup bg(muted) rounded(radius), buttons .ghost().selected(...); logs ButtonGroup::new("log-levels").multiple(true).w_full().bg(muted).
-- Input: .bg(muted), IconName::Search prefix; Search…/Search logs…. TimeInput (src/time_input.rs): h_8, px_2p5, text_sm, input_background()/input, rounded(theme.radius), Role::TimeInput; keys Up/Down/Left/Right/Backspace/Delete/Enter (SubmitLine); max 99:59:59.999.
+- Input: .bg(muted), IconName::Search prefix; Search…/Search logs…. TimeInput (src/time_input.rs): h_8, px_2p5, text_sm, STATUS_FONT, input_background()/input, rounded(theme.radius), Role::TimeInput; keys Up/Down/Left/Right/Backspace/Delete/Enter (SubmitLine); max 99:59:59.999.
 - Textarea: Composer aria_label("Text"), appearance(false), bordered(false), SINHALA_FONT; state placeholder("Type the line"), rows(3), submit_on_enter(true); Test voice h(px(76.)), disabled(busy), SINHALA_FONT, bg(muted); Line dialog h(px(96.)), w_full, SINHALA_FONT, bg(muted), aria Text, no visible label.
-- Menus: Voice Anchor::BottomLeft, VOICE_COLUMN_WIDTH 160.0; More actions IconName::Ellipsis, Anchor::TopRight, min_w 180, separator()/.danger(); Title-bar File/Edit/Help, MenuItem disabled(!state.can_*), MenuState on press, MENU_WIDTH 200.0, Undo/Redo shortcut note.
+- Menus: Composer Voice Anchor::BottomLeft, VOICE_COLUMN_WIDTH 160.0; Line dialog Voice Anchor::TopLeft, menu min_w/max_w measured from the selector's prepaint width so the tray matches the input; closed Voice selectors use voice_select_label (Model dot + label), options voice_menu_item (dot + option, accessibility label); More actions IconName::Ellipsis, Anchor::TopRight, min_w 180, separator()/.danger(); Title-bar File/Edit/Help, MenuItem disabled(!state.can_*), MenuState on press, MENU_WIDTH 200.0, Undo/Redo shortcut note.
 
 ### Frame
 
@@ -168,12 +172,12 @@ Bare names = cx.theme() tokens.
 ### Errors and Editor
 
 - page_error: px_4 py_2 text_sm danger. Editor error includes page save error first, then row playback error when Line dialog closed.
-- editor_view: Page header (editor_detail identity detail), page_error, flex_1 editor-script, Composer.
-- Script line: px_4 py_3 gap_1, border_b_1 border, hover bg(muted), arrow cursor; single click loads Composer, double-click opens Line dialog; Delete danger disabled while rendering; Meta text_sm muted_foreground; text SINHALA_FONT; meta right controls one 28px shared base size group: ghost circular icon buttons gap_1 with 14px glyphs.
+- editor_view: Page header (editor_detail identity detail), page_error, flex_1 editor-script (v_virtual_list with cached fixed row sizes, Scrollbar vertical), Composer.
+- Script line: w_full, h 44px (failure 64px), px_4 py_2, border_b_1 border, single line at 12px with natural-width STATUS_FONT Start/End (no fixed time width), natural arrow/dot, fixed SCRIPT_VOICE_WIDTH 72 slot (model_badge in Model-colour text / muted None / unknown label; not-downloaded badge dimmed 50% + tooltip), flexible Sinhala text truncate + tooltip, selected bg(accent), otherwise hover bg(muted), arrow cursor; single click loads Composer, double-click opens Line dialog; Delete danger disabled while rendering; Meta muted_foreground; text SINHALA_FONT truncate; meta right controls one 28px shared base size group: ghost circular icon buttons gap(px(2.)) with 14px glyphs; failure line w_full h 20px, 12px danger truncate + tooltip. Rows are w_full so the virtual list lays them across the viewport.
 - Play/Stop row button: ghost circle Icon Play/Square 14; 24px button-edge Ring inset 2px, 2px stroke, color foreground/muted, shown only during active line playback (playing or paused from Line dialog; hidden idle/stopped/disabled); id script-line-N-play/progress; Play disabled until audio, Stop resets 0.
 - Render line row button: ghost circle 28px IconName::AudioLines; pending/cancel show the button-edge loading Ring (muted when waiting, foreground with Square 14 when cancelling); tooltip/aria reason or Cancel render line.
 - Expand row button: ghost circle 28px IconName::Maximize2; opens Line dialog without row edit; all row control clicks stop propagation.
-- Composer: px_4 py_4; box bg(muted) border_1 border rounded(radius); controls px_2 pb_2 gap_1; TIME_COLUMN_WIDTH 150.0; VOICE_COLUMN_WIDTH 160.0; up-arrow primary() IconName::ArrowUp rounded_full_style(cx); locked fields disabled while render active via TimeInput::disabled and Disableable.
+- Composer: px_4 py_4; box bg(muted) border_1 border rounded(radius); controls px_2 pb_2 gap_1; Start/End TimeInputs flex_none at natural width (no fixed TIME_COLUMN_WIDTH); VOICE_COLUMN_WIDTH 160.0; up-arrow primary() IconName::ArrowUp rounded_full_style(cx); locked fields disabled while render active via TimeInput::disabled and Disableable.
 - Composer line: px_2 pb_2 text_sm danger; Advisory needs-format, clears on TimeEdited.
 - settings.sinhala_input shared; input_mode_toggle; input_mode_button compact min_w 41px; script::line_from_fields; Escape resets (clear_composer).
 - Render lifetime: render continues Settings/Logs, cancelled on Browser/Close/switch; rendering state in app `render: Option<RenderBatch>` (kind All/Line, jobs); disk-backed `rendered_lines: Vec<Option<LineAudio>>`; `last_render_failures` session-only; Store owns line WAV path/read/remove/shift.
@@ -183,7 +187,7 @@ Bare names = cx.theme() tokens.
 - Bodies bg(popover); DIALOG_WIDTH 500.0; open_dialog/open_alert_dialog; alert .pb(px(0.)).
 - dialog_footer(cx): DialogFooter::new(), mx(px(-DIALOG_PADDING)), bg(secondary), BODY_WEIGHT, px_4 py_3; callers mb(px(-DIALOG_PADDING)); DIALOG_PADDING 16.0 (kit fixed; shortcut note).
 - Alert actions .flex_1(); danger destructive; Cancel focused first; Edit Project Name select_all.
-- Line dialog: open_line_dialog title `Line N of M`, width DIALOG_WIDTH; body id line-dialog-body no inner scroll (kit Dialog body overflow_y_scrollbar handles scrolling with title/footer fixed); unlabeled vertical form id line-dialog-editor gap_3 (Textarea aria Text h 96; Start/End TimeInputs side by side gap_3; Voice + compact input_mode_button gap_2; no visible labels, accessible names kept); error/advisory danger line; shared player_box id line-dialog-play with row render_line_button id line-dialog-render and ring line-dialog-render-progress before 28px circular Play/Pause (commits draft only when changed and validates first; disabled no Voice/not downloaded/other render; Cancel while this line renders); details id line-dialog-details info_row labels Line/Start/End/Duration/Needs/Voice/Render/Audio/File; footer Cancel and disabled-when-locked primary Save Changes; Enter submits; dismiss stops shared player and clears handle.
+- Line dialog: open_line_dialog title `Line N of M`, width DIALOG_WIDTH; body id line-dialog-body no inner scroll (kit Dialog body overflow_y_scrollbar handles scrolling with title/footer fixed); unlabeled vertical form id line-dialog-editor gap_3 (Textarea aria Text h 96; Start/End TimeInputs side by side gap_3; Voice selector via voice_select_label + voice_menu_item dots + compact input_mode_button gap_2, TopLeft menu matching selector width; no visible labels, accessible names kept); error/advisory danger line; shared player_box id line-dialog-play with row render_line_button id line-dialog-render and ring line-dialog-render-progress before 28px circular Play/Pause (commits draft only when changed and validates first; disabled no Voice/not downloaded/other render; Cancel while this line renders); details id line-dialog-details info_row labels Line/Start/End/Duration/Needs/Voice/Render/Audio/File; footer Cancel and disabled-when-locked primary Save Changes; Enter submits; dismiss stops shared player and clears handle.
 - Export dialog: open_export_dialog only when idle and rendered_count>0; rows Project/Lines/Rendered/Not rendered; Progress id render-progress label "Rendered progress"; footer Close id render-close left and Export id render-export right; busy locks Close/Export/Escape.
 - Cause box bg(muted), border_1 border, rounded(radius), p_3, text_sm, STATUS_FONT.
 

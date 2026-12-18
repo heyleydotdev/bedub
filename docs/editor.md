@@ -16,14 +16,24 @@ the next line pinned below it.
   when the Line dialog is closed.
 - The body is a vertical stack with no outer padding: the Script list fills the space and
   scrolls on its own; the composer is pinned to the bottom and never scrolls.
-- The list has no column heading. Each line is a full-width row with `px_4 py_3`: a muted
-  meta line (`Start → End · Voice`) above the line's text, set in Noto Sans Sinhala and
-  wrapped in full; rows are separated by 1px borders, hover with the `muted` fill and keep
-  the normal arrow cursor. A single click loads the line into the Composer when no render
-  is active, and a double-click opens its Line dialog. A Script with no lines shows a
-  centred `No lines yet. Type below and press Enter.`
+- The list has no column heading or line numbers and is virtualized: only the rows in
+  view are built, so cost tracks the window rather than the Script length, and the kit's
+  vertical scrollbar shows its position. Each line is a full-width fixed-height row
+  (44px tall; 64px with a failure line) with `px_4 py_2`, 1px bottom borders, and one
+  horizontal line at 12px: muted `Start → End` in Geist Mono at natural width, a natural
+  `·`, the `72px` Voice slot holding a Model badge, then the line's text in Noto Sans
+  Sinhala on one line with an ellipsis and the full text in its tooltip and accessible
+  label, then the controls with 2px gaps. A downloaded Voice shows its 20px badge — its
+  name in the Model colour on a tinted, bordered pill; a known Model that is
+  not downloaded shows the same badge dimmed to 50%, with `Name (not downloaded)` in its
+  tooltip and row accessible label. A Voice not in the catalogue shows muted
+  `Name (not downloaded)`; no Voice shows muted `None`. The row loaded into the Composer
+  has the `accent` fill; other rows hover with `muted` and all keep the normal arrow
+  cursor. A single click loads the line into the Composer when no render is active, and a
+  double-click opens its Line dialog. A Script with no lines shows a centred
+  `No lines yet. Type below and press Enter.`
 - Three always-visible 28px icon-only ghost controls with 14px icons sit at the right end of
-  each row's meta line: **Play/Stop** with a circular playback-progress ring inside its button
+  each row: **Play/Stop** with a circular playback-progress ring inside its button
   edge only while this line has active playback (playing, or paused from the Line dialog),
   **Render line** with a loading ring inside its button edge while queued or rendering (and a
   cancel action while that line renders), and **Expand**. Each has a tooltip and accessibility
@@ -31,13 +41,15 @@ the next line pinned below it.
   bounds across states. Play is disabled until the line has readable audio and while the line
   is queued or rendering; the ring hides when idle, stopped or disabled and resets on Stop.
   Render line is disabled with `No Voice` or `Voice not downloaded` as its tooltip when the
-  line cannot render, and while another render is active. A failed attempt shows
-  `Last render failed: <cause>` in the row.
+  line cannot render, and while another render is active. A failed attempt adds one
+  clamped danger line under the row reading `Last render failed: <cause>`, with the full
+  cause in its tooltip and the Line dialog; the extra height is fixed, never measured.
 - The composer has no surface of its own: `px_4 py_4` around one `muted` box with a 1px
   border and the kit radius. The box stacks a borderless, transparent three-row Text field in
-  Noto Sans Sinhala over one row: the Start and End fields (150px each), the Voice selector
-  (160px) in the same bordered field chrome, a compact `සිං`/`EN` toggle beside them, and a
-  circular up-arrow button on the end edge.
+  Noto Sans Sinhala over one row: the Start and End fields at their natural Geist Mono
+  width, the Voice selector (160px) in the same bordered field chrome with its Model dot
+  before the selected name, a compact `සිං`/`EN` toggle beside them, and a circular
+  up-arrow button on the end edge.
   The button is disabled while the draft is empty or a render is active; its tooltip and
   accessibility label read Add line, or Save Changes while a line is loaded.
 
@@ -71,7 +83,7 @@ the next line pinned below it.
   keep their audio; out-of-range WAVs are ignored and a new line never inherits a stale one.
   Corrupt or unreadable WAVs count as not rendered.
 - A failed or cancelled render attempt preserves any existing WAV. A failure shows
-  `Last render failed: <cause>` in the row and `Rendered — last attempt failed: <cause>` (or
+  `Last render failed: <cause>` in the row's added danger line and `Rendered — last attempt failed: <cause>` (or
   `Not rendered — last attempt failed: <cause>` when there was no audio) in the Line dialog;
   the cause is session-only and clears on the next render attempt or edit. A cancellation
   returns the line to its previous rendered state without error. Failures and write errors
@@ -82,7 +94,7 @@ the next line pinned below it.
   `MM:SS.mmm`, `MM:SS` or plain seconds and display canonically; invalid times or blank text
   are refused inline; the speaking-time advisory shows
   `Needs about 2.8 s — the line has 2.0 s.`; Escape clears the draft; the Voice menu lists
-  only downloaded Voices; untimed legacy lines show `—`; Delete is immediate from the row
+  only downloaded Voices, each with its Model dot; untimed legacy lines show `—`; Delete is immediate from the row
   context menu with no confirmation or undo.
 
 ## Export dialog
@@ -107,8 +119,10 @@ the next line pinned below it.
   when its content outgrows the window, keeping the title and footer fixed and showing the
   kit's vertical scrollbar.
 - The dialog uses its own vertical form instead of the Composer's compact one-row box: a
-  taller `Text` field in Noto Sans Sinhala, `Start` and `End` side by side, then the Voice
-  selector with the shared `සිං`/`EN` Input mode toggle beside it. Field labels are omitted;
+  taller `Text` field in Noto Sans Sinhala, `Start` and `End` side by side in Geist Mono,
+  then the Voice selector (Model dot before the closed label and beside each menu option;
+  its menu drops below the selector at the selector's width) with the shared `සිං`/`EN`
+  Input mode toggle beside it. Field labels are omitted;
   `gap_3` spacing separates the form groups, `gap_2` separates Voice from the toggle, and
   `gap_4` separates the form, player and details sections while accessible names remain.
   Validation, silent refusals and the speaking-time advisory show inline under the fields.
@@ -163,7 +177,7 @@ the next line pinned below it.
   `{ "text", "start_ms", "end_ms", "voice" }`. Times are milliseconds; `voice` is the
   Voice's name. Unset times and Voice are absent.
 - A file written before times and Voices existed stores `script` as an array of strings;
-  those lines load with no times and no Voice and show `—` for each time in the meta line.
+  those lines load with no times and no Voice and show `—` in each time column.
 - A malformed entry is skipped and its neighbours are kept. A `script` of another shape
   reads as empty.
 - Rendered audio lives beside the Project in `audio/NNNN.wav`; it is not recorded in

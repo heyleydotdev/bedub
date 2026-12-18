@@ -276,6 +276,7 @@ mod tests {
             name: "Probe",
             female: false,
         },
+        color: "#60a5fa",
         upstream: "heyleydotdev/bedub-test-probe",
         repo: "heyleydotdev/bedub-test-probe",
         revision: "0000000000000000000000000000000000000000",

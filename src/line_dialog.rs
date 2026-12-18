@@ -1,7 +1,8 @@
 //! The Line dialog: edit one Script line, play its rendered audio and list its details.
 
-use std::time::Duration;
+use std::{cell::Cell, rc::Rc, time::Duration};
 
+use gpui_kit::base::ElementExt as _;
 use gpui_kit::{
     component::{
         button::{Button, ButtonVariants as _},
@@ -18,8 +19,7 @@ use gpui_kit::{
 use crate::{
     app::{
         dialog_footer, info_row, input_mode_button, input_mode_toggle, render_line_button,
-        voice_label, BedubApp, SubmitLine, BODY_WEIGHT, DIALOG_PADDING, SINHALA_FONT,
-        VOICE_COLUMN_WIDTH,
+        voice_select_label, BedubApp, SubmitLine, BODY_WEIGHT, DIALOG_PADDING, SINHALA_FONT,
     },
     player::{self, player_box, player_key, LinePlayer, PlayerView},
     script::{self, ScriptLine},
@@ -51,6 +51,8 @@ pub struct LineDialog {
     footer_focus: FocusHandle,
     /// Whether the shared player was last seen on this line, so its end resets the slider.
     was_active: bool,
+    /// Last measured width of the Voice selector, so its menu matches the input.
+    voice_width: Rc<Cell<Pixels>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -161,6 +163,7 @@ impl LineDialog {
             player_focus: cx.focus_handle().tab_stop(true),
             footer_focus: cx.focus_handle(),
             was_active: active_on_line,
+            voice_width: Rc::new(Cell::new(px(0.))),
             _subscriptions: subscriptions,
         }
     }
@@ -446,7 +449,7 @@ impl LineDialog {
             .app
             .read_with(cx, |app, _| app.downloaded_voice_names())
             .unwrap_or_default();
-        let voice = voice_label(self.voice.as_deref(), &downloaded);
+        let voice = voice_select_label(self.voice.as_deref(), &downloaded);
         let start = self.start.read(cx).ms();
         let end = self.end.read(cx).ms();
         let message =
@@ -476,47 +479,56 @@ impl LineDialog {
                     TimeInput::new(&self.end, "line-dialog-end", "End").disabled(read_only),
                 ));
 
+        let selector_width = self.voice_width.clone();
+        let measured_width = selector_width.clone();
         let voice_row = div()
             .flex()
             .items_center()
             .gap_2()
             .w_full()
             .child(
-                div().flex_1().min_w(px(0.)).child(
-                    Button::new("line-dialog-voice")
-                        .label(voice)
-                        .w_full()
-                        .justify_start()
-                        .dropdown_caret(true)
-                        .tooltip("Voice")
-                        .accessibility_label("Voice")
-                        .disabled(read_only)
-                        .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, cx| {
-                            let names = menu_app
-                                .read_with(cx, |app, _| app.downloaded_voice_names())
-                                .unwrap_or_default();
-                            let mut menu = menu.min_w(px(VOICE_COLUMN_WIDTH));
-                            if names.is_empty() {
-                                return menu.item(
-                                    PopupMenuItem::new("No downloaded voices").disabled(true),
-                                );
-                            }
-                            for name in names {
-                                let chosen = name.to_owned();
-                                let view = menu_view.clone();
-                                menu = menu.item(PopupMenuItem::new(name).on_click(
-                                    move |_, _, cx| {
-                                        view.update(cx, |this, cx| {
-                                            this.voice = Some(chosen.clone());
-                                            this.error = None;
-                                            cx.notify();
-                                        });
-                                    },
-                                ));
-                            }
-                            menu
-                        }),
-                ),
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .on_prepaint(move |bounds, _, _| {
+                        measured_width.set(bounds.size.width);
+                    })
+                    .child(
+                        Button::new("line-dialog-voice")
+                            .child(voice)
+                            .w_full()
+                            .justify_start()
+                            .dropdown_caret(true)
+                            .tooltip("Voice")
+                            .accessibility_label("Voice")
+                            .disabled(read_only)
+                            .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, cx| {
+                                let names = menu_app
+                                    .read_with(cx, |app, _| app.downloaded_voice_names())
+                                    .unwrap_or_default();
+                                let width = selector_width.get();
+                                let mut menu = menu.min_w(width).max_w(width);
+                                if names.is_empty() {
+                                    return menu.item(
+                                        PopupMenuItem::new("No downloaded voices").disabled(true),
+                                    );
+                                }
+                                for name in names {
+                                    let chosen = name.to_owned();
+                                    let view = menu_view.clone();
+                                    menu = menu.item(crate::app::voice_menu_item(name).on_click(
+                                        move |_, _, cx| {
+                                            view.update(cx, |this, cx| {
+                                                this.voice = Some(chosen.clone());
+                                                this.error = None;
+                                                cx.notify();
+                                            });
+                                        },
+                                    ));
+                                }
+                                menu
+                            }),
+                    ),
             )
             .child(
                 input_mode_button("line-dialog-input-mode")

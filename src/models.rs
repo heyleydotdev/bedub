@@ -20,6 +20,8 @@ pub struct ModelFile {
 /// One downloadable Model: the exported ONNX assets of a single Sinhala Voice.
 pub struct Model {
     pub voice: Voice,
+    /// The Model's stable identity colour (hex) in the catalogue, badges and selectors.
+    pub color: &'static str,
     /// The original repository the Voice came from, kept as provenance.
     pub upstream: &'static str,
     /// The assets repository, whose commit pins the files' sizes and hashes.
@@ -51,6 +53,7 @@ pub static CATALOGUE: [Model; 4] = [
             name: "Sanjaya",
             female: false,
         },
+        color: "#60a5fa",
         upstream: "dialoglk/SinhalaVITS-TTS-M1",
         repo: "heyleydotdev/bedub-sinhala-sanjaya",
         revision: "d8f8d66b78a57213c610c7e5267bc0cce6791a0a",
@@ -72,6 +75,7 @@ pub static CATALOGUE: [Model; 4] = [
             name: "Roshan",
             female: false,
         },
+        color: "#34d399",
         upstream: "dialoglk/SinhalaVITS-TTS-M2",
         repo: "heyleydotdev/bedub-sinhala-roshan",
         revision: "a3d834827a97a89540d6ae6407007abccfd4c51a",
@@ -93,6 +97,7 @@ pub static CATALOGUE: [Model; 4] = [
             name: "Nipunika",
             female: true,
         },
+        color: "#f472b6",
         upstream: "dialoglk/SinhalaVITS-TTS-F1",
         repo: "heyleydotdev/bedub-sinhala-nipunika",
         revision: "2803b2b433d67a0d1f21d2a04a1bb52cad95a2d7",
@@ -114,6 +119,7 @@ pub static CATALOGUE: [Model; 4] = [
             name: "Sanuki",
             female: true,
         },
+        color: "#fbbf24",
         upstream: "dialoglk/SinhalaVITS-TTS-F2",
         repo: "heyleydotdev/bedub-sinhala-sanuki",
         revision: "1922eeca0fdf8249f7ac0d4a4b2cd5ce552fab44",
@@ -181,6 +187,17 @@ mod tests {
                     "1922eeca0fdf8249f7ac0d4a4b2cd5ce552fab44",
                 ),
             ]
+        );
+    }
+
+    #[test]
+    fn catalogue_models_carry_distinct_identity_colours() {
+        let colours: Vec<_> = CATALOGUE.iter().map(|model| model.color).collect();
+
+        assert_eq!(
+            colours,
+            ["#60a5fa", "#34d399", "#f472b6", "#fbbf24"],
+            "each Model has its own colour"
         );
     }
 
