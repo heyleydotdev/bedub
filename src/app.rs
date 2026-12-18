@@ -725,11 +725,11 @@ pub(crate) fn model_color(model: &models::Model) -> Hsla {
 }
 
 /// A Model's identity dot in cards and Voice selectors.
-pub(crate) fn color_dot(id: impl Into<ElementId>, color: Hsla, size: f32) -> AnyElement {
+pub(crate) fn color_dot(id: impl Into<ElementId>, color: Hsla) -> AnyElement {
     div()
         .id(id)
         .test_support()
-        .size(px(size))
+        .size(px(MODEL_DOT_SIZE))
         .flex_none()
         .rounded_full()
         .bg(color)
@@ -744,7 +744,7 @@ pub(crate) fn voice_select_label(
 ) -> AnyElement {
     let mut row = div().flex().items_center().gap_2().min_w(px(0.));
     if let Some(color) = voice.and_then(catalogue_model).map(model_color) {
-        row = row.child(color_dot(dot_id, color, MODEL_DOT_SIZE));
+        row = row.child(color_dot(dot_id, color));
     }
     row.child(Label::new(voice_label(voice, downloaded)).truncate())
         .into_any_element()
@@ -757,7 +757,7 @@ pub(crate) fn voice_menu_item(voice: &'static str) -> PopupMenuItem {
     PopupMenuItem::element(move |_, _| {
         let mut row = div().flex().items_center().gap_2();
         if let Some(color) = color {
-            row = row.child(color_dot(dot_id.clone(), color, MODEL_DOT_SIZE));
+            row = row.child(color_dot(dot_id.clone(), color));
         }
         row.child(Label::new(voice))
     })
@@ -788,6 +788,59 @@ fn model_badge(id: impl Into<ElementId>, model: &models::Model, downloaded: bool
                 .text_color(color),
         )
         .into_any_element()
+}
+
+/// A Script line row's fixed-width Voice slot: the Model badge, unknown label or
+/// `None`; only a known Model that is not downloaded gets the tooltip and aria.
+fn script_row_voice_cell(
+    index: usize,
+    voice: Option<&str>,
+    label: &str,
+    downloaded: &[&str],
+    muted: Hsla,
+) -> AnyElement {
+    let mut tip = None;
+    let content = match voice {
+        Some(name) => match catalogue_model(name) {
+            Some(model) => {
+                let is_downloaded = downloaded.contains(&name);
+                if !is_downloaded {
+                    tip = Some(label.to_owned());
+                }
+                model_badge(
+                    ElementId::Name(format!("script-line-{index}-badge").into()),
+                    model,
+                    is_downloaded,
+                )
+            }
+            None => Label::new(label.to_owned())
+                .w_full()
+                .min_w(px(0.))
+                .truncate()
+                .text_size(px(SCRIPT_ROW_FONT_SIZE))
+                .text_color(muted)
+                .into_any_element(),
+        },
+        None => Label::new(label.to_owned())
+            .text_size(px(SCRIPT_ROW_FONT_SIZE))
+            .text_color(muted)
+            .into_any_element(),
+    };
+    let mut cell = div()
+        .id(ElementId::Name(format!("script-line-{index}-voice").into()))
+        .test_support()
+        .w(px(SCRIPT_VOICE_WIDTH))
+        .flex_none()
+        .flex()
+        .items_center()
+        .min_w(px(0.))
+        .child(content);
+    if let Some(tip) = tip {
+        cell = cell
+            .aria_description(tip.clone())
+            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx));
+    }
+    cell.into_any_element()
 }
 
 fn log_render_failure(model: Option<usize>, cause: &str) {
@@ -1609,11 +1662,7 @@ impl BedubApp {
         let failed = failure.is_some();
         self.last_render_failures[index] = failure;
         if was_failed != failed {
-            let sizes = Rc::make_mut(&mut self.script_row_sizes);
-            if sizes.len() <= index {
-                sizes.resize(index + 1, size(px(0.), script_row_height(false)));
-            }
-            sizes[index] = size(px(0.), script_row_height(failed));
+            self.rebuild_script_row_sizes();
         }
     }
 
@@ -3762,7 +3811,6 @@ impl BedubApp {
                                     .child(color_dot(
                                         ElementId::Name(format!("model-card-{index}-dot").into()),
                                         model_color(model),
-                                        MODEL_DOT_SIZE,
                                     ))
                                     .child(
                                         Label::new(model.voice.name)
@@ -4931,44 +4979,8 @@ impl BedubApp {
             .unwrap_or_else(|| "\u{2014}".to_owned());
         let voice = voice_label(line.voice.as_deref(), downloaded);
         let label = format!("Start {start}, End {end}, Voice {voice}, {}", line.text);
-        let voice_content = match line.voice.as_deref() {
-            Some(name) => match catalogue_model(name) {
-                Some(model) => model_badge(
-                    ElementId::Name(format!("script-line-{index}-badge").into()),
-                    model,
-                    downloaded.contains(&name),
-                ),
-                None => Label::new(voice_label(Some(name), downloaded))
-                    .w_full()
-                    .min_w(px(0.))
-                    .truncate()
-                    .text_size(px(SCRIPT_ROW_FONT_SIZE))
-                    .text_color(muted)
-                    .into_any_element(),
-            },
-            None => Label::new("None")
-                .text_size(px(SCRIPT_ROW_FONT_SIZE))
-                .text_color(muted)
-                .into_any_element(),
-        };
-        let voice_tooltip = line.voice.as_deref().and_then(|name| {
-            (catalogue_model(name).is_none() || !downloaded.contains(&name))
-                .then(|| voice_label(Some(name), downloaded))
-        });
-        let mut voice_cell = div()
-            .id(ElementId::Name(format!("script-line-{index}-voice").into()))
-            .test_support()
-            .w(px(SCRIPT_VOICE_WIDTH))
-            .flex_none()
-            .flex()
-            .items_center()
-            .min_w(px(0.))
-            .child(voice_content);
-        if let Some(tip) = voice_tooltip {
-            voice_cell = voice_cell
-                .aria_description(tip.clone())
-                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx));
-        }
+        let voice_cell =
+            script_row_voice_cell(index, line.voice.as_deref(), &voice, downloaded, muted);
         let text: SharedString = line.text.clone().into();
         let tooltip_text = text.clone();
         let play = self.play_control(index, cx);
@@ -5647,8 +5659,7 @@ mod tests {
         queue_actions, queue_tone, BedubApp, Format, History, Location, MenuItem, MenuState,
         QueueAction, QueueTone, RenderBatch, RenderKind, RenderedLine, RenderedState, ScriptLine,
         SettingsSection, TextFieldSnapshot, CARD_MIN_WIDTH, GRID_MAX_COLS, HEADER_HEIGHT,
-        HEADER_SIDE_WIDTH, MODEL_CARD_MIN_WIDTH, MODEL_GRID_MAX_COLS, SCRIPT_ROW_FAILED_HEIGHT,
-        SCRIPT_ROW_HEIGHT, SCRIPT_VOICE_WIDTH, SEARCH_WIDTH,
+        HEADER_SIDE_WIDTH, MODEL_CARD_MIN_WIDTH, MODEL_GRID_MAX_COLS, SEARCH_WIDTH,
     };
     use crate::{
         downloads::{self, Download, DownloadState, Downloads},
@@ -9964,7 +9975,7 @@ mod tests {
             {
                 let menu = window.within("popup-menu");
                 assert_eq!(menu.find_by_label("Sanjaya").label(), Some("Sanjaya"));
-                assert_model_dot(&window, "voice-option-Sanjaya-dot");
+                assert_model_dot(window, "voice-option-Sanjaya-dot");
             }
             window.within("popup-menu").click(0usize, cx);
         })
@@ -10651,10 +10662,21 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn script_rows_keep_a_fixed_compact_height_with_an_optional_failure_line(
+    async fn script_rows_keep_a_fixed_compact_height_with_an_optional_failure_line(
         cx: &mut TestAppContext,
     ) {
         let (window, app, dir, project) = open_bedub_with_project(cx, "compact-rows");
+        let root = std::env::temp_dir().join(format!("bedub-compact-rows-{}", now_millis()));
+        store_test_voice_model(&app, &root, cx);
+        app.update(cx, |app, _| {
+            app.synthesis = Synthesis::with_runner(
+                PathBuf::from("synthesis"),
+                Box::new(FailingEngine {
+                    cause: "boom",
+                    calls: Arc::new(Mutex::new(Vec::new())),
+                }),
+            );
+        });
         let long_text = "A very long Script line that must not make its row taller ".repeat(3);
         let lines = [
             ScriptLine {
@@ -10663,12 +10685,7 @@ mod tests {
                 end_ms: Some(2_000),
                 voice: None,
             },
-            ScriptLine {
-                text: "Second".to_owned(),
-                start_ms: Some(2_000),
-                end_ms: Some(4_000),
-                voice: None,
-            },
+            downloaded_line("Second"),
         ];
         app.update(cx, |app, _| {
             app.store.save_script(&project.id, &lines).unwrap();
@@ -10690,21 +10707,14 @@ mod tests {
             );
             let first = row_bounds.size.height.as_f32();
             let second = window.find("script-line-1").bounds().size.height.as_f32();
-            assert!(
-                (first - SCRIPT_ROW_HEIGHT).abs() <= 0.5,
-                "base row height: {first}"
-            );
+            assert!((first - 44.).abs() <= 0.5, "base row height: {first}");
             assert_eq!(
                 window.find("script-line-0-voice").bounds().size.width,
-                px(SCRIPT_VOICE_WIDTH),
+                px(72.),
                 "the Voice badge slot is compact"
             );
             assert!(
-                SCRIPT_VOICE_WIDTH < 110.,
-                "the Voice badge slot no longer reserves 110px"
-            );
-            assert!(
-                (second - SCRIPT_ROW_HEIGHT).abs() <= 0.5,
+                (second - 44.).abs() <= 0.5,
                 "wrapped text must not grow the row"
             );
             assert!(
@@ -10714,28 +10724,34 @@ mod tests {
                     .is_some_and(|label| label.contains(&long_text)),
                 "the full line text stays in the row's accessible label"
             );
-            app.update(cx, |app, cx| {
-                app.set_line_failure(1, Some("boom".to_owned()));
-                cx.notify();
-            });
+            window.click("script-line-1-render", cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            drawn(window, "Last render failed: boom")
+        })
+        .await;
+        cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             let failed = window.find("script-line-1").bounds().size.height.as_f32();
             assert!(
-                (failed - SCRIPT_ROW_FAILED_HEIGHT).abs() <= 0.5,
+                (failed - 64.).abs() <= 0.5,
                 "a failed row adds one fixed danger line: {failed}"
             );
-            assert!(drawn(window, "Last render failed: boom"));
-            app.update(cx, |app, cx| {
-                app.set_line_failure(1, None);
-                cx.notify();
-            });
+            window.click("script-line-1", cx);
+            window.click("composer-submit", cx);
             window.render_frame(cx);
             let cleared = window.find("script-line-1").bounds().size.height.as_f32();
-            assert!((cleared - SCRIPT_ROW_HEIGHT).abs() <= 0.5);
+            assert!(
+                (cleared - 44.).abs() <= 0.5,
+                "saving the line clears the failure and collapses it: {cleared}"
+            );
+            assert!(!drawn(window, "Last render failed: boom"));
         })
         .unwrap();
 
         let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[gpui_kit::test]
@@ -10779,7 +10795,7 @@ mod tests {
                 px(20.),
                 "a downloaded Model shows its compact 20px badge"
             );
-            assert!(badge.size.width <= px(SCRIPT_VOICE_WIDTH));
+            assert!(badge.size.width <= px(72.));
             let row = window.find("script-line-0").label().unwrap().to_owned();
             assert!(
                 row.contains("Voice Sanjaya, "),
@@ -10798,7 +10814,7 @@ mod tests {
                 px(20.),
                 "a known undownloaded Model keeps the same badge"
             );
-            assert!(missing.size.width <= px(SCRIPT_VOICE_WIDTH));
+            assert!(missing.size.width <= px(72.));
             let row = window.find("script-line-1").label().unwrap().to_owned();
             assert!(
                 row.contains("Voice Roshan (not downloaded), "),
@@ -10822,6 +10838,11 @@ mod tests {
                 "script-line-2-voice",
                 "Ghost (not downloaded)"
             ));
+            assert_eq!(
+                window.find("script-line-2-voice").description(),
+                None,
+                "an unknown Voice has no tooltip"
+            );
 
             assert!(window.try_find("script-line-3-badge").is_none());
             let row = window.find("script-line-3").label().unwrap().to_owned();
@@ -10830,6 +10851,11 @@ mod tests {
                 "a missing Voice is named None in the accessible label: {row}"
             );
             assert!(drawn_under(window, "script-line-3-voice", "None"));
+            assert_eq!(
+                window.find("script-line-3-voice").description(),
+                None,
+                "a missing Voice has no tooltip"
+            );
         })
         .unwrap();
         let _ = fs::remove_dir_all(&dir);
@@ -10837,59 +10863,68 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn reopening_a_script_keeps_failed_rows_aligned_and_clearing_collapses_them(
+    async fn reopening_a_script_keeps_failed_rows_aligned_and_clearing_collapses_them(
         cx: &mut TestAppContext,
     ) {
         let (window, app, dir, project) = open_bedub_with_project(cx, "failed-row-reopen");
-        let lines = forty_line_script()[..3].to_vec();
+        let root = std::env::temp_dir().join(format!("bedub-failed-row-{}", now_millis()));
+        store_test_voice_model(&app, &root, cx);
         app.update(cx, |app, _| {
-            app.store.save_script(&project.id, &lines).unwrap();
+            app.synthesis = Synthesis::with_runner(
+                PathBuf::from("synthesis"),
+                Box::new(FailingEngine {
+                    cause: "boom",
+                    calls: Arc::new(Mutex::new(Vec::new())),
+                }),
+            );
         });
+        open_editor_with_script(
+            cx,
+            window,
+            &app,
+            &project,
+            &[
+                downloaded_line("First"),
+                downloaded_line("Second"),
+                downloaded_line("Third"),
+            ],
+        );
         cx.update_window(window, |_, window, cx| {
-            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
             window.render_frame(cx);
+            window.click("script-line-1-render", cx);
         })
         .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            drawn(window, "Last render failed: boom")
+        })
+        .await;
 
-        app.update(cx, |app, cx| {
-            app.set_line_failure(1, Some("boom".to_owned()));
-            cx.notify();
-        });
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
-            let cached = app.read(cx).script_row_sizes.clone();
-            assert_eq!(cached.len(), 3);
-            assert_eq!(cached[0].height, px(SCRIPT_ROW_HEIGHT));
-            assert_eq!(cached[1].height, px(SCRIPT_ROW_FAILED_HEIGHT));
-            assert_eq!(cached[2].height, px(SCRIPT_ROW_HEIGHT));
-
             app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
             window.render_frame(cx);
-            let cached = app.read(cx).script_row_sizes.clone();
-            assert_eq!(
-                cached[1].height,
-                px(SCRIPT_ROW_FAILED_HEIGHT),
-                "reopening rebuilds the cached failed height"
-            );
+            assert!(drawn(window, "Last render failed: boom"));
+            let first = window.find("script-line-0").bounds();
             let failed = window.find("script-line-1").bounds();
             let next = window.find("script-line-2").bounds();
-            assert_eq!(failed.size.height, px(SCRIPT_ROW_FAILED_HEIGHT));
+            assert_eq!(first.size.height, px(44.));
+            assert_eq!(failed.size.height, px(64.));
+            assert_eq!(next.size.height, px(44.));
+            assert!(
+                (failed.top() - first.bottom()).abs() <= px(0.5),
+                "rows stay stacked above the failed row"
+            );
             assert!(
                 (next.top() - failed.bottom()).abs() <= px(0.5),
                 "the taller failed row stays aligned with its neighbours"
             );
-            assert!(drawn(window, "Last render failed: boom"));
 
-            app.update(cx, |app, cx| {
-                app.set_line_failure(1, None);
-                cx.notify();
-            });
+            window.click("script-line-1", cx);
+            window.click("composer-submit", cx);
             window.render_frame(cx);
-            let cached = app.read(cx).script_row_sizes.clone();
-            assert_eq!(cached[1].height, px(SCRIPT_ROW_HEIGHT));
             let cleared = window.find("script-line-1").bounds();
             let next = window.find("script-line-2").bounds();
-            assert_eq!(cleared.size.height, px(SCRIPT_ROW_HEIGHT));
+            assert_eq!(cleared.size.height, px(44.));
             assert!(
                 (next.top() - cleared.bottom()).abs() <= px(0.5),
                 "clearing the failure collapses and realigns the row"
@@ -10898,6 +10933,7 @@ mod tests {
         })
         .unwrap();
         let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[gpui_kit::test]
@@ -10918,14 +10954,6 @@ mod tests {
             app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
             window.render_frame(cx);
             window.render_frame(cx);
-            let cached = app.read(cx).script_row_sizes.clone();
-            assert_eq!(cached.len(), 40);
-            assert!(
-                cached
-                    .iter()
-                    .all(|size| size.height == px(SCRIPT_ROW_HEIGHT)),
-                "opening a Script rebuilds fixed 44px row heights"
-            );
             assert!(window.try_find("script-line-0").is_some());
             assert!(
                 window.try_find("script-line-39").is_none(),
