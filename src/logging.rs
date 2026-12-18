@@ -755,7 +755,6 @@ mod tests {
         assert_eq!(entry.project.as_deref(), Some("7"));
         assert_eq!(entry.message, expected);
         drop(receiver);
-        subscribers().lock().unwrap().clear();
     }
 
     #[test]
