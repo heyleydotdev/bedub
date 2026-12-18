@@ -115,6 +115,26 @@ pub fn editable_times(line: &ScriptLine) -> (u64, u64) {
     (start, end)
 }
 
+/// The speaking-time advisory for a draft, or `None` when it fits or has no text.
+pub fn speaking_advisory(text: &str, start: u64, end: u64) -> Option<String> {
+    if text.trim().is_empty() || end <= start {
+        return None;
+    }
+    let estimate = estimate_ms(text);
+    (estimate > end - start).then(|| {
+        format!(
+            "Needs about {:.1} s \u{2014} the line has {:.1} s.",
+            estimate as f64 / 1_000.0,
+            (end - start) as f64 / 1_000.0
+        )
+    })
+}
+
+/// The message a line form shows: a refusal first, then any speaking-time advisory.
+pub fn feedback_message(error: Option<String>, text: &str, start: u64, end: u64) -> Option<String> {
+    error.or_else(|| speaking_advisory(text, start, end))
+}
+
 /// The line a composer draft describes, or the inline message that refuses it.
 pub fn line_from_fields(
     start: u64,

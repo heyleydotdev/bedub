@@ -5,95 +5,120 @@ the next line pinned below it.
 
 ## Layout
 
-- The Page header shows the Project name and holds the primary Export action, which opens
-  the Export dialog. The page-level save error, when there is one, sits in a danger band
-  directly beneath it.
+- The Page header shows the Project name with a muted Script status detail: idle
+  `12 lines · 3 rendered`, and during a render `Rendering 3 of 12…` (or
+  `Rendering line 3 of 12…` for one line). The right Controls hold **Render all** /
+  **Re-render all** or **Cancel**, then the primary **Export** action, which opens the
+  Export dialog. Render all is disabled when the Script is empty, a render is active (it
+  becomes Cancel) or no line has a usable Voice; Export is disabled while a render is active
+  or until at least one line has rendered audio. The page-level error, when there is one,
+  sits in a danger band directly beneath the header and includes a line playback failure
+  when the Line dialog is closed.
 - The body is a vertical stack with no outer padding: the Script list fills the space and
   scrolls on its own; the composer is pinned to the bottom and never scrolls.
 - The list has no column heading. Each line is a full-width row with `px_4 py_3`: a muted
   meta line (`Start → End · Voice`) above the line's text, set in Noto Sans Sinhala and
-  wrapped in full; rows are separated by 1px borders and the whole row is clickable. A
-  Script with no lines shows a centred `No lines yet. Type below and press Enter.`
+  wrapped in full; rows are separated by 1px borders and the whole row is clickable when no
+  render is active. A Script with no lines shows a centred
+  `No lines yet. Type below and press Enter.`
+- Three always-visible icon-only ghost controls sit at the right end of each row's meta
+  line: **Play/Stop** with a circular playback-progress ring around its icon, **Render line**
+  with its own busy indicator (and cancel action while that line renders), and **Expand**.
+  Each has a tooltip and accessibility label, and its click does not load the Composer.
+  Play is disabled until the line has readable audio and while the line is queued or
+  rendering; the ring shows playback progress and resets on Stop. Render line is disabled
+  with `No Voice` or `Voice not downloaded` as its tooltip when the line cannot render, and
+  while another render is active. A failed attempt shows `Last render failed: <cause>` in
+  the row.
 - The composer has no surface of its own: `px_4 py_4` around one `muted` box with a 1px
   border and the kit radius. The box stacks a borderless, transparent three-row Text field in
-  Noto Sans Sinhala over one row: the Start and End fields (110px each), the Voice selector
+  Noto Sans Sinhala over one row: the Start and End fields (150px each), the Voice selector
   (160px) in the same bordered field chrome, a compact `සිං`/`EN` toggle beside them, and a
   circular up-arrow button on the end edge.
-  The button is disabled while the draft is empty; its tooltip and accessibility label read
-  Add line, or Update line while a line is loaded.
+  The button is disabled while the draft is empty or a render is active; its tooltip and
+  accessibility label read Add line, or Update line while a line is loaded.
 
-## Behaviour
+## Rendering and rendered audio
 
-- Typing a line and pressing Enter in any composer field, or pressing the arrow, adds it to
-  the bottom of the Script. The list scrolls to show the new line. The draft clears, the next
-  draft's start follows the last line's end, and the Voice defaults to the last line's Voice,
-  else the first downloaded Voice, else `None`. A Script line is stored as one line: a break
-  typed with Shift+Enter is collapsed to a space when the line is committed.
-- Clicking a row loads its four values into the composer. Enter or the arrow updates that line
-  in place and returns the composer to add mode; adds always append to the bottom.
-- The `සිං`/`EN` toggle switches the Text field between Transliteration and plain Latin; the
-  choice is shared with the Test voice field and remembered across launches.
-- Start and End accept `MM:SS.mmm`, `MM:SS` or plain seconds (`83.5`) and always display
-  canonically (`00:01:23.500`). A new line starts at the previous line's end (0 for the
-  first) and ends two seconds later; both are editable.
-- Enter is refused when a time cannot be read, when End is not after Start, or when the
-  trimmed text is empty; the refusal is silent, with no message under the composer. Adding a
-  line checks nothing against its neighbours: gaps and overlaps are allowed.
-- The composer estimates how long its text will take to speak from its romanized length and,
-  when that exceeds Start → End, shows `Needs about 2.8 s — the line has 2.0 s.` in a danger
-  line under the row. The estimate is advisory: Enter still adds the line.
-- Escape clears the draft and returns the composer to add mode. A line being edited is not
-  changed.
-- The Voice menu lists only downloaded Models' Voices; with none downloaded it says
-  `No downloaded voices` and the selector reads `None`. A line whose stored Voice's Model is
-  no longer downloaded keeps its Voice, shown muted and marked `(not downloaded)`; the
-  composer can replace it.
-- A line is deleted from its row's right-click context menu, immediately, without a
-  confirmation. Deleting the line loaded in the composer clears the draft. No undo.
-- Export is the Editor Page header's primary action. It opens the Export dialog and starts
-  no work; it is disabled while the Script is empty.
-- The Export dialog is titled `Export`. Its details block uses the Model info dialog's
-  labelled rows: `Project` (the Project name), `Lines`, `Rendered`, `Skipped` and `Failed`,
-  counted for the open batch or, before any Render, the Script's lines with zeros. It lists
-  no Script lines; the progress bar carries the batch. Its footer puts `Render` (`Render
-  again` once a batch exists) flush left and `Export` flush right, with space between them.
-- Rendering is manual: `Render` starts the batch, synthesising every Script line in order,
-  each with its line's Voice, and writing one WAV per line. While it runs the footer's left
-  action is `Cancel`, which stops the running line and drops every queued line, and every
-  dismiss path is disabled. Once it settles, Escape or the header X closes the dialog.
-- `Export as` is one inline row: the label on the left and a WAV / MP3 choice on the right.
-  `Export` opens the system save dialog, suggesting the sanitised Project name plus the
-  chosen extension in the Project folder. The name's control and Windows-forbidden
-  characters (`<>:"/\|?*`) become `-`, the stem is capped at 80 characters, leading and
-  trailing dots and whitespace are trimmed, and an empty stem falls back to the Project id.
-  The path is the user's choice: a `.wav` or `.mp3` extension (any case) decides the format
-  and updates the visible choice, and any other or missing extension gets the chosen
-  extension appended without replacing earlier dots. No earlier file is replaced without
-  the save dialog's own confirmation.
-- The saved file joins the rendered lines in Script order with 250 ms of silence between
-  them; failed, skipped and cancelled lines are left out. WAV is mono 16-bit PCM at the
-  rendered lines' sample rate; MP3 is mono 96 kbps CBR at the lines' sample rate with
-  quality Best. Mixed sample rates are refused with the cause logged and no file written.
-- The save prompt and the encode run off the UI thread. While the save dialog is open or
-  the audio encodes, every dismiss path is blocked, both footer actions are disabled and
-  `Export` reads `Exporting…`. The dialog shows no outcome under `Export as`. Late
-  save-prompt and encode results after the Project closes or switches are ignored, and a
-  failed Export is written to the Log under the Synthesis source.
-- The dialog's height does not change as it goes: the progress bar is always drawn, even
-  before a Render starts at 0%. While the batch's Model loads, the bar runs its
-  indeterminate loading animation instead, then returns to the batch's percentage once
-  synthesis starts.
-- Closing the dialog keeps the batch: the header's Export action reopens the dialog for it,
-  and `Render again` starts a fresh batch.
-- Each rendered line is written to `<Project>/audio/NNNN.wav`, numbered from 1 and
-  zero-padded to four digits; the folder is created on the first Render, and a re-Render
-  overwrites each line's WAV. A line is skipped with `No Voice` or
-  `Voice not downloaded`; a batch where every line is skipped still settles and reports.
-- The batch is cleared and its jobs cancelled on returning to the Project Browser. It is
-  kept when navigating to Settings or Logs after the dialog closes, and it is never resumed
-  after a restart. Failures and write errors are written to the Log under the Synthesis
-  source.
-- Times are stored and displayed; Render and Export use each line's Voice but not its times.
+- **Render line** renders one Script line; **Render all** renders every Script line in order,
+  each with its line's Voice, writing one WAV per line to `<Project>/audio/NNNN.wav`
+  (numbered from 1, zero-padded to four digits). Render all always runs every line,
+  including lines that already have audio and previously skipped or failed lines; lines
+  without a usable Voice are skipped. A re-render overwrites each line's WAV as it
+  succeeds.
+- The header action reads **Re-render all** once every Script line has rendered audio,
+  otherwise **Render all**. Starting either writes every line again; both are disabled while
+  a render is active.
+- Only one render runs at a time. While Render all is active the header control becomes
+  **Cancel**; while Render line is active that row's Render line control becomes a busy
+  cancel control. All other render controls are disabled and a line in the active render is
+  not playable until it settles. Starting a render stops playback.
+- While any render is active the Script is locked: the Composer fields and submit are
+  disabled, row clicks do nothing, Delete stays visible but disabled in the row context
+  menu, and the Line dialog editor is read-only with Update line disabled. A render keeps
+  running when navigating to Settings or Logs; returning to the Project Browser, closing the
+  Project or switching Projects cancels it. Navigating away from the Editor stops line
+  playback.
+- Rendered state is disk-backed: a readable `audio/NNNN.wav` matching a line's current text
+  and Voice counts as rendered across Project reopen and app restart. Editing Start or End
+  keeps it; committing a text or Voice change removes that line's WAV and stops its playback.
+  Deleting a line removes its WAV and renumbers later WAVs down one slot so remaining lines
+  keep their audio; out-of-range WAVs are ignored and a new line never inherits a stale one.
+  Corrupt or unreadable WAVs count as not rendered.
+- A failed or cancelled render attempt preserves any existing WAV. A failure shows
+  `Last render failed: <cause>` in the row and `Rendered — last attempt failed: <cause>` (or
+  `Not rendered — last attempt failed: <cause>` when there was no audio) in the Line dialog;
+  the cause is session-only and clears on the next render attempt or edit. A cancellation
+  returns the line to its previous rendered state without error. Failures and write errors
+  are written to the Log under the Synthesis source.
+- The existing composer behaviours remain: typing and Enter adds a line at the bottom and
+  scrolls to it; committing collapses breaks and repeated spaces to one space; clicking a
+  row loads its four values into the Composer when idle; Start/End accept
+  `MM:SS.mmm`, `MM:SS` or plain seconds and display canonically; invalid times or blank text
+  are refused inline; the speaking-time advisory shows
+  `Needs about 2.8 s — the line has 2.0 s.`; Escape clears the draft; the Voice menu lists
+  only downloaded Voices; untimed legacy lines show `—`; Delete is immediate from the row
+  context menu with no confirmation or undo.
+
+## Export dialog
+
+- Export is the Editor Page header's primary action, enabled only when no render is active
+  and at least one line is rendered. It opens the export-only dialog titled `Export` and
+  starts no work.
+- Its details block uses labelled rows: `Project`, `Lines`, `Rendered` and `Not rendered`,
+  followed by a progress bar showing the rendered share and the `Export as` WAV / MP3 choice.
+- Its footer puts `Close` flush left and `Export` flush right. Export joins every currently
+  rendered line in Script order with 250 ms of silence between lines; unrendered lines are
+  left out. The save path and name rules, mixed-sample-rate refusal, background save prompt
+  and encode, and Log writes are unchanged. While the save prompt is open or encoding runs,
+  every dismiss path is blocked, both footer actions are disabled, and `Export` reads
+  `Exporting…`; the dialog shows no success outcome and late results after closing the
+  Project or switching Projects are ignored.
+
+## Line dialog
+
+- The **Expand** button opens the Line dialog titled `Line N of M`; it does not load the
+  Composer. The body scrolls inside the standard dialog width when needed.
+- The editor reuses the Composer's fields and rules: Sinhala text with the shared
+  `සිං`/`EN` Input mode toggle and transliteration, Start and End, Voice selector, same
+  validation, silent refusals and speaking-time advisory shown inline. Pressing Enter in the
+  fields or **Update line** validates, commits the change, saves under the Auto-save rule
+  and closes the dialog; Cancel or Escape discards. While a render is active the editor is
+  read-only and Update line is disabled, but details and settled audio playback remain
+  available. There is no render action inside the dialog.
+- The player reuses the Test voice player look — waveform, ghost Play/Pause, seek bar and
+  mono times. The row Play/Stop button and the dialog player share one per-line playback
+  state: opening the dialog while the line plays shows its current position, seeking updates
+  the row ring, and closing the dialog stops playback. A line with no audio, or one still
+  queued/rendering, has an inactive player. Playback errors show inline in the dialog player
+  when open, or in the Editor danger band when closed.
+- The details block lists labelled rows: `Line` (`3 of 12`), `Start`, `End`, `Duration`
+  (End − Start, `HH:MM:SS.mmm`), `Needs` (speaking-time estimate, e.g. `about 2.8 s`),
+  `Voice` (with `(not downloaded)` when missing), `Render` (`Not rendered`,
+  `Not rendered — No Voice`, `Not rendered — Voice not downloaded`, `Waiting`,
+  `Loading model…`, `Rendering…`, `Rendered`, or
+  `Rendered — last attempt failed: <cause>`), `Audio` (actual WAV duration as
+  `HH:MM:SS.mmm`, or `—`) and `File` (`audio/0003.wav`, or `—`).
 
 ## Saving
 
@@ -112,8 +137,10 @@ the next line pinned below it.
   those lines load with no times and no Voice and show `—` for each time in the meta line.
 - A malformed entry is skipped and its neighbours are kept. A `script` of another shape
   reads as empty.
+- Rendered audio lives beside the Project in `audio/NNNN.wav`; it is not recorded in
+  `project.json`.
 
 ## Out of scope (v1)
 
-Inline row editing, reordering or dragging lines, bulk actions, undo, jumping the playhead,
-and validating times against neighbouring lines.
+Dragging or reordering lines, bulk actions, undo, and validating times against neighbouring
+lines.

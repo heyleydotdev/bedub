@@ -48,6 +48,11 @@ The screen where a Project's Script is written: the list of **Script lines** wit
 for the next line pinned below it.
 _Avoid_: Text view, writer, transcript view, subtitle editor
 
+**Line dialog**:
+The modal opened by a Script line's Expand action: it edits that line's text, times and
+Voice, plays its rendered audio and lists its details.
+_Avoid_: Expand dialog, details dialog, drawer, inspector
+
 **Composer**:
 The Editor's single rounded box for writing the next Script line: the line's text at the top,
 with its Start, End and Voice below. It adds a line at the bottom, or updates the line it was
@@ -81,21 +86,42 @@ Running a Voice's Model over text to produce audio. Works offline once the Model
 _Avoid_: Inference, generation, run the model
 
 **Render**:
-Producing a Project's audio by synthesising every Script line in order, each with its line's
-Voice, and writing one WAV per line into the Project. A Render covers a whole Script; one
+Producing Script audio with each line's Voice: either a Render line or a Render all. One
 Synthesis or one Test voice Take is not a Render.
 _Avoid_: Export, batch synthesis, generate
 
+**Render line**:
+Producing one Script line's audio by synthesising its text with its Voice and writing that
+line's WAV into the Project.
+_Avoid_: Single render, single-line synthesis, preview
+
+**Render all**:
+Rendering every Script line in order, each with its line's Voice, including lines that
+already have rendered audio, and writing one WAV per line into the Project. Lines without a
+usable Voice are skipped.
+_Avoid_: Batch render, export, generate all
+
+**Re-render all**:
+Running Render all when every Script line already has rendered audio, replacing each line's
+WAV as it finishes. A failed or cancelled line keeps its previous WAV.
+_Avoid_: Retry, regenerate
+
+**Rendered**:
+A Script line has rendered audio: a readable WAV in the Project for its current text and
+Voice. Changing the line's text or Voice makes it not rendered; changing its times does
+not.
+_Avoid_: Done, complete, cached
+
 **Export dialog**:
-The modal the Editor's Export action opens: it names the Project and its Script, renders
-the Script when asked, and saves the rendered lines as one audio file. It holds the screen
-while a Render, a save prompt, or an encode runs.
+The modal the Editor's Export action opens: it names the Project, shows how many Script
+lines are rendered, and saves the rendered lines as one audio file. It holds the screen
+while a save prompt or an encode runs.
 _Avoid_: Render page, queue, progress screen
 
 **Export**:
-One audio file made from a settled Render: its rendered lines joined in Script order with a
-short silence between them, saved as WAV or MP3 wherever the user chooses. Lines that failed,
-were skipped or were cancelled are left out.
+One audio file made from the Project's rendered Script lines joined in Script order with a
+short silence between them, saved as WAV or MP3 wherever the user chooses. Lines that are
+not rendered are left out.
 _Avoid_: Mixdown, download, render
 
 **Test voice**:

@@ -12,7 +12,7 @@ use gpui_kit::{
         input::{InputEditsEvent, InputEvent, Textarea, TextareaState},
         label::Label,
         progress::ProgressCircle,
-        slider::{Slider, SliderEvent, SliderState, SliderValue},
+        slider::{SliderEvent, SliderState, SliderValue},
         ActiveTheme as _, Disableable as _, Icon,
     },
     prelude::*,
@@ -22,20 +22,15 @@ use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player};
 
 use crate::{
     app::{dialog_footer, BedubApp, BODY_WEIGHT, DIALOG_PADDING, SINHALA_FONT, STATUS_FONT},
+    player::{self, player_box, PlayerView},
     synthesis::{self, JobState},
     wav,
 };
 
-/// Bars in the player's waveform; enough shape for a sentence, little enough to render.
-const WAVEFORM_BARS: usize = 56;
 /// How often the player samples its own playhead.
 const PLAYER_TICK: Duration = Duration::from_millis(50);
 /// The status line's leading icon; the same size for progress and success.
 const STATUS_ICON_SIZE: f32 = 14.;
-/// A quiet waveform bar's height, in px.
-const WAVEFORM_BAR_MIN_HEIGHT: f32 = 3.;
-/// How much a full-peak sample adds to a waveform bar, in px.
-const WAVEFORM_BAR_GAIN: f32 = 25.;
 
 /// The Test voice dialog body.
 pub struct TestVoice {
@@ -286,7 +281,7 @@ impl TestVoice {
     ) {
         self.stop_playback(window, cx);
         self.audio_error = None;
-        match wav::analyse(bytes, WAVEFORM_BARS) {
+        match wav::analyse(bytes, player::WAVEFORM_BARS) {
             Some(analysis) => {
                 self.take = Some(Take {
                     path,
@@ -585,111 +580,29 @@ impl TestVoice {
         } else {
             Duration::ZERO
         };
-        let progress = if duration.is_zero() {
-            0.0
+        let peaks = if active {
+            take.map_or(&[][..], |take| take.peaks.as_slice())
         } else {
-            (position.as_secs_f32() / duration.as_secs_f32()).clamp(0.0, 1.0)
+            &[]
         };
-        let icon = if self.playing {
-            IconName::Pause
-        } else {
-            IconName::Play
+        let view = cx.entity();
+        let on_play = move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+            view.update(cx, |view, cx| view.toggle_play(cx));
         };
-        let label = if self.playing { "Pause" } else { "Play" };
-
-        let mut bars = div().flex().items_end().gap_0p5().h(px(28.)).w_full();
-        for index in 0..WAVEFORM_BARS {
-            let peak = if active {
-                take.and_then(|take| take.peaks.get(index))
-                    .copied()
-                    .unwrap_or(0.0)
-            } else {
-                0.0
-            };
-            let played = active && (index as f32 + 0.5) / WAVEFORM_BARS as f32 <= progress;
-            bars = bars.child(
-                div()
-                    .flex_1()
-                    .min_w(px(1.))
-                    .h(px(
-                        WAVEFORM_BAR_MIN_HEIGHT + peak.clamp(0.0, 1.0) * WAVEFORM_BAR_GAIN
-                    ))
-                    .rounded(px(1.))
-                    .bg(if played {
-                        cx.theme().foreground
-                    } else {
-                        cx.theme().foreground.opacity(0.2)
-                    }),
-            );
-        }
-
-        let row = div()
-            .flex()
-            .items_center()
-            .gap_3()
-            .w_full()
-            .child(
-                Button::new("test-voice-play")
-                    .ghost()
-                    .icon(icon)
-                    .tooltip(label)
-                    .accessibility_label(label)
-                    .disabled(!active)
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_play(cx))),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .flex_col()
-                    .gap_1()
-                    .child(bars)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div().flex_1().child(
-                                    Slider::new(&self.slider)
-                                        .disabled(!active)
-                                        .accessibility_label("Playback position"),
-                                ),
-                            )
-                            .child(
-                                Label::new(format!(
-                                    "{} / {}",
-                                    time_label(position),
-                                    time_label(duration)
-                                ))
-                                .text_sm()
-                                .font_family(STATUS_FONT)
-                                .text_color(cx.theme().muted_foreground),
-                            ),
-                    ),
-            );
-
-        let mut player = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .w_full()
-            .p_3()
-            .rounded(cx.theme().radius)
-            .bg(cx.theme().muted)
-            .border_1()
-            .border_color(cx.theme().border)
-            .when(!active, |this| this.opacity(0.5))
-            .child(row);
-        if let Some(error) = &self.audio_error {
-            player = player.child(
-                Label::new(error.clone())
-                    .text_sm()
-                    .text_color(cx.theme().danger),
-            );
-        }
-        player.into_any_element()
+        player_box(
+            "test-voice-play",
+            PlayerView {
+                active,
+                playing: self.playing,
+                position,
+                duration,
+                peaks,
+                slider: &self.slider,
+                error: self.audio_error.as_deref(),
+            },
+            on_play,
+            cx,
+        )
     }
 }
 
@@ -817,9 +730,4 @@ impl Render for TestVoiceActions {
                 .child(action),
         )
     }
-}
-
-fn time_label(duration: Duration) -> String {
-    let seconds = duration.as_secs();
-    format!("{}:{:02}", seconds / 60, seconds % 60)
 }

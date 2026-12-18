@@ -40,14 +40,17 @@ use gpui_kit::{prelude::*, *};
 use crate::{
     downloads::{Download, DownloadState, Downloads},
     export::{self, Format},
+    line_dialog,
     logging::{self, Entry as LogEntry, Level as LogLevel, Source as LogSource},
     models,
+    player::{self, LineAudio, LinePlayer},
     project::{app_data_dir, now_millis, untitled_name, visible_projects, Project, Sort, Store},
     script::{self, ScriptLine},
     settings,
     synthesis::{self, JobState, Synthesis},
     test_voice,
     time_input::{TimeEdited, TimeInput, TimeInputState},
+    wav,
 };
 
 /// Narrowest a Project card may get; the grid only adds a column once it fits.
@@ -85,9 +88,9 @@ const LOG_SOURCES: [LogSource; 4] = [
 /// The Settings page's section sidebar; the content column takes the rest.
 const SETTINGS_SIDEBAR_WIDTH: f32 = 240.;
 /// The Editor composer's Start and End fields.
-const TIME_COLUMN_WIDTH: f32 = 150.;
+pub(crate) const TIME_COLUMN_WIDTH: f32 = 150.;
 /// The Editor composer's Voice button.
-const VOICE_COLUMN_WIDTH: f32 = 160.;
+pub(crate) const VOICE_COLUMN_WIDTH: f32 = 160.;
 const DIALOG_WIDTH: f32 = 500.;
 /// The dialog surface's inner padding; the footer band bleeds by this much to reach its edges.
 pub(crate) const DIALOG_PADDING: f32 = 16.;
@@ -306,17 +309,28 @@ fn can_test_voice(state: JobState) -> bool {
     )
 }
 
-/// One Render's Script lines and the Synthesis jobs the worker owns for them.
+/// One active or last Render run and the Synthesis jobs the worker owns for it.
 struct RenderBatch {
     /// The Project the WAVs are written into.
     project_id: String,
-    /// Every Script line in order, whether it has a job or was skipped.
+    kind: RenderKind,
+    /// Every Script line this run covers, whether it has a job or was skipped.
     lines: Vec<RenderedLine>,
     /// The job ids still queued or running; empty once the batch has settled.
     jobs: Vec<u64>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RenderKind {
+    All,
+    Line(usize),
+}
+
 impl RenderBatch {
+    fn active(&self) -> bool {
+        !self.jobs.is_empty()
+    }
+
     /// Settles the line rendered by `job` to `state` and drops the job from the batch.
     fn settle(&mut self, job: u64, state: RenderedState) {
         self.jobs.retain(|pending| *pending != job);
@@ -324,9 +338,18 @@ impl RenderBatch {
             line.state = state;
         }
     }
+
+    fn settled_count(&self) -> usize {
+        self.lines
+            .iter()
+            .filter(|line| line.state != RenderedState::Queued)
+            .count()
+    }
 }
 
 struct RenderedLine {
+    /// The Script position this line belongs to.
+    index: usize,
     /// The job rendering this line; `None` for a skipped line.
     job: Option<u64>,
     /// The catalogue index of the Model that speaks it.
@@ -341,6 +364,23 @@ enum RenderedState {
     Failed(String),
     Skipped(&'static str),
     Cancelled,
+}
+
+/// The Line dialog's read-only facts, rebuilt from the app on every frame.
+#[derive(Clone, Debug)]
+pub(crate) struct LineDialogSnapshot {
+    pub audio: Option<LineAudio>,
+    pub pending: bool,
+    pub read_only: bool,
+    pub line: String,
+    pub start: String,
+    pub end: String,
+    pub duration: String,
+    pub needs: String,
+    pub voice: String,
+    pub render: String,
+    pub audio_duration: String,
+    pub file: String,
 }
 
 /// The Export dialog's format choice, its open Save As prompt and the last result.
@@ -366,44 +406,6 @@ impl RenderExport {
     fn busy(&self) -> bool {
         self.asking || self.running
     }
-}
-
-/// What a batch's lines settled as.
-struct RenderedCounts {
-    total: usize,
-    done: usize,
-    skipped: usize,
-    failed: usize,
-}
-
-fn rendered_counts(render: &RenderBatch) -> RenderedCounts {
-    let count = |matching: fn(&RenderedState) -> bool| {
-        render
-            .lines
-            .iter()
-            .filter(|line| matching(&line.state))
-            .count()
-    };
-    RenderedCounts {
-        total: render.lines.len(),
-        done: count(|state| matches!(state, RenderedState::Done)),
-        skipped: count(|state| matches!(state, RenderedState::Skipped(_))),
-        failed: count(|state| matches!(state, RenderedState::Failed(_))),
-    }
-}
-
-/// The Render's settled share, as the progress bar's percentage.
-fn render_progress(render: &RenderBatch) -> f32 {
-    let total = render.lines.len();
-    if total == 0 {
-        return 0.;
-    }
-    let queued = render
-        .lines
-        .iter()
-        .filter(|line| line.state == RenderedState::Queued)
-        .count();
-    (total - queued) as f32 / total as f32 * 100.
 }
 
 /// `Export as` on the left and its format choice on the right.
@@ -457,6 +459,21 @@ fn line_target(line: &ScriptLine, downloaded: &[&str]) -> Result<usize, &'static
     {
         Some(model) if downloaded.contains(&voice) => Ok(model),
         _ => Err("Voice not downloaded"),
+    }
+}
+
+fn any_renderable_line(lines: &[ScriptLine], downloaded: &[&str]) -> bool {
+    lines
+        .iter()
+        .any(|line| line_target(line, downloaded).is_ok())
+}
+
+/// A Voice's label: its name, `(not downloaded)` when missing, or `None`.
+pub(crate) fn voice_label(voice: Option<&str>, downloaded: &[&str]) -> String {
+    match voice {
+        Some(name) if !downloaded.contains(&name) => format!("{name} (not downloaded)"),
+        Some(name) => name.to_owned(),
+        None => "None".to_owned(),
     }
 }
 
@@ -814,10 +831,18 @@ pub struct BedubApp {
     /// The engine that owns the ONNX session; it lives as long as the app.
     synthesis: Synthesis,
     synthesis_ticking: bool,
-    /// The open Editor's Render batch, from its first Render until the Project closes.
+    /// The open Editor's active or last Render run.
     render: Option<RenderBatch>,
     /// The Export dialog's format choice and last result.
     render_export: RenderExport,
+    /// The current Script's readable line audio, aligned with its lines.
+    rendered_lines: Vec<Option<LineAudio>>,
+    /// The last render attempt's failure cause per line, session-only.
+    last_render_failures: Vec<Option<String>>,
+    /// The app's shared line playback engine.
+    line_player: Entity<LinePlayer>,
+    /// The open Line dialog and the line it edits.
+    line_dialog: Option<Entity<line_dialog::LineDialog>>,
     /// The open Test voice dialog and the Model it tests; one at a time.
     test_voice: Option<(usize, Entity<test_voice::TestVoice>)>,
     /// Where Test voice writes WAVs; app data in the app, a temp folder in tests.
@@ -836,6 +861,7 @@ pub struct BedubApp {
     error: Option<String>,
     _search_sub: Subscription,
     _composer_subs: Vec<Subscription>,
+    _line_player_sub: Subscription,
     _logs_search_sub: Subscription,
     _logs_source_picker_sub: Subscription,
 }
@@ -943,6 +969,9 @@ impl BedubApp {
             },
         );
 
+        let line_player = cx.new(|_| LinePlayer::new());
+        let line_player_sub = cx.observe(&line_player, |_, _, cx| cx.notify());
+
         let this = cx.entity().downgrade();
         let window_close = this.clone();
         window.on_window_should_close(cx, move |_, cx| {
@@ -1005,6 +1034,10 @@ impl BedubApp {
             synthesis_ticking: false,
             render: None,
             render_export: RenderExport::default(),
+            rendered_lines: Vec::new(),
+            last_render_failures: Vec::new(),
+            line_player,
+            line_dialog: None,
             test_voice: None,
             synthesis_dir: app_data_dir().join("synthesis"),
             open_test_voice: logging::open_file,
@@ -1023,6 +1056,7 @@ impl BedubApp {
             error: None,
             _search_sub: search_sub,
             _composer_subs: composer_subs,
+            _line_player_sub: line_player_sub,
             _logs_search_sub: logs_search_sub,
             _logs_source_picker_sub: logs_source_picker_sub,
         }
@@ -1196,13 +1230,14 @@ impl BedubApp {
 
     /// Loads a Project into the Editor and shows it, without touching its modified time.
     fn show_editor(&mut self, project: &Project, window: &mut Window, cx: &mut Context<Self>) {
-        // A batch belongs to one Project; jumping to another must not export the wrong audio.
-        if self
-            .render
-            .as_ref()
-            .is_some_and(|render| render.project_id != project.id)
-        {
+        // A batch and its rendered state belong to one Project; jumping to another must
+        // not expose the wrong audio.
+        let same_project = self.open.as_ref().is_some_and(|open| open.id == project.id);
+        if !same_project {
             self.clear_render();
+            self.stop_line_playback(cx);
+            self.rendered_lines = self.load_rendered_lines(project);
+            self.last_render_failures = vec![None; project.script.len()];
         }
         self.open = Some(project.clone());
         self.reset_composer(window, cx);
@@ -1210,6 +1245,74 @@ impl BedubApp {
         self.settings_open = false;
         self.close_logs();
         self.error = None;
+    }
+
+    /// Reads every Script line's readable WAV into the rendered cache.
+    fn load_rendered_lines(&self, project: &Project) -> Vec<Option<LineAudio>> {
+        (0..project.script.len())
+            .map(|index| {
+                let bytes = self.store.read_line_audio(&project.id, index)?;
+                let analysis = wav::analyse(&bytes, player::WAVEFORM_BARS)?;
+                let path = self.store.line_audio_path(&project.id, index).ok()?;
+                Some(LineAudio {
+                    path,
+                    duration: analysis.duration,
+                    peaks: analysis.peaks,
+                })
+            })
+            .collect()
+    }
+
+    fn rendered_count(&self) -> usize {
+        self.rendered_lines
+            .iter()
+            .filter(|line| line.is_some())
+            .count()
+    }
+
+    fn stop_line_playback(&mut self, cx: &mut Context<Self>) {
+        self.line_player.update(cx, |player, cx| player.stop(cx));
+    }
+
+    fn stop_playback_if_line(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.line_player.read(cx).active_line() == Some(index) {
+            self.line_player.update(cx, |player, cx| player.stop(cx));
+        }
+    }
+
+    fn set_rendered_line(&mut self, index: usize, audio: Option<LineAudio>) {
+        if self.rendered_lines.len() <= index {
+            self.rendered_lines.resize_with(index + 1, || None);
+        }
+        self.rendered_lines[index] = audio;
+    }
+
+    fn set_line_failure(&mut self, index: usize, failure: Option<String>) {
+        if self.last_render_failures.len() <= index {
+            self.last_render_failures.resize(index + 1, None);
+        }
+        self.last_render_failures[index] = failure;
+    }
+
+    fn remove_line_audio(&mut self, index: usize, cx: &mut Context<Self>) -> Result<(), String> {
+        let Some(project_id) = self.open.as_ref().map(|project| project.id.clone()) else {
+            return Err("The Project is no longer open.".to_owned());
+        };
+        self.store.remove_line_audio(&project_id, index)?;
+        self.stop_playback_if_line(index, cx);
+        Ok(())
+    }
+
+    /// Drops a line's WAV, playback, rendered state and last failure after an edit.
+    fn invalidate_line_audio(
+        &mut self,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.remove_line_audio(index, cx)?;
+        self.set_rendered_line(index, None);
+        self.set_line_failure(index, None);
+        Ok(())
     }
 
     /// The screen the app is showing, in the shape history records.
@@ -1242,6 +1345,14 @@ impl BedubApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let leaving_editor = self.open.is_some()
+            && !self.settings_open
+            && !self.logs_open
+            && !matches!(location, Location::Editor(id)
+                if self.open.as_ref().is_some_and(|project| &project.id == id));
+        if leaving_editor {
+            self.stop_line_playback(cx);
+        }
         if !matches!(location, Location::Logs) {
             self.close_logs();
         }
@@ -1249,6 +1360,9 @@ impl BedubApp {
             Location::Browser => {
                 self.open = None;
                 self.clear_render();
+                self.stop_line_playback(cx);
+                self.rendered_lines.clear();
+                self.last_render_failures.clear();
                 self.settings_open = false;
                 self.error = None;
                 // The Browser shows no text field, so no hidden field may keep focus and Edit's target.
@@ -1725,6 +1839,7 @@ impl BedubApp {
                         }
                     };
                     this.sync_test_voice(cx);
+                    this.notify_line_dialog(cx);
                     if !running {
                         this.synthesis_ticking = false;
                     }
@@ -1787,25 +1902,28 @@ impl BedubApp {
         }
     }
 
-    /// Submits every Script line that has a downloaded Voice, one job per line.
-    fn start_render(&mut self, cx: &mut Context<Self>) {
+    /// Submits every Script line in order; lines without a usable Voice are skipped.
+    fn start_render_all(&mut self, cx: &mut Context<Self>) {
         if self.render_active() {
             return;
         }
         let Some(project) = self.open.clone() else {
             return;
         };
-        if project.script.is_empty() {
+        let downloaded = self.downloaded_voice_names();
+        if project.script.is_empty() || !any_renderable_line(&project.script, &downloaded) {
             return;
         }
-        let downloaded = self.downloaded_voice_names();
+        self.stop_line_playback(cx);
         self.render_export.reset();
+        self.last_render_failures = vec![None; project.script.len()];
         let mut render = RenderBatch {
             project_id: project.id.clone(),
+            kind: RenderKind::All,
             lines: Vec::with_capacity(project.script.len()),
             jobs: Vec::new(),
         };
-        for line in &project.script {
+        for (index, line) in project.script.iter().enumerate() {
             let (job, model, state) = match line_target(line, &downloaded) {
                 Ok(model) => {
                     let job = self.synthesis.submit(model, line.text.clone());
@@ -1814,20 +1932,99 @@ impl BedubApp {
                 }
                 Err(reason) => (None, None, RenderedState::Skipped(reason)),
             };
-            render.lines.push(RenderedLine { job, model, state });
+            render.lines.push(RenderedLine {
+                index,
+                job,
+                model,
+                state,
+            });
         }
         self.render = Some(render);
         self.pump_synthesis(cx);
         cx.notify();
     }
 
-    fn render_active(&self) -> bool {
-        self.render
-            .as_ref()
-            .is_some_and(|render| !render.jobs.is_empty())
+    /// Submits one Script line for rendering.
+    fn start_render_line(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.render_active() {
+            return;
+        }
+        let Some(project) = self.open.clone() else {
+            return;
+        };
+        let Some(line) = project.script.get(index).cloned() else {
+            return;
+        };
+        let downloaded = self.downloaded_voice_names();
+        let Ok(model) = line_target(&line, &downloaded) else {
+            return;
+        };
+        self.stop_line_playback(cx);
+        self.render_export.reset();
+        self.set_line_failure(index, None);
+        let job = self.synthesis.submit(model, line.text.clone());
+        self.render = Some(RenderBatch {
+            project_id: project.id,
+            kind: RenderKind::Line(index),
+            lines: vec![RenderedLine {
+                index,
+                job: Some(job),
+                model: Some(model),
+                state: RenderedState::Queued,
+            }],
+            jobs: vec![job],
+        });
+        self.pump_synthesis(cx);
+        cx.notify();
     }
 
-    /// Stops the batch: queued jobs never run and the running line reports Cancelled.
+    pub(crate) fn render_active(&self) -> bool {
+        self.render.as_ref().is_some_and(RenderBatch::active)
+    }
+
+    /// The stage of a line waiting inside an active render, when it has a job.
+    fn line_pending_status(&self, index: usize) -> Option<&'static str> {
+        let render = self.render.as_ref().filter(|render| render.active())?;
+        let line = render
+            .lines
+            .iter()
+            .find(|line| line.index == index && line.state == RenderedState::Queued)?;
+        let job = line.job?;
+        Some(match self.synthesis.job_state(job) {
+            JobState::Loading => "Loading model\u{2026}",
+            JobState::Running | JobState::Cancelling => "Rendering\u{2026}",
+            _ => "Waiting",
+        })
+    }
+
+    fn line_pending(&self, index: usize) -> bool {
+        self.line_pending_status(index).is_some()
+    }
+
+    /// The Render fact shown in the Line dialog for one Script line.
+    fn line_render_status(&self, index: usize, line: &ScriptLine, downloaded: &[&str]) -> String {
+        if let Some(stage) = self.line_pending_status(index) {
+            return stage.to_owned();
+        }
+        let rendered = self.rendered_lines.get(index).is_some_and(Option::is_some);
+        if let Some(cause) = self
+            .last_render_failures
+            .get(index)
+            .and_then(Option::as_ref)
+        {
+            let prefix = if rendered { "Rendered" } else { "Not rendered" };
+            return format!("{prefix} \u{2014} last attempt failed: {cause}");
+        }
+        if rendered {
+            return "Rendered".to_owned();
+        }
+        match line_target(line, downloaded) {
+            Err(reason) => format!("Not rendered \u{2014} {reason}"),
+            Ok(_) => "Not rendered".to_owned(),
+        }
+    }
+
+    /// Stops the batch: queued jobs never run and their lines settle as Cancelled.
     fn cancel_render(&mut self, cx: &mut Context<Self>) {
         let Some(render) = self.render.as_mut() else {
             return;
@@ -1840,6 +2037,7 @@ impl BedubApp {
         for job in jobs {
             render.settle(job, RenderedState::Cancelled);
         }
+        self.notify_line_dialog(cx);
         cx.notify();
     }
 
@@ -1848,6 +2046,12 @@ impl BedubApp {
         self.render_export.reset();
         if let Some(render) = self.render.take() {
             self.synthesis.cancel_ids(&render.jobs);
+        }
+    }
+
+    fn notify_line_dialog(&self, cx: &mut Context<Self>) {
+        if let Some(dialog) = self.line_dialog.clone() {
+            dialog.update(cx, |_, cx| cx.notify());
         }
     }
 
@@ -1873,64 +2077,91 @@ impl BedubApp {
 
     /// Writes a finished Render line's audio, or records why it failed.
     fn finish_render(&mut self, finished: synthesis::Finished, cx: &mut Context<Self>) {
-        let Some(render) = self.render.as_ref() else {
-            return;
-        };
-        let Some(index) = render
-            .lines
-            .iter()
-            .position(|line| line.job == Some(finished.id))
-        else {
-            return;
-        };
-        let model = render.lines[index].model;
-        if !render.jobs.contains(&finished.id) {
+        let Some((index, model, project_id)) = self.render.as_ref().and_then(|render| {
+            if !render.jobs.contains(&finished.id) {
+                return None;
+            }
+            let line = render
+                .lines
+                .iter()
+                .find(|line| line.job == Some(finished.id))?;
+            Some((line.index, line.model, render.project_id.clone()))
+        }) else {
             // Cancel or a Model release settled this line already; a late result changes nothing.
             cx.notify();
             return;
-        }
+        };
+        let mut failure = None;
         let state = match finished.outcome {
-            synthesis::Outcome::Audio(bytes) => {
-                match self
-                    .store
-                    .write_line_audio(&render.project_id, index, &bytes)
-                {
-                    Ok(()) => RenderedState::Done,
+            synthesis::Outcome::Audio(bytes) => match wav::analyse(&bytes, player::WAVEFORM_BARS) {
+                None => {
+                    let cause = "The generated audio could not be read.".to_owned();
+                    log_render_failure(model, &cause);
+                    failure = Some(cause.clone());
+                    RenderedState::Failed(cause)
+                }
+                Some(analysis) => match self.store.write_line_audio(&project_id, index, &bytes) {
+                    Ok(()) => match self.store.line_audio_path(&project_id, index) {
+                        Ok(path) => {
+                            self.set_rendered_line(
+                                index,
+                                Some(LineAudio {
+                                    path,
+                                    duration: analysis.duration,
+                                    peaks: analysis.peaks,
+                                }),
+                            );
+                            RenderedState::Done
+                        }
+                        Err(cause) => {
+                            log_render_failure(model, &cause);
+                            failure = Some(cause.clone());
+                            RenderedState::Failed(cause)
+                        }
+                    },
                     Err(cause) => {
                         log_render_failure(model, &cause);
+                        failure = Some(cause.clone());
                         RenderedState::Failed(cause)
                     }
-                }
-            }
+                },
+            },
             synthesis::Outcome::Failed(cause) => {
                 log_render_failure(model, &cause);
+                failure = Some(cause.clone());
                 RenderedState::Failed(cause)
             }
             synthesis::Outcome::Cancelled => RenderedState::Cancelled,
         };
+        self.set_line_failure(index, failure);
         if let Some(render) = self.render.as_mut() {
             render.settle(finished.id, state);
         }
+        self.notify_line_dialog(cx);
         cx.notify();
     }
 
     /// Settles Render lines whose Model is being released, so the batch cannot hang.
     fn drop_render_model(&mut self, model: usize, cx: &mut Context<Self>) {
-        let Some(render) = self.render.as_mut() else {
-            return;
-        };
-        let jobs: Vec<u64> = render
-            .lines
-            .iter()
-            .filter(|line| line.model == Some(model) && line.state == RenderedState::Queued)
-            .filter_map(|line| line.job)
-            .collect();
-        for job in jobs {
-            render.settle(
-                job,
-                RenderedState::Failed("The Model was removed.".to_owned()),
-            );
+        const CAUSE: &str = "The Model was removed.";
+        let mut failed = Vec::new();
+        if let Some(render) = self.render.as_mut() {
+            let jobs: Vec<(u64, usize)> = render
+                .lines
+                .iter()
+                .filter(|line| line.model == Some(model) && line.state == RenderedState::Queued)
+                .filter_map(|line| line.job.map(|job| (job, line.index)))
+                .collect();
+            for (job, index) in jobs {
+                render.settle(job, RenderedState::Failed(CAUSE.to_owned()));
+                failed.push(index);
+            }
         }
+        for index in failed {
+            log_render_failure(Some(model), CAUSE);
+            self.set_line_failure(index, Some(CAUSE.to_owned()));
+        }
+        self.notify_line_dialog(cx);
         cx.notify();
     }
 
@@ -2046,7 +2277,7 @@ impl BedubApp {
     }
 
     /// The Voices that can speak now: only a downloaded Model's Voice.
-    fn downloaded_voice_names(&self) -> Vec<&'static str> {
+    pub(crate) fn downloaded_voice_names(&self) -> Vec<&'static str> {
         models::CATALOGUE
             .iter()
             .enumerate()
@@ -2097,6 +2328,9 @@ impl BedubApp {
 
     /// Loads a Script line into the composer so Enter updates it in place.
     fn edit_line(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.render_active() {
+            return;
+        }
         let Some(line) = self
             .open
             .as_ref()
@@ -2125,7 +2359,7 @@ impl BedubApp {
 
     /// Adds the form's line to the bottom, or updates the line it was loaded from.
     fn submit_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.open.is_none() {
+        if self.open.is_none() || self.render_active() {
             return;
         }
         let start = self.composer.start.read(cx).ms();
@@ -2139,16 +2373,49 @@ impl BedubApp {
                 return;
             }
         };
-        let editing = self.composer.editing;
+        let Some(project) = self.open.as_ref() else {
+            return;
+        };
+        let editing = self
+            .composer
+            .editing
+            .filter(|&index| index < project.script.len());
+        let new_index = editing.unwrap_or(project.script.len());
+        let audio_changed = match editing {
+            Some(index) => {
+                let old = &project.script[index];
+                old.text != line.text || old.voice != line.voice
+            }
+            // A new line never inherits a stale out-of-range WAV.
+            None => true,
+        };
+        if audio_changed {
+            let result = match editing {
+                Some(index) => self.invalidate_line_audio(index, cx),
+                None => self.remove_line_audio(new_index, cx),
+            };
+            if let Err(cause) = result {
+                self.composer.error = Some(cause);
+                cx.notify();
+                return;
+            }
+        }
         let Some(project) = self.open.as_mut() else {
             return;
         };
         match editing {
-            Some(index) if index < project.script.len() => project.script[index] = line,
-            _ => {
+            Some(index) => project.script[index] = line,
+            None => {
                 project.script.push(line);
                 // Only a new line moves the list; an update keeps the reader's place.
                 self.editor_scroll.scroll_to_bottom();
+            }
+        }
+        match editing {
+            Some(index) => self.set_line_failure(index, None),
+            None => {
+                self.rendered_lines.push(None);
+                self.last_render_failures.push(None);
             }
         }
         self.save_after_change();
@@ -2158,15 +2425,38 @@ impl BedubApp {
     }
 
     fn delete_line(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        {
-            let Some(project) = self.open.as_mut() else {
-                return;
-            };
-            if index >= project.script.len() {
-                return;
-            }
-            project.script.remove(index);
+        if self.render_active() {
+            return;
         }
+        let Some(project) = self.open.as_ref() else {
+            return;
+        };
+        if index >= project.script.len() {
+            return;
+        }
+        let project_id = project.id.clone();
+        let old_len = project.script.len();
+        if let Err(cause) = self
+            .store
+            .shift_line_audio_after_delete(&project_id, index, old_len)
+        {
+            LogEntry::new(LogLevel::Error, LogSource::Synthesis, cause.clone()).write();
+            self.error = Some(cause);
+            cx.notify();
+            return;
+        }
+        self.stop_line_playback(cx);
+        let Some(project) = self.open.as_mut() else {
+            return;
+        };
+        project.script.remove(index);
+        if index < self.rendered_lines.len() {
+            self.rendered_lines.remove(index);
+        }
+        if index < self.last_render_failures.len() {
+            self.last_render_failures.remove(index);
+        }
+        self.render_export.reset();
         self.save_after_change();
         match self.composer.editing {
             Some(editing) if editing == index => {
@@ -3492,26 +3782,187 @@ impl BedubApp {
         queue.into_any_element()
     }
 
-    /// The Editor Page header's main action; it opens the Export dialog.
-    fn export_button(&self, cx: &mut Context<Self>) -> AnyElement {
-        let empty = self
+    fn open_line_dialog(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.line_dialog.is_some() {
+            return;
+        }
+        let Some(project) = self.open.as_ref() else {
+            return;
+        };
+        let Some(line) = project.script.get(index).cloned() else {
+            return;
+        };
+        let total = project.script.len();
+        let app = cx.entity().downgrade();
+        let player = self.line_player.clone();
+        let view = cx.new(|cx| line_dialog::LineDialog::new(app, player, index, &line, window, cx));
+        let actions = cx.new(|cx| line_dialog::LineDialogActions::new(view.clone(), cx));
+        let focus = view.read(cx).focus_handle(cx);
+        self.line_dialog = Some(view.clone());
+        let close_view = view.clone();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let close_view = close_view.clone();
+            dialog
+                .title(format!("Line {} of {}", index + 1, total))
+                .bg(cx.theme().popover)
+                .width(px(DIALOG_WIDTH))
+                .overlay_closable(true)
+                .on_cancel(move |_, _, cx| {
+                    close_view.update(cx, |view, cx| view.dismiss(cx));
+                    true
+                })
+                .child(view.clone())
+                .footer(actions.clone())
+        });
+        window.defer(cx, move |window, cx| window.focus(&focus, cx));
+    }
+
+    pub(crate) fn clear_line_dialog(&mut self) {
+        self.line_dialog = None;
+    }
+
+    /// Commits an edit made in the Line dialog, invalidating audio only when text or Voice changed.
+    pub(crate) fn update_line_from_dialog(
+        &mut self,
+        index: usize,
+        line: ScriptLine,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if self.render_active() {
+            return Err("Wait for the render to finish before editing.".to_owned());
+        }
+        let Some(project) = self.open.as_ref() else {
+            return Err("The Project is no longer open.".to_owned());
+        };
+        let Some(old) = project.script.get(index) else {
+            return Err("The Script line is no longer there.".to_owned());
+        };
+        let audio_changed = old.text != line.text || old.voice != line.voice;
+        if audio_changed {
+            self.invalidate_line_audio(index, cx)?;
+        } else {
+            self.set_line_failure(index, None);
+        }
+        let Some(project) = self.open.as_mut() else {
+            return Err("The Project is no longer open.".to_owned());
+        };
+        project.script[index] = line;
+        self.save_after_change();
+        Ok(())
+    }
+
+    /// The Line dialog's details and current audio, or `None` when the line is gone.
+    pub(crate) fn line_dialog_snapshot(&self, index: usize) -> Option<LineDialogSnapshot> {
+        let project = self.open.as_ref()?;
+        let line = project.script.get(index)?;
+        let total = project.script.len();
+        let downloaded = self.downloaded_voice_names();
+        let audio = self.rendered_lines.get(index).and_then(Clone::clone);
+        let start = line
+            .start_ms
+            .map(script::format_time)
+            .unwrap_or_else(|| "\u{2014}".to_owned());
+        let end = line
+            .end_ms
+            .map(script::format_time)
+            .unwrap_or_else(|| "\u{2014}".to_owned());
+        let duration = match (line.start_ms, line.end_ms) {
+            (Some(start), Some(end)) if end >= start => script::format_time(end - start),
+            _ => "\u{2014}".to_owned(),
+        };
+        let needs = format!(
+            "about {:.1} s",
+            script::estimate_ms(&line.text) as f64 / 1_000.0
+        );
+        let voice = voice_label(line.voice.as_deref(), &downloaded);
+        let render = self.line_render_status(index, line, &downloaded);
+        let audio_duration = audio
+            .as_ref()
+            .map(|audio| script::format_time(audio.duration.as_millis() as u64))
+            .unwrap_or_else(|| "\u{2014}".to_owned());
+        let file = audio
+            .as_ref()
+            .map(|_| Store::line_audio_label(index))
+            .unwrap_or_else(|| "\u{2014}".to_owned());
+        Some(LineDialogSnapshot {
+            audio,
+            pending: self.line_pending(index),
+            read_only: self.render_active(),
+            line: format!("{} of {}", index + 1, total),
+            start,
+            end,
+            duration,
+            needs,
+            voice,
+            render,
+            audio_duration,
+            file,
+        })
+    }
+
+    /// The Editor Page header's Render all / Re-render all or Cancel action.
+    fn render_all_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.render_active() {
+            return Button::new("render-cancel")
+                .label("Cancel")
+                .tooltip("Cancel the render")
+                .accessibility_label("Cancel the render")
+                .on_click(cx.listener(|this, _, _, cx| this.cancel_render(cx)))
+                .into_any_element();
+        }
+        let total = self.open.as_ref().map_or(0, |project| project.script.len());
+        let rendered = self.rendered_count();
+        let all_rendered = total > 0 && rendered == total;
+        let label = if all_rendered {
+            "Re-render all"
+        } else {
+            "Render all"
+        };
+        let downloaded = self.downloaded_voice_names();
+        let any_renderable = self
             .open
             .as_ref()
-            .is_none_or(|project| project.script.is_empty());
-        Button::new("render")
+            .is_some_and(|project| any_renderable_line(&project.script, &downloaded));
+        let tooltip = if total == 0 {
+            "Add a line to render"
+        } else if !any_renderable {
+            "No lines have a usable Voice"
+        } else if all_rendered {
+            "Render every line again"
+        } else {
+            "Render every line"
+        };
+        Button::new("render-all")
+            .label(label)
+            .tooltip(tooltip)
+            .accessibility_label(label)
+            .disabled(total == 0 || !any_renderable)
+            .on_click(cx.listener(|this, _, _, cx| this.start_render_all(cx)))
+            .into_any_element()
+    }
+
+    /// The Editor Page header's main action; it opens the Export dialog.
+    fn export_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        let ready = self
+            .open
+            .as_ref()
+            .is_some_and(|project| !project.script.is_empty())
+            && self.rendered_count() > 0
+            && !self.render_active();
+        Button::new("export-open")
             .primary()
             .icon(IconName::Download)
             .label("Export")
-            .disabled(empty)
-            .tooltip("Render and export the Project's audio")
+            .disabled(!ready)
+            .tooltip("Export rendered audio")
             .accessibility_label("Export")
             .on_click(cx.listener(|this, _, window, cx| this.open_export_dialog(window, cx)))
             .into_any_element()
     }
 
-    /// Opens the Export dialog for the open Project. Nothing renders until asked.
+    /// Opens the export-only Export dialog for the open Project.
     fn open_export_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.open.is_none() {
+        if self.open.is_none() || self.render_active() || self.rendered_count() == 0 {
             return;
         }
         let app = cx.entity().downgrade();
@@ -3526,33 +3977,19 @@ impl BedubApp {
                 .as_ref()
                 .map(|project| project.name.clone())
                 .unwrap_or_default();
-            let counts = match state.render.as_ref() {
-                Some(render) => rendered_counts(render),
-                None => RenderedCounts {
-                    total: state
-                        .open
-                        .as_ref()
-                        .map_or(0, |project| project.script.len()),
-                    done: 0,
-                    skipped: 0,
-                    failed: 0,
-                },
-            };
-            let done = counts.done;
-            let rendering = state.render_active();
-            let loading = rendering
-                && state
-                    .synthesis
-                    .snapshots()
-                    .iter()
-                    .any(|snapshot| snapshot.state == JobState::Loading);
-            let busy = state.render_export.busy();
-            let has_batch = state.render.is_some();
-            let settled = state
-                .render
+            let total = state
+                .open
                 .as_ref()
-                .is_some_and(|render| render.jobs.is_empty());
-            let can_export = settled && done > 0 && !busy;
+                .map_or(0, |project| project.script.len());
+            let rendered = state.rendered_count();
+            let not_rendered = total.saturating_sub(rendered);
+            let busy = state.render_export.busy();
+            let can_export = rendered > 0 && !busy;
+            let progress = if total == 0 {
+                0.
+            } else {
+                rendered as f32 / total as f32 * 100.
+            };
 
             let body = div()
                 .flex()
@@ -3566,44 +4003,23 @@ impl BedubApp {
                         .gap_2()
                         .w_full()
                         .child(info_row("Project", &project_name, cx))
-                        .child(info_row("Lines", &counts.total.to_string(), cx))
-                        .child(info_row("Rendered", &counts.done.to_string(), cx))
-                        .child(info_row("Skipped", &counts.skipped.to_string(), cx))
-                        .child(info_row("Failed", &counts.failed.to_string(), cx)),
+                        .child(info_row("Lines", &total.to_string(), cx))
+                        .child(info_row("Rendered", &rendered.to_string(), cx))
+                        .child(info_row("Not rendered", &not_rendered.to_string(), cx)),
                 )
                 .child(
                     Progress::new(ElementId::Name("render-progress".into()))
-                        .loading(loading)
-                        .accessibility_label(if loading {
-                            "Loading the model"
-                        } else {
-                            "Render progress"
-                        })
-                        .value(state.render.as_ref().map_or(0., render_progress)),
+                        .accessibility_label("Rendered progress")
+                        .value(progress),
                 )
                 .child(export_section(&owner, &state.render_export, cx));
 
-            let left = if rendering {
-                let app = owner.clone();
-                Button::new("render-cancel")
-                    .label("Cancel")
-                    .tooltip("Cancel the render")
-                    .accessibility_label("Cancel the render")
-                    .on_click(move |_, _, cx| {
-                        app.update(cx, |app, cx| app.cancel_render(cx));
-                    })
-                    .into_any_element()
-            } else {
-                let app = owner.clone();
-                Button::new("render-again")
-                    .label(if has_batch { "Render again" } else { "Render" })
-                    .disabled(busy)
-                    .on_click(move |_, _, cx| {
-                        app.update(cx, |app, cx| app.start_render(cx));
-                    })
-                    .into_any_element()
-            };
-            let right = {
+            let close = Button::new("render-close")
+                .label("Close")
+                .disabled(busy)
+                .on_click(|_, window, cx| window.close_dialog(cx))
+                .into_any_element();
+            let export = {
                 let app = owner.clone();
                 Button::new("render-export")
                     .primary()
@@ -3624,25 +4040,24 @@ impl BedubApp {
                     let Some(owner) = cancel_app.upgrade() else {
                         return true;
                     };
-                    let state = owner.read(cx);
-                    !(state.render_active() || state.render_export.busy())
+                    !owner.read(cx).render_export.busy()
                 })
                 .child(body)
                 .footer(
                     dialog_footer(cx)
                         .mb(px(-DIALOG_PADDING))
                         .justify_between()
-                        .child(left)
-                        .child(right),
+                        .child(close)
+                        .child(export),
                 )
         });
     }
 
-    /// Whether the open Render batch is still for `project_id`.
-    fn owns_render(&self, project_id: &str) -> bool {
-        self.render
+    /// Whether the open Project is still `project_id`.
+    fn owns_project(&self, project_id: &str) -> bool {
+        self.open
             .as_ref()
-            .is_some_and(|render| render.project_id == project_id)
+            .is_some_and(|project| project.id == project_id)
     }
 
     /// The folder to export `project_id` from, or records why it is missing.
@@ -3656,31 +4071,27 @@ impl BedubApp {
         }
     }
 
-    /// Asks where to save, then joins the rendered lines into one file there.
+    /// Asks where to save, then joins every rendered line into one file there.
     fn start_export(&mut self, cx: &mut Context<Self>) {
         if self.render_export.busy() {
             return;
         }
-        let Some(render) = self.render.as_ref() else {
-            return;
-        };
-        if !render.jobs.is_empty() {
+        if self.render_active() {
             return;
         }
-        let lines: Vec<usize> = render
-            .lines
+        let lines: Vec<usize> = self
+            .rendered_lines
             .iter()
             .enumerate()
-            .filter(|(_, line)| line.state == RenderedState::Done)
-            .map(|(index, _)| index)
+            .filter_map(|(index, audio)| audio.as_ref().map(|_| index))
             .collect();
         if lines.is_empty() {
             return;
         }
-        let project_id = render.project_id.clone();
         let Some(project) = self.open.as_ref() else {
             return;
         };
+        let project_id = project.id.clone();
         let name = export::file_stem(&project.name, &project_id);
         let format = self.render_export.format;
         let Some(folder) = self.export_folder(&project_id, cx) else {
@@ -3695,7 +4106,7 @@ impl BedubApp {
             let chosen = chosen.await;
             let _ = this.update(cx, |this, cx| {
                 // A closed Project's late choice belongs to nobody.
-                if !this.owns_render(&project_id) {
+                if !this.owns_project(&project_id) {
                     return;
                 }
                 this.render_export.asking = false;
@@ -3716,7 +4127,7 @@ impl BedubApp {
         .detach();
     }
 
-    /// Encodes the batch into the chosen file, picking the format the extension asks for.
+    /// Encodes the rendered lines into the chosen file, picking the extension's format.
     fn encode_export(
         &mut self,
         target: PathBuf,
@@ -3742,7 +4153,7 @@ impl BedubApp {
                 .await
                 .map(|()| path);
             let _ = this.update(cx, |this, cx| {
-                if !this.owns_render(&project_id) {
+                if !this.owns_project(&project_id) {
                     return;
                 }
                 if let Err(cause) = &result {
@@ -3762,9 +4173,38 @@ impl BedubApp {
         cx.notify();
     }
 
+    /// The muted Page header status: render progress or the Script's rendered count.
+    fn editor_detail(&self) -> String {
+        let total = self.open.as_ref().map_or(0, |project| project.script.len());
+        if let Some(render) = self.render.as_ref().filter(|render| render.active()) {
+            return match render.kind {
+                RenderKind::All => format!(
+                    "Rendering {} of {}\u{2026}",
+                    render.settled_count(),
+                    render.lines.len()
+                ),
+                RenderKind::Line(index) => {
+                    format!("Rendering line {} of {}\u{2026}", index + 1, total)
+                }
+            };
+        }
+        format!(
+            "{} line{} \u{00b7} {} rendered",
+            total,
+            if total == 1 { "" } else { "s" },
+            self.rendered_count()
+        )
+    }
+
     fn editor_view(&self, project: &Project, cx: &mut Context<Self>) -> AnyElement {
         let voices = self.downloaded_voice_names();
-        let controls = vec![self.export_button(cx)];
+        let controls = vec![self.render_all_button(cx), self.export_button(cx)];
+        let playback_error = if self.line_dialog.is_none() {
+            self.line_player.read(cx).error().map(str::to_owned)
+        } else {
+            None
+        };
+        let error = self.error.clone().or(playback_error);
         let lines = if project.script.is_empty() {
             div()
                 .id("editor-empty")
@@ -3805,13 +4245,15 @@ impl BedubApp {
             .child(
                 page_header(cx)
                     .id("editor-header")
-                    .child(page_identity(cx, project.name.as_str(), None))
+                    .child(page_identity(
+                        cx,
+                        project.name.as_str(),
+                        Some(self.editor_detail()),
+                    ))
                     .child(div().flex_1())
                     .child(page_controls(controls)),
             )
-            .when_some(self.error.clone(), |this, error| {
-                this.child(page_error(cx, error))
-            })
+            .when_some(error, |this, error| this.child(page_error(cx, error)))
             .child(
                 div()
                     .id("editor-body")
@@ -3826,27 +4268,17 @@ impl BedubApp {
     }
 
     fn composer_view(&self, cx: &mut Context<Self>) -> AnyElement {
-        let voice = self
-            .composer
-            .voice
-            .clone()
-            .unwrap_or_else(|| "None".to_owned());
+        let locked = self.render_active();
+        let downloaded = self.downloaded_voice_names();
+        let voice = voice_label(self.composer.voice.as_deref(), &downloaded);
         let app = cx.entity();
         let danger = cx.theme().danger;
         let text = self.composer.text.read(cx);
         let empty = text.value().trim().is_empty();
         let start = self.composer.start.read(cx).ms();
         let end = self.composer.end.read(cx).ms();
-        let estimate = script::estimate_ms(&text.value());
-        // Advisory only: the estimate never stops the line from being added.
-        let warning = (end > start && !empty && estimate > end - start).then(|| {
-            format!(
-                "Needs about {:.1} s \u{2014} the line has {:.1} s.",
-                estimate as f64 / 1_000.0,
-                (end - start) as f64 / 1_000.0
-            )
-        });
-        let message = self.composer.error.clone().or(warning);
+        let message =
+            script::feedback_message(self.composer.error.clone(), &text.value(), start, end);
         let submit_label = if self.composer.editing.is_some() {
             "Update line"
         } else {
@@ -3876,7 +4308,8 @@ impl BedubApp {
                             .appearance(false)
                             .bordered(false)
                             .w_full()
-                            .font_family(SINHALA_FONT),
+                            .font_family(SINHALA_FONT)
+                            .disabled(locked),
                     )
                     .child(
                         div()
@@ -3889,11 +4322,13 @@ impl BedubApp {
                                 &self.composer.start,
                                 "composer-start",
                                 "Start",
+                                locked,
                             ))
                             .child(Self::composer_time_input(
                                 &self.composer.end,
                                 "composer-end",
                                 "End",
+                                locked,
                             ))
                             .child(
                                 div().w(px(VOICE_COLUMN_WIDTH)).flex_none().child(
@@ -3904,6 +4339,7 @@ impl BedubApp {
                                         .dropdown_caret(true)
                                         .tooltip("Voice")
                                         .accessibility_label("Voice")
+                                        .disabled(locked)
                                         // The composer sits on the bottom edge, so the
                                         // menu grows upwards from the button.
                                         .dropdown_menu_with_anchor(
@@ -3946,6 +4382,7 @@ impl BedubApp {
                                     .label(mode_label)
                                     .tooltip(mode_tooltip)
                                     .accessibility_label(mode_accessibility)
+                                    .disabled(locked)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         let enabled = !this.settings.sinhala_input;
                                         this.set_sinhala_input(enabled, cx);
@@ -3962,7 +4399,7 @@ impl BedubApp {
                                     .primary()
                                     .icon(IconName::ArrowUp)
                                     .rounded_full_style(cx)
-                                    .disabled(empty)
+                                    .disabled(empty || locked)
                                     .tooltip(submit_label)
                                     .accessibility_label(submit_label)
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -3988,12 +4425,173 @@ impl BedubApp {
         state: &Entity<TimeInputState>,
         id: &'static str,
         label: &'static str,
+        disabled: bool,
     ) -> AnyElement {
         div()
             .w(px(TIME_COLUMN_WIDTH))
             .flex_none()
-            .child(TimeInput::new(state, id, label))
+            .child(TimeInput::new(state, id, label).disabled(disabled))
             .into_any_element()
+    }
+
+    fn toggle_line_playback(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.line_pending(index) {
+            return;
+        }
+        let Some(audio) = self.rendered_lines.get(index).and_then(Clone::clone) else {
+            return;
+        };
+        let stopping = {
+            let player = self.line_player.read(cx);
+            player.active_line() == Some(index) && player.is_playing()
+        };
+        if stopping {
+            self.line_player.update(cx, |player, cx| player.stop(cx));
+        } else {
+            self.line_player.update(cx, |player, cx| {
+                player.play_from_start(index, audio.path, audio.duration, cx)
+            });
+        }
+        cx.notify();
+    }
+
+    /// The row's Play/Stop control, with a ring showing playback progress.
+    fn play_control(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        let audio_present = self.rendered_lines.get(index).is_some_and(Option::is_some);
+        let pending = self.line_pending(index);
+        let enabled = audio_present && !pending;
+        let (playing, progress) = {
+            let player = self.line_player.read(cx);
+            (
+                player.active_line() == Some(index) && player.is_playing(),
+                player.progress_for_line(index) * 100.0,
+            )
+        };
+        let label = if playing { "Stop" } else { "Play" };
+        let tooltip = if !audio_present {
+            "Render this line to play it"
+        } else if pending {
+            "Wait for the render to finish"
+        } else {
+            label
+        };
+        let icon = if playing {
+            IconName::Square
+        } else {
+            IconName::Play
+        };
+        let color = if enabled {
+            cx.theme().foreground
+        } else {
+            cx.theme().muted_foreground
+        };
+        let id = ElementId::Name(format!("script-line-{index}-play").into());
+        let ring = ProgressCircle::new(ElementId::Name(
+            format!("script-line-{index}-play-progress").into(),
+        ))
+        .value(progress)
+        .size(px(24.))
+        .color(color)
+        .child(Icon::new(icon).size(px(12.)).text_color(color));
+        Button::new(id)
+            .ghost()
+            .w(px(28.))
+            .h(px(28.))
+            .p_0()
+            .rounded_full_style(cx)
+            .tooltip(tooltip)
+            .accessibility_label(format!("{label} line {}", index + 1))
+            .disabled(!enabled)
+            .child(ring)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.toggle_line_playback(index, cx);
+            }))
+            .into_any_element()
+    }
+
+    /// The row's Render line / cancel / busy indicator control.
+    fn render_line_control(
+        &self,
+        index: usize,
+        line: &ScriptLine,
+        downloaded: &[&str],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = ElementId::Name(format!("script-line-{index}-render").into());
+        let progress_id = ElementId::Name(format!("script-line-{index}-render-progress").into());
+        let active = self.render_active();
+        let single_active = active
+            && self
+                .render
+                .as_ref()
+                .is_some_and(|render| render.kind == RenderKind::Line(index));
+        if single_active {
+            let ring = ProgressCircle::new(progress_id)
+                .loading(true)
+                .size(px(24.))
+                .color(cx.theme().foreground)
+                .child(
+                    Icon::new(IconName::Square)
+                        .size(px(9.))
+                        .text_color(cx.theme().foreground),
+                );
+            return Button::new(id)
+                .ghost()
+                .w(px(28.))
+                .h(px(28.))
+                .p_0()
+                .rounded_full_style(cx)
+                .tooltip("Cancel render line")
+                .accessibility_label("Cancel render line")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.cancel_render(cx);
+                }))
+                .child(ring)
+                .into_any_element();
+        }
+        if let Some(status) = self.line_pending_status(index) {
+            let ring = ProgressCircle::new(progress_id)
+                .loading(true)
+                .size(px(24.))
+                .color(cx.theme().muted_foreground);
+            return Button::new(id)
+                .ghost()
+                .w(px(28.))
+                .h(px(28.))
+                .p_0()
+                .rounded_full_style(cx)
+                .disabled(true)
+                .tooltip(status)
+                .accessibility_label(status)
+                .child(ring)
+                .into_any_element();
+        }
+        let target = line_target(line, downloaded);
+        let disabled = active || target.is_err();
+        let tooltip = match (&target, active) {
+            (Err(reason), _) => *reason,
+            (Ok(_), true) => "Wait for the render to finish",
+            (Ok(_), false) => "Render line",
+        };
+        let button = Button::new(id)
+            .ghost()
+            .small()
+            .icon(IconName::AudioLines)
+            .tooltip(tooltip)
+            .accessibility_label(tooltip)
+            .disabled(disabled);
+        if disabled {
+            button.into_any_element()
+        } else {
+            button
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.start_render_line(index, cx);
+                }))
+                .into_any_element()
+        }
     }
 
     fn script_row(
@@ -4008,6 +4606,9 @@ impl BedubApp {
         let menu_app = app;
         let hover = cx.theme().accent;
         let muted = cx.theme().muted_foreground;
+        let danger = cx.theme().danger;
+        let locked = self.render_active();
+        let failure = self.last_render_failures.get(index).and_then(Clone::clone);
         let start = line
             .start_ms
             .map(script::format_time)
@@ -4016,16 +4617,22 @@ impl BedubApp {
             .end_ms
             .map(script::format_time)
             .unwrap_or_else(|| "\u{2014}".to_owned());
-        let voice_missing = line
-            .voice
-            .as_deref()
-            .is_some_and(|voice| !downloaded.contains(&voice));
-        let voice = match (&line.voice, voice_missing) {
-            (Some(name), true) => format!("{name} (not downloaded)"),
-            (Some(name), false) => name.clone(),
-            (None, _) => "None".to_owned(),
-        };
+        let voice = voice_label(line.voice.as_deref(), downloaded);
         let label = format!("Start {start}, End {end}, Voice {voice}, {}", line.text);
+        let play = self.play_control(index, cx);
+        let render = self.render_line_control(index, line, downloaded, cx);
+        let expand = Button::new(ElementId::Name(
+            format!("script-line-{index}-expand").into(),
+        ))
+        .ghost()
+        .small()
+        .icon(IconName::Maximize2)
+        .tooltip("Expand")
+        .accessibility_label("Expand")
+        .on_click(cx.listener(move |this, _, window, cx| {
+            cx.stop_propagation();
+            this.open_line_dialog(index, window, cx);
+        }));
 
         div()
             .id(ElementId::Name(format!("script-line-{index}").into()))
@@ -4045,14 +4652,14 @@ impl BedubApp {
             })
             .context_menu(move |menu, _, _| {
                 let app = menu_app.clone();
-                menu.min_w(px(180.))
-                    .item(
-                        PopupMenuItem::new("Delete")
-                            .danger()
-                            .on_click(move |_, window, cx| {
-                                app.update(cx, |this, cx| this.delete_line(index, window, cx));
-                            }),
-                    )
+                menu.min_w(px(180.)).item(
+                    PopupMenuItem::new("Delete")
+                        .danger()
+                        .disabled(locked)
+                        .on_click(move |_, window, cx| {
+                            app.update(cx, |this, cx| this.delete_line(index, window, cx));
+                        }),
+                )
             })
             .child(
                 div()
@@ -4063,7 +4670,17 @@ impl BedubApp {
                     .child(Label::new("\u{2192}").text_sm().text_color(muted))
                     .child(Label::new(end).text_sm().text_color(muted))
                     .child(Label::new("\u{00b7}").text_sm().text_color(muted))
-                    .child(Label::new(voice).text_sm().text_color(muted)),
+                    .child(Label::new(voice).text_sm().text_color(muted))
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(play)
+                            .child(render)
+                            .child(expand),
+                    ),
             )
             .child(
                 Label::new(line.text.clone())
@@ -4072,6 +4689,13 @@ impl BedubApp {
                     .text_sm()
                     .font_family(SINHALA_FONT),
             )
+            .when_some(failure, |this, cause| {
+                this.child(
+                    Label::new(format!("Last render failed: {cause}"))
+                        .text_sm()
+                        .text_color(danger),
+                )
+            })
             .into_any_element()
     }
 }
@@ -4567,8 +5191,8 @@ fn open_cause_dialog(
     });
 }
 
-/// One labelled fact in a details block (Model info, Export).
-fn info_row(label: &'static str, value: &str, cx: &App) -> AnyElement {
+/// One labelled fact in a details block (Model info, Export, Line dialog).
+pub(crate) fn info_row(label: &'static str, value: &str, cx: &App) -> AnyElement {
     div()
         .flex()
         .items_start()
@@ -4610,7 +5234,7 @@ mod tests {
     use super::{
         app_menus, bind_keys, can_test_voice, grid_cols, has_unfinished_downloads, line_target,
         queue_actions, queue_tone, BedubApp, Format, History, Location, MenuItem, MenuState,
-        QueueAction, QueueTone, RenderBatch, RenderedLine, RenderedState, ScriptLine,
+        QueueAction, QueueTone, RenderBatch, RenderKind, RenderedLine, RenderedState, ScriptLine,
         SettingsSection, TextFieldSnapshot, CARD_MIN_WIDTH, GRID_MAX_COLS, HEADER_HEIGHT,
         HEADER_SIDE_WIDTH, MODEL_CARD_MIN_WIDTH, MODEL_GRID_MAX_COLS, SEARCH_WIDTH,
     };
@@ -4631,8 +5255,8 @@ mod tests {
             ClickOptions, ElementSnapshot, TestAppContextExt as _, TestQueryExt as _,
             TestWindowExt as _,
         },
-        AnyWindowHandle, AppContext as _, Entity, Focusable as _, MouseButton, NavigationDirection,
-        ScrollDelta, TestAppContext, WindowOptions,
+        AnyWindowHandle, AppContext as _, ElementId, Entity, Focusable as _, MouseButton,
+        NavigationDirection, ScrollDelta, TestAppContext, WindowOptions,
     };
     use std::{
         fs,
@@ -6416,17 +7040,28 @@ mod tests {
                 .collect();
             assert_eq!(
                 header_texts,
-                ["Test Project"],
-                "the Editor Page header names the Project"
+                ["Test Project", "0 lines \u{00b7} 0 rendered"],
+                "the Editor Page header names the Project and its Script status"
             );
             assert!(
-                window.within("editor-header").try_find("render").is_some(),
-                "the Render action sits in the Page header"
+                window
+                    .within("editor-header")
+                    .try_find("render-all")
+                    .is_some(),
+                "the Render all action sits in the Page header"
             );
             assert_eq!(
-                window.within("editor-header").find("render").disabled(),
+                window.within("editor-header").find("render-all").disabled(),
                 Some(true),
-                "Render is disabled while the Script has no lines"
+                "Render all is disabled while the Script has no lines"
+            );
+            assert_eq!(
+                window
+                    .within("editor-header")
+                    .find("export-open")
+                    .disabled(),
+                Some(true),
+                "Export is disabled until a line is rendered"
             );
             assert!(
                 top_of(window, "editor-body") >= bottom_of(window, "editor-header"),
@@ -6464,10 +7099,17 @@ mod tests {
     #[gpui_kit::test]
     fn a_finished_render_line_writes_its_wav_under_the_project(cx: &mut TestAppContext) {
         let (_window, app, dir, project) = open_bedub_with_project(cx, "render-write");
+        let mut wav = Vec::new();
+        crate::wav::write_wav(&mut wav, &[0.0, 0.5, -0.5, 0.0], 24_000).unwrap();
+        let written = wav.clone();
         app.update(cx, |app, cx| {
+            app.rendered_lines = vec![None];
+            app.last_render_failures = vec![None];
             app.render = Some(RenderBatch {
                 project_id: project.id.clone(),
+                kind: RenderKind::All,
                 lines: vec![RenderedLine {
+                    index: 0,
                     job: Some(7),
                     model: Some(0),
                     state: RenderedState::Queued,
@@ -6478,7 +7120,7 @@ mod tests {
                 Finished {
                     id: 7,
                     model: 0,
-                    outcome: Outcome::Audio(b"wav".to_vec()),
+                    outcome: Outcome::Audio(wav),
                 },
                 cx,
             );
@@ -6487,8 +7129,12 @@ mod tests {
         let audio = dir.join(&project.id).join("audio").join("0001.wav");
         assert_eq!(
             fs::read(&audio).unwrap(),
-            b"wav",
+            written,
             "the line's audio lands in the Project's audio folder"
+        );
+        assert!(
+            cx.read(|cx| app.read(cx).rendered_lines[0].is_some()),
+            "the rendered line is tracked in the Project"
         );
         cx.read(|cx| {
             let render = app.read(cx).render.as_ref().unwrap();
@@ -6507,6 +7153,7 @@ mod tests {
             app.update(cx, |app, cx| {
                 app.render = Some(RenderBatch {
                     project_id: project.id.clone(),
+                    kind: RenderKind::All,
                     lines: Vec::new(),
                     jobs: Vec::new(),
                 });
@@ -6543,80 +7190,65 @@ mod tests {
         })
         .unwrap();
 
-        let mut export_row_top = 0.;
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
-            window.click("render", cx);
-            window.render_frame(cx);
-            assert!(
-                app.read(cx).render.is_none(),
-                "opening the Export dialog starts no Render"
-            );
-            assert!(
-                drawn_under(window, "surface", "Test Project")
-                    && ["Project", "Lines", "Rendered", "Skipped", "Failed"]
-                        .iter()
-                        .all(|label| drawn(window, label)),
-                "the details block names the Project and its counts"
-            );
-            assert!(
-                !drawn(window, "Render the Script to export it."),
-                "the idle dialog shows no message"
-            );
-            assert!(
-                !drawn(window, "Skipped \u{2014} Voice not downloaded"),
-                "the dialog lists no Script lines"
-            );
-            assert!(
-                window.try_find("render-progress").is_some(),
-                "the progress bar is drawn before a Render starts"
-            );
-            export_row_top = text_bounds(window, "Export as").top().as_f32();
-            window.click("render-again", cx);
-        })
-        .unwrap();
-
-        cx.read(|cx| {
-            let app = app.read(cx);
-            let render = app.render.as_ref().expect("Render starts a batch");
-            assert_eq!(render.lines.len(), 1);
             assert_eq!(
-                render.lines[0].state,
-                RenderedState::Skipped("Voice not downloaded")
-            );
-            assert!(render.jobs.is_empty(), "a skipped line has no job");
-        });
-        cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            assert!(
-                window.try_find("render-progress").is_some(),
-                "the dialog shows the settled batch's progress"
-            );
-            assert!(
-                !drawn(window, "Skipped \u{2014} Voice not downloaded"),
-                "the dialog still lists no Script lines"
-            );
-            assert!(
-                drawn_under(window, "surface", "Test Project") && drawn(window, "Skipped"),
-                "the details block stays in place once the batch settles"
-            );
-            assert_eq!(
-                window.find("render-export").disabled(),
+                window.within("editor-header").find("render-all").disabled(),
                 Some(true),
-                "nothing rendered means nothing to export"
+                "a Script with no usable Voice cannot start Render all"
             );
             assert_eq!(
-                text_bounds(window, "Export as").top().as_f32(),
-                export_row_top,
-                "starting a Render does not shift the dialog"
+                window
+                    .within("editor-header")
+                    .find("export-open")
+                    .disabled(),
+                Some(true),
+                "nothing rendered means Export is disabled"
             );
+            assert_eq!(
+                window.find("script-line-0-render").disabled(),
+                Some(true),
+                "the line's Render line is disabled for an undownloaded Voice"
+            );
+            assert_eq!(
+                window.find("script-line-0-render").label(),
+                Some("Voice not downloaded"),
+                "Render line names why it is disabled"
+            );
+            assert_eq!(
+                window.find("script-line-0-play").disabled(),
+                Some(true),
+                "Play is disabled until the line has audio"
+            );
+            assert!(
+                window.try_find("script-line-0-play-progress").is_some(),
+                "the disabled Play control still carries its progress ring"
+            );
+            assert!(
+                window
+                    .within("editor-header")
+                    .try_find("render-cancel")
+                    .is_none(),
+                "no render was started"
+            );
+            window.click("script-line-0-expand", cx);
         })
         .unwrap();
-
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                drawn(window, "Not rendered \u{2014} Voice not downloaded"),
+                "the Line dialog explains why the line has not rendered"
+            );
+            assert!(drawn(window, "Sanjaya (not downloaded)"));
+            window.press("escape", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// Renders one downloaded line and leaves the Export dialog open with it settled.
+    /// Renders one downloaded line, then opens the Export dialog for it.
     async fn open_export_dialog_with_rendered_line(
         cx: &mut TestAppContext,
         label: &str,
@@ -6628,23 +7260,20 @@ mod tests {
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
-            window.click("render", cx);
-            window.render_frame(cx);
-            window.click("render-again", cx);
+            window.click("render-all", cx);
         })
         .unwrap();
-        cx.wait_for(window, UI_TIMEOUT, |_, cx| {
-            app.read(cx).render.as_ref().is_some_and(|render| {
-                render
-                    .lines
-                    .first()
-                    .is_some_and(|line| line.state == RenderedState::Done)
-            })
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            drawn(window, "1 line \u{00b7} 1 rendered")
         })
         .await;
 
-        cx.update_window(window, |_, window, cx| window.render_frame(cx))
-            .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("export-open", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
         (window, app, dir, project, root)
     }
 
@@ -6672,9 +7301,9 @@ mod tests {
                 "Export reads Exporting while the prompt is open"
             );
             assert_eq!(
-                window.find("render-again").disabled(),
+                window.find("render-close").disabled(),
                 Some(true),
-                "Render again is disabled while the prompt is open"
+                "Close is disabled while the prompt is open"
             );
             assert_eq!(
                 window.find("render-export").disabled(),
@@ -6889,18 +7518,11 @@ mod tests {
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
-            window.click("render", cx);
-            window.render_frame(cx);
-            window.click("render-again", cx);
+            window.click("render-all", cx);
         })
         .unwrap();
-        cx.wait_for(window, UI_TIMEOUT, |_, cx| {
-            app.read(cx).render.as_ref().is_some_and(|render| {
-                render
-                    .lines
-                    .first()
-                    .is_some_and(|line| line.state == RenderedState::Done)
-            })
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            drawn(window, "1 line \u{00b7} 1 rendered")
         })
         .await;
 
@@ -6913,20 +7535,39 @@ mod tests {
         let exported = dir.join("My Export.wav");
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
+            assert_eq!(
+                window.within("editor-header").find("render-all").label(),
+                Some("Re-render all"),
+                "a fully rendered Script offers Re-render all"
+            );
+            assert_ne!(
+                window.find("export-open").disabled(),
+                Some(true),
+                "a rendered line can be exported"
+            );
+            window.click("export-open", cx);
+            window.render_frame(cx);
+            assert!(
+                drawn_under(window, "surface", "Test Project")
+                    && ["Project", "Lines", "Rendered", "Not rendered"]
+                        .iter()
+                        .all(|label| drawn(window, label)),
+                "the Export dialog names the Project and its rendered counts"
+            );
             assert!(
                 window.try_find("render-progress").is_some(),
-                "the dialog stays open after the batch settles"
+                "the Export dialog shows the rendered share"
             );
             assert_ne!(
                 window.find("render-export").disabled(),
                 Some(true),
                 "a rendered line can be exported"
             );
-            let again = window.find("render-again").bounds();
+            let close = window.find("render-close").bounds();
             let export = window.find("render-export").bounds();
             assert!(
-                again.right() < export.left(),
-                "Render sits flush left and Export flush right"
+                close.right() < export.left(),
+                "Close sits flush left and Export flush right"
             );
             window.click("render-export", cx);
         })
@@ -6983,9 +7624,7 @@ mod tests {
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
-            window.click("render", cx);
-            window.render_frame(cx);
-            window.click("render-again", cx);
+            window.click("render-all", cx);
         })
         .unwrap();
         cx.wait_for(window, UI_TIMEOUT, |_, cx| {
@@ -6995,8 +7634,15 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             assert!(
-                window.try_find_by_label("Loading the model").is_some(),
-                "the progress bar animates while the Model loads"
+                drawn(window, "Rendering 0 of 1\u{2026}"),
+                "the Page header reports progress while the Model loads"
+            );
+            assert!(
+                window
+                    .within("editor-header")
+                    .try_find("render-cancel")
+                    .is_some(),
+                "Render all is replaced by Cancel while active"
             );
         })
         .unwrap();
@@ -7009,14 +7655,21 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             assert!(
-                window.try_find_by_label("Render progress").is_some()
-                    && window.try_find_by_label("Loading the model").is_none(),
-                "the bar returns to the batch's progress once synthesis starts"
+                drawn(window, "Rendering 0 of 1\u{2026}"),
+                "the header keeps reporting progress once synthesis starts"
+            );
+            assert!(
+                window.find("script-line-0-render").disabled() == Some(true),
+                "the running line's Render line control is disabled"
             );
         })
         .unwrap();
 
         synth_gate.resume();
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            drawn(window, "1 line \u{00b7} 1 rendered")
+        })
+        .await;
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&root);
     }
@@ -7051,9 +7704,7 @@ mod tests {
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
-            window.click("render", cx);
-            window.render_frame(cx);
-            window.click("render-again", cx);
+            window.click("render-all", cx);
         })
         .unwrap();
         cx.wait_for(window, UI_TIMEOUT, |_, cx| {
@@ -7064,11 +7715,13 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.click("render-cancel", cx);
+            window.render_frame(cx);
         })
         .unwrap();
 
         cx.read(|cx| {
-            let render = app.read(cx).render.as_ref().expect("the batch stays");
+            let app = app.read(cx);
+            let render = app.render.as_ref().expect("the batch stays");
             assert!(render.jobs.is_empty(), "Cancel drops every pending job");
             assert!(
                 render
@@ -7076,6 +7729,10 @@ mod tests {
                     .iter()
                     .all(|line| line.state == RenderedState::Cancelled),
                 "a stopped batch settles every line as Cancelled"
+            );
+            assert!(
+                app.rendered_lines.iter().all(Option::is_none),
+                "a cancelled batch leaves no line rendered"
             );
         });
 
@@ -7105,9 +7762,7 @@ mod tests {
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
-            window.click("render", cx);
-            window.render_frame(cx);
-            window.click("render-again", cx);
+            window.click("render-all", cx);
         })
         .unwrap();
         cx.wait_for(window, UI_TIMEOUT, |_, cx| {
@@ -7117,17 +7772,14 @@ mod tests {
                 .is_some_and(|render| render.jobs.is_empty())
         })
         .await;
-
-        // The dialog owns the screen: Escape closes it and goes no further.
         cx.update_window(window, |_, window, cx| {
-            window.press("escape", cx);
             window.render_frame(cx);
+            assert!(
+                drawn(window, "1 line \u{00b7} 1 rendered"),
+                "the settled Script reports its rendered line"
+            );
         })
         .unwrap();
-        assert!(
-            cx.read(|cx| app.read(cx).open.is_some() && !app.read(cx).settings_open),
-            "Escape closes the dialog without leaving the Editor"
-        );
 
         cx.update_window(window, |_, window, cx| {
             app.update(cx, |app, cx| app.open_settings(window, cx));
@@ -7143,8 +7795,8 @@ mod tests {
         cx.wait_for(window, UI_TIMEOUT, |_, cx| !app.read(cx).settings_open)
             .await;
         assert!(
-            cx.read(|cx| app.read(cx).render.is_some()),
-            "returning to the Editor still has the batch"
+            cx.read(|cx| app.read(cx).render.is_some() && app.read(cx).rendered_lines[0].is_some()),
+            "returning to the Editor still has the batch and rendered audio"
         );
 
         cx.update_window(window, |_, window, cx| window.click("nav-back", cx))
@@ -7152,8 +7804,8 @@ mod tests {
         cx.wait_for(window, UI_TIMEOUT, |_, cx| app.read(cx).open.is_none())
             .await;
         assert!(
-            cx.read(|cx| app.read(cx).render.is_none()),
-            "entering the Browser clears the batch"
+            cx.read(|cx| app.read(cx).render.is_none() && app.read(cx).rendered_lines.is_empty()),
+            "entering the Browser clears the batch and rendered state"
         );
 
         let _ = fs::remove_dir_all(&dir);
@@ -7184,9 +7836,7 @@ mod tests {
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
-            window.click("render", cx);
-            window.render_frame(cx);
-            window.click("render-again", cx);
+            window.click("render-all", cx);
         })
         .unwrap();
         cx.wait_for(window, UI_TIMEOUT, |_, cx| {
@@ -7203,8 +7853,6 @@ mod tests {
             "navigating to Settings keeps the active batch"
         );
 
-        // The Export dialog's modal blocks title-bar clicks while busy, so step the
-        // same history path directly.
         cx.update_window(window, |_, window, cx| {
             app.update(cx, |app, cx| app.history_back(window, cx));
         })
@@ -7280,9 +7928,7 @@ mod tests {
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
-            window.click("render", cx);
-            window.render_frame(cx);
-            window.click("render-again", cx);
+            window.click("render-all", cx);
         })
         .unwrap();
         cx.wait_for(window, UI_TIMEOUT, |_, cx| {
@@ -7306,10 +7952,9 @@ mod tests {
         });
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
-            window.render_frame(cx);
             assert!(
-                drawn_under(window, "surface", "Test Project") && drawn(window, "Failed"),
-                "the details block stays in place with the failed lines counted"
+                drawn(window, "Last render failed: The Model was removed."),
+                "the rows keep the failed attempt's cause"
             );
         })
         .unwrap();
@@ -7323,7 +7968,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn an_all_skipped_batch_reports_every_count(cx: &mut TestAppContext) {
+    fn render_all_disables_and_explains_lines_that_cannot_render(cx: &mut TestAppContext) {
         let (window, app, dir, project) = open_bedub_with_project(cx, "render-all-skipped");
         open_editor_with_script(
             cx,
@@ -7346,33 +7991,1034 @@ mod tests {
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
-            window.click("render", cx);
-            window.render_frame(cx);
-            window.click("render-again", cx);
+            assert_eq!(
+                window.within("editor-header").find("render-all").disabled(),
+                Some(true),
+                "Render all is disabled when no line has a usable Voice"
+            );
+            assert_eq!(
+                window.find("script-line-0-render").label(),
+                Some("No Voice"),
+                "Render line names the missing Voice"
+            );
+            assert_eq!(
+                window.find("script-line-1-render").label(),
+                Some("Voice not downloaded"),
+                "Render line names an undownloaded Voice"
+            );
+            window.click("script-line-0-expand", cx);
         })
         .unwrap();
-
-        cx.read(|cx| {
-            let render = app.read(cx).render.as_ref().expect("Render starts a batch");
-            assert!(render.jobs.is_empty(), "no skipped line has a job");
-            assert!(
-                render
-                    .lines
-                    .iter()
-                    .all(|line| matches!(line.state, RenderedState::Skipped(_))),
-                "every line is skipped"
-            );
-        });
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             assert!(
-                drawn_under(window, "surface", "Test Project") && drawn(window, "Skipped"),
-                "an all-skipped batch still fills the details block"
+                drawn(window, "Not rendered \u{2014} No Voice"),
+                "the first line explains it has no Voice"
+            );
+            window.press("escape", cx);
+            window.render_frame(cx);
+            window.click("script-line-1-expand", cx);
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                drawn(window, "Not rendered \u{2014} Voice not downloaded"),
+                "the second line explains its Voice is not downloaded"
+            );
+            window.press("escape", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn wav_bytes(samples: &[f32]) -> Vec<u8> {
+        let mut wav = Vec::new();
+        crate::wav::write_wav(&mut wav, samples, 24_000).unwrap();
+        wav
+    }
+
+    fn test_line_wav() -> Vec<u8> {
+        wav_bytes(&[0.0, 0.5, -0.5, 0.0])
+    }
+
+    /// A one-second WAV, so a line's duration is visible in the player's times.
+    fn test_second_wav() -> Vec<u8> {
+        wav_bytes(&[0.0; 24_000])
+    }
+
+    fn test_long_wav(seconds: usize) -> Vec<u8> {
+        wav_bytes(&vec![0.0; seconds * 24_000])
+    }
+
+    /// Opens a Project whose Script and rendered WAVs are already on disk.
+    fn open_rendered_project(
+        cx: &mut TestAppContext,
+        label: &str,
+        lines: &[ScriptLine],
+        wavs: &[Vec<u8>],
+    ) -> (AnyWindowHandle, Entity<BedubApp>, PathBuf, Project) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, label);
+        app.update(cx, |app, _| {
+            app.store.save_script(&project.id, lines).unwrap();
+            for (index, wav) in wavs.iter().enumerate() {
+                app.store.write_line_audio(&project.id, index, wav).unwrap();
+            }
+        });
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+        })
+        .unwrap();
+        (window, app, dir, project)
+    }
+
+    /// The playback failure drawn in the Editor or the open Line dialog.
+    fn playback_error(window: &gpui_kit::Window) -> Option<String> {
+        test_support::texts(window)
+            .into_iter()
+            .find(|snapshot| snapshot.text().starts_with("Could not "))
+            .map(|snapshot| snapshot.text().to_owned())
+    }
+
+    /// Opens a Script line's Line dialog and lets its deferred focus settle.
+    fn open_line_dialog(cx: &mut TestAppContext, window: AnyWindowHandle, index: usize) {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(
+                ElementId::Name(format!("script-line-{index}-expand").into()),
+                cx,
+            );
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    async fn rendering_one_line_writes_only_that_lines_audio(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "single-render");
+        let root = std::env::temp_dir().join(format!("bedub-single-render-{}", now_millis()));
+        store_test_voice_model(&app, &root, cx);
+        open_editor_with_script(
+            cx,
+            window,
+            &app,
+            &project,
+            &[downloaded_line("First"), downloaded_line("Second")],
+        );
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("script-line-0-render", cx);
+            assert!(
+                app.read(cx).composer.editing.is_none(),
+                "Render line does not load the line into the Composer"
+            );
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            drawn(window, "2 lines \u{00b7} 1 rendered")
+        })
+        .await;
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let audio = dir.join(&project.id).join("audio");
+            assert!(audio.join("0001.wav").exists());
+            assert!(
+                !audio.join("0002.wav").exists(),
+                "rendering one line leaves the other line untouched"
+            );
+            assert_eq!(
+                window.within("editor-header").find("render-all").label(),
+                Some("Render all"),
+                "a partial Script still reads Render all"
+            );
+            assert_ne!(
+                window.find("export-open").disabled(),
+                Some(true),
+                "one rendered line is enough to export"
+            );
+            assert_ne!(
+                window.find("script-line-0-play").disabled(),
+                Some(true),
+                "a rendered line is playable"
+            );
+            assert!(
+                window.try_find("script-line-0-play-progress").is_some(),
+                "the Play button carries the circular playback progress"
+            );
+            assert_ne!(
+                window.find("script-line-1-render").disabled(),
+                Some(true),
+                "the other line can still be rendered"
             );
         })
         .unwrap();
 
         let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[gpui_kit::test]
+    async fn cancelling_a_line_render_locks_the_script_and_writes_nothing(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "render-line-cancel");
+        let root = std::env::temp_dir().join(format!("bedub-line-cancel-{}", now_millis()));
+        store_test_voice_model(&app, &root, cx);
+        let gate = Arc::new(Gate::default());
+        let _resume_on_drop = ResumeOnDrop(Arc::clone(&gate));
+        gate.pause();
+        {
+            let gate = Arc::clone(&gate);
+            app.update(cx, move |app, _| {
+                app.synthesis = Synthesis::with_runner(
+                    PathBuf::from("synthesis"),
+                    Box::new(GatedEngine {
+                        gate,
+                        cause: "Synthesis failed: injected",
+                    }),
+                );
+            });
+        }
+        open_editor_with_script(
+            cx,
+            window,
+            &app,
+            &project,
+            &[downloaded_line("First"), downloaded_line("Second")],
+        );
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("script-line-0-render", cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| {
+            app.read(cx).synthesis.snapshots()[0].state == JobState::Running
+        })
+        .await;
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window
+                    .within("editor-header")
+                    .try_find("render-cancel")
+                    .is_some(),
+                "the active single-line render offers Cancel in the header"
+            );
+            assert_eq!(
+                window.find("composer-submit").disabled(),
+                Some(true),
+                "the Composer is locked while rendering"
+            );
+            assert_eq!(
+                window.find("composer-start").disabled(),
+                Some(true),
+                "a disabled time field reports disabled to accessibility"
+            );
+            assert_eq!(
+                window.find("composer-end").disabled(),
+                Some(true),
+                "the locked End field reports disabled to accessibility"
+            );
+            assert_eq!(
+                window.find("script-line-1-render").disabled(),
+                Some(true),
+                "other Render lines are disabled while rendering"
+            );
+            assert_eq!(
+                window.find("script-line-0-play").disabled(),
+                Some(true),
+                "the pending line's audio cannot be played"
+            );
+            assert_eq!(
+                window.find("export-open").disabled(),
+                Some(true),
+                "Export is disabled while a render is active"
+            );
+            window.click("script-line-1", cx);
+            assert!(
+                app.read(cx).composer.editing.is_none(),
+                "clicking a row during a render does not load it into the locked Composer"
+            );
+            window.click("script-line-0-expand", cx);
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("line-dialog-update").disabled(),
+                Some(true),
+                "the Line dialog editor is read-only while rendering"
+            );
+            assert_eq!(
+                window.find("line-dialog-start").disabled(),
+                Some(true),
+                "the read-only Line dialog reports its time field disabled"
+            );
+            window.press("escape", cx);
+            window.render_frame(cx);
+            assert!(app.read(cx).line_dialog.is_none());
+            window.click("script-line-0-render", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window
+                    .within("editor-header")
+                    .try_find("render-cancel")
+                    .is_none(),
+                "the cancelled line render returns the header to its idle controls"
+            );
+            assert!(
+                drawn(window, "2 lines \u{00b7} 0 rendered"),
+                "a cancelled line render renders nothing"
+            );
+            assert_eq!(
+                window.find("script-line-0-play").disabled(),
+                Some(true),
+                "a cancelled line is not playable"
+            );
+        })
+        .unwrap();
+        let audio = dir.join(&project.id).join("audio");
+        assert!(
+            !audio.exists()
+                || fs::read_dir(&audio).is_ok_and(|mut entries| entries.next().is_none()),
+            "a cancelled line render writes no WAV"
+        );
+        gate.resume();
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| {
+            app.read(cx).synthesis.snapshots().iter().all(|snapshot| {
+                !matches!(
+                    snapshot.state,
+                    JobState::Queued | JobState::Loading | JobState::Running | JobState::Cancelling
+                )
+            })
+        })
+        .await;
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[gpui_kit::test]
+    async fn re_render_all_runs_every_line_again(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "render-again-all");
+        let root = std::env::temp_dir().join(format!("bedub-render-again-{}", now_millis()));
+        store_test_voice_model(&app, &root, cx);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        {
+            let calls = Arc::clone(&calls);
+            app.update(cx, move |app, _| {
+                app.synthesis =
+                    Synthesis::with_runner(PathBuf::from("synthesis"), Box::new(FakeEngine(calls)));
+            });
+        }
+        open_editor_with_script(
+            cx,
+            window,
+            &app,
+            &project,
+            &[downloaded_line("One"), downloaded_line("Two")],
+        );
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("render-all", cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            drawn(window, "2 lines \u{00b7} 2 rendered")
+        })
+        .await;
+        let synthesized = |calls: &Arc<Mutex<Vec<String>>>| {
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|event| event.starts_with("synthesize"))
+                .count()
+        };
+        assert_eq!(synthesized(&calls), 2);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.within("editor-header").find("render-all").label(),
+                Some("Re-render all")
+            );
+            window.click("render-all", cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            synthesized(&calls) == 4 && drawn(window, "2 lines \u{00b7} 2 rendered")
+        })
+        .await;
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[gpui_kit::test]
+    fn rendered_audio_is_detected_from_disk_on_reopen(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "disk-rendered");
+        let wav = test_line_wav();
+        app.update(cx, |app, _| {
+            app.store
+                .save_script(&project.id, &[downloaded_line("Hello")])
+                .unwrap();
+            app.store.write_line_audio(&project.id, 0, &wav).unwrap();
+        });
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(drawn(window, "1 line \u{00b7} 1 rendered"));
+            assert_ne!(window.find("export-open").disabled(), Some(true));
+            assert_ne!(window.find("script-line-0-play").disabled(), Some(true));
+            app.update(cx, |app, cx| app.close_project(window, cx));
+        })
+        .unwrap();
+
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                drawn(window, "1 line \u{00b7} 1 rendered"),
+                "reopening the Project reloads its rendered line"
+            );
+            assert_ne!(window.find("script-line-0-play").disabled(), Some(true));
+        })
+        .unwrap();
+
+        // A file that is not a readable WAV is not rendered audio.
+        fs::write(
+            dir.join(&project.id).join("audio").join("0001.wav"),
+            b"corrupt",
+        )
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.close_project(window, cx));
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(drawn(window, "1 line \u{00b7} 0 rendered"));
+            assert_eq!(window.find("export-open").disabled(), Some(true));
+            assert_eq!(window.find("script-line-0-play").disabled(), Some(true));
+            assert!(window.try_find("script-line-0-play-progress").is_some());
+        })
+        .unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn a_time_only_edit_keeps_the_lines_audio_and_a_text_edit_removes_it(cx: &mut TestAppContext) {
+        let wav = test_line_wav();
+        let (window, app, dir, project) = open_rendered_project(
+            cx,
+            "line-audio-edit",
+            &[downloaded_line("One"), downloaded_line("Two")],
+            &[wav.clone(), wav],
+        );
+        let audio = dir.join(&project.id).join("audio");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(drawn(window, "2 lines \u{00b7} 2 rendered"));
+            window.click("script-line-0-expand", cx);
+            window.render_frame(cx);
+            window.click("line-dialog-end-seconds", cx);
+            window.press("up", cx);
+            window.press("enter", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert!(
+            audio.join("0001.wav").exists(),
+            "a time-only edit keeps the line's WAV"
+        );
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(drawn(window, "2 lines \u{00b7} 2 rendered"));
+            assert!(window.try_find("line-dialog-update").is_none());
+        })
+        .unwrap();
+        open_line_dialog(cx, window, 0);
+        cx.update_window(window, |_, window, cx| {
+            window.input("!", cx);
+            window.press("enter", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let edited = cx.read(|cx| app.read(cx).open.as_ref().unwrap().script[0].text.clone());
+        assert_ne!(edited, "One");
+        assert!(edited.contains('!'));
+        assert!(
+            !audio.join("0001.wav").exists(),
+            "a text edit removes that line's WAV"
+        );
+        assert!(
+            audio.join("0002.wav").exists(),
+            "the other line keeps its WAV"
+        );
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(drawn(window, "2 lines \u{00b7} 1 rendered"));
+            assert_eq!(
+                window.find("script-line-0-play").disabled(),
+                Some(true),
+                "the edited line is not playable"
+            );
+            assert_ne!(
+                window.find("script-line-1-play").disabled(),
+                Some(true),
+                "the untouched line stays playable"
+            );
+        })
+        .unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn deleting_a_line_removes_its_audio_and_shifts_later_audio(cx: &mut TestAppContext) {
+        let first = test_line_wav();
+        let second = test_second_wav();
+        let (window, app, dir, project) = open_rendered_project(
+            cx,
+            "line-audio-delete",
+            &[downloaded_line("One"), downloaded_line("Two")],
+            &[first, second.clone()],
+        );
+        let audio = dir.join(&project.id).join("audio");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(drawn(window, "2 lines \u{00b7} 2 rendered"));
+            app.update(cx, |app, cx| app.delete_line(0, window, cx));
+            window.render_frame(cx);
+            assert!(drawn(window, "Two"));
+            assert!(drawn(window, "1 line \u{00b7} 1 rendered"));
+            assert_ne!(
+                window.find("script-line-0-play").disabled(),
+                Some(true),
+                "the shifted line keeps its rendered audio"
+            );
+            window.click("script-line-0-expand", cx);
+            window.render_frame(cx);
+            assert!(drawn(window, "audio/0001.wav"));
+            window.press("escape", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert_eq!(
+            fs::read(audio.join("0001.wav")).unwrap(),
+            second,
+            "the second line's WAV moves down to the first slot"
+        );
+        assert!(!audio.join("0002.wav").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    async fn a_failed_re_render_keeps_the_audio_and_shows_the_cause(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "render-keep-old");
+        let root = std::env::temp_dir().join(format!("bedub-render-keep-{}", now_millis()));
+        store_test_voice_model(&app, &root, cx);
+        open_editor_with_script(cx, window, &app, &project, &[downloaded_line("Hello")]);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("render-all", cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            drawn(window, "1 line \u{00b7} 1 rendered")
+        })
+        .await;
+        let cause = "Synthesis failed: injected";
+        app.update(cx, move |app, _| {
+            app.synthesis = Synthesis::with_runner(
+                PathBuf::from("synthesis"),
+                Box::new(FailingEngine {
+                    cause,
+                    calls: Arc::new(Mutex::new(Vec::new())),
+                }),
+            );
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("render-all", cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            drawn(window, "Last render failed: Synthesis failed: injected")
+        })
+        .await;
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(drawn(window, "1 line \u{00b7} 1 rendered"));
+            assert!(dir
+                .join(&project.id)
+                .join("audio")
+                .join("0001.wav")
+                .exists());
+            assert!(
+                drawn(window, "Last render failed: Synthesis failed: injected"),
+                "the row names the failed attempt"
+            );
+            assert_ne!(
+                window.find("export-open").disabled(),
+                Some(true),
+                "the valid old audio stays exportable"
+            );
+            window.click("script-line-0-expand", cx);
+            window.render_frame(cx);
+            assert!(
+                drawn(
+                    window,
+                    "Rendered \u{2014} last attempt failed: Synthesis failed: injected"
+                ),
+                "the Line dialog shows the last attempt's failure"
+            );
+            assert!(drawn(window, "audio/0001.wav"));
+            window.press("escape", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[gpui_kit::test]
+    async fn the_line_dialog_lists_details_and_shares_the_player(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "line-dialog");
+        let root = std::env::temp_dir().join(format!("bedub-line-dialog-{}", now_millis()));
+        store_test_voice_model(&app, &root, cx);
+        open_editor_with_script(cx, window, &app, &project, &[downloaded_line("Hello")]);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("render-all", cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            drawn(window, "1 line \u{00b7} 1 rendered")
+        })
+        .await;
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("script-line-0-expand", cx);
+            window.render_frame(cx);
+            assert!(
+                app.read(cx).line_dialog.is_some(),
+                "Expand opens the Line dialog"
+            );
+            assert!(
+                app.read(cx).composer.editing.is_none(),
+                "Expand does not load the line into the Composer"
+            );
+            for label in [
+                "Line",
+                "Start",
+                "End",
+                "Duration",
+                "Needs",
+                "Voice",
+                "Render",
+                "Audio",
+                "File",
+                "1 of 1",
+                "Sanjaya",
+                "Rendered",
+                "about 1.0 s",
+                "audio/0001.wav",
+            ] {
+                assert!(drawn(window, label), "the dialog draws {label:?}");
+            }
+            assert_ne!(
+                window.find("line-dialog-play").disabled(),
+                Some(true),
+                "the rendered line's player is active"
+            );
+            assert!(window.try_find("line-dialog-start").is_some());
+            assert!(window.try_find("line-dialog-voice").is_some());
+            assert!(window.try_find("line-dialog-update").is_some());
+            window.press("escape", cx);
+            window.render_frame(cx);
+            assert!(
+                app.read(cx).line_dialog.is_none(),
+                "Escape closes the Line dialog"
+            );
+        })
+        .unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[gpui_kit::test]
+    fn a_playback_error_is_scoped_to_the_line_that_failed(cx: &mut TestAppContext) {
+        let wav = test_second_wav();
+        let (window, app, dir, project) = open_rendered_project(
+            cx,
+            "playback-error-scope",
+            &[downloaded_line("One"), downloaded_line("Two")],
+            &[wav.clone(), wav],
+        );
+        let audio = dir.join(&project.id).join("audio");
+        fs::write(audio.join("0001.wav"), b"corrupt").unwrap();
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("script-line-0-play", cx);
+            window.render_frame(cx);
+            assert!(
+                app.read(cx).composer.editing.is_none(),
+                "Play does not load the line into the Composer"
+            );
+            let error =
+                playback_error(window).expect("a failed Play shows in the Editor danger band");
+            assert!(drawn(window, &error));
+
+            window.click("script-line-1-expand", cx);
+            window.render_frame(cx);
+            assert!(
+                playback_error(window).is_none(),
+                "line 2's Line dialog does not show line 1's playback error"
+            );
+            window.press("escape", cx);
+            window.render_frame(cx);
+            assert!(
+                playback_error(window).is_none(),
+                "closing the dialog stops playback and clears the error"
+            );
+
+            window.click("script-line-0-play", cx);
+            window.render_frame(cx);
+            window.click("script-line-0-expand", cx);
+            window.render_frame(cx);
+            assert!(
+                drawn(window, &error),
+                "line 1's Line dialog shows its own playback error inline"
+            );
+            window.press("escape", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn the_line_dialog_shows_the_shared_player_position_and_stops_on_close(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, app, dir, project) = open_rendered_project(
+            cx,
+            "line-dialog-seek",
+            &[downloaded_line("Hello")],
+            &[test_long_wav(5)],
+        );
+        let audio = dir.join(&project.id).join("audio");
+        fs::write(audio.join("0001.wav"), b"corrupt").unwrap();
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("script-line-0-play-progress").is_some());
+            window.click("script-line-0-play", cx);
+            window.render_frame(cx);
+            assert!(playback_error(window).is_some());
+        })
+        .unwrap();
+        open_line_dialog(cx, window, 0);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(drawn(window, "0:00 / 0:05"));
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.press("escape", cx);
+            window.render_frame(cx);
+            assert!(playback_error(window).is_none());
+            assert!(
+                window.try_find("script-line-0-play-progress").is_some(),
+                "the row ring stays after the dialog closes"
+            );
+        })
+        .unwrap();
+
+        let path = audio.join("0001.wav");
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                app.line_player.update(cx, |player, cx| {
+                    player.toggle_play_pause(
+                        0,
+                        path,
+                        Duration::from_secs(5),
+                        Duration::from_secs(4),
+                        cx,
+                    );
+                });
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+        open_line_dialog(cx, window, 0);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                drawn(window, "0:04 / 0:05"),
+                "the Line dialog shows the shared player's playhead"
+            );
+            assert!(
+                playback_error(window).is_some(),
+                "the Line dialog shows the shared player's error inline"
+            );
+            window.press("escape", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        open_line_dialog(cx, window, 0);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                drawn(window, "0:00 / 0:05"),
+                "closing the dialog resets the shared playhead to the start"
+            );
+            window.press("escape", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn the_line_dialog_commits_on_enter_and_saves(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "line-dialog-enter");
+        open_editor_with_script(cx, window, &app, &project, &[downloaded_line("Hello")]);
+        open_line_dialog(cx, window, 0);
+        cx.update_window(window, |_, window, cx| {
+            window.input("!", cx);
+            window.press("enter", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let stored = cx.read(|cx| app.read(cx).store.list()[0].script[0].text.clone());
+        assert_ne!(stored, "Hello", "Enter commits the edit");
+        assert!(stored.contains('!'));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("line-dialog-update").is_none());
+            assert!(drawn(window, &stored));
+        })
+        .unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn the_line_dialog_cancel_and_escape_discard_edits(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "line-dialog-discard");
+        open_editor_with_script(cx, window, &app, &project, &[downloaded_line("Hello")]);
+        open_line_dialog(cx, window, 0);
+        cx.update_window(window, |_, window, cx| {
+            window.input("!", cx);
+            window.press("escape", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("line-dialog-update").is_none());
+            assert!(drawn(window, "Hello"));
+        })
+        .unwrap();
+        open_line_dialog(cx, window, 0);
+        cx.update_window(window, |_, window, cx| {
+            window.input("?", cx);
+            window.click("line-dialog-cancel", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("line-dialog-update").is_none());
+            assert!(drawn(window, "Hello"));
+        })
+        .unwrap();
+        let stored = cx.read(|cx| app.read(cx).store.list()[0].script[0].text.clone());
+        assert_eq!(stored, "Hello", "Escape and Cancel change nothing");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn the_line_dialog_warns_and_refuses_like_the_composer(cx: &mut TestAppContext) {
+        let long = "a".repeat(100);
+        let (window, app, dir, project) = open_bedub_with_project(cx, "line-dialog-validation");
+        open_editor_with_script(cx, window, &app, &project, &[downloaded_line(&long)]);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("script-line-0-expand", cx);
+            window.render_frame(cx);
+            assert!(drawn(
+                window,
+                "Needs about 8.8 s \u{2014} the line has 2.0 s."
+            ));
+            window.click("line-dialog-end-seconds", cx);
+            window.press("down", cx);
+            window.press("down", cx);
+            window.click("line-dialog-update", cx);
+            window.render_frame(cx);
+            assert!(drawn(
+                window,
+                "The end time must come after the start time."
+            ));
+            assert!(
+                window.try_find("line-dialog-update").is_some(),
+                "an invalid edit keeps the Line dialog open"
+            );
+        })
+        .unwrap();
+        let stored = cx.read(|cx| app.read(cx).open.as_ref().unwrap().script[0].clone());
+        assert_eq!(stored.end_ms, Some(2_000), "the refused edit is not saved");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn a_composer_text_edit_removes_the_lines_wav(cx: &mut TestAppContext) {
+        let wav = test_line_wav();
+        let (window, app, dir, project) = open_rendered_project(
+            cx,
+            "composer-text-invalidate",
+            &[downloaded_line("One")],
+            &[wav],
+        );
+        let audio = dir.join(&project.id).join("audio");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("script-line-0", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.input("!", cx);
+            window.render_frame(cx);
+            window.click("composer-submit", cx);
+            window.render_frame(cx);
+            assert!(drawn(window, "1 line \u{00b7} 0 rendered"));
+            assert_eq!(window.find("script-line-0-play").disabled(), Some(true));
+        })
+        .unwrap();
+        assert!(!audio.join("0001.wav").exists());
+        let stored = cx.read(|cx| app.read(cx).open.as_ref().unwrap().script[0].text.clone());
+        assert_ne!(stored, "One");
+        assert!(stored.contains('!'));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn a_composer_voice_change_removes_the_lines_wav(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "composer-voice-invalidate");
+        let root = std::env::temp_dir().join(format!("bedub-voice-change-{}", now_millis()));
+        store_test_voice_model(&app, &root, cx);
+        downloads::store_complete_model(&root, &models::CATALOGUE[1]);
+        let downloads_root = root.clone();
+        app.update(cx, move |app, _| {
+            app.downloads = Downloads::at(downloads_root, "http://127.0.0.1:1");
+        });
+        let wav = test_line_wav();
+        app.update(cx, |app, _| {
+            app.store
+                .save_script(&project.id, &[downloaded_line("One")])
+                .unwrap();
+            app.store.write_line_audio(&project.id, 0, &wav).unwrap();
+        });
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("script-line-0", cx);
+            window.render_frame(cx);
+            window.click("composer-voice", cx);
+            window.render_frame(cx);
+            window.within("popup-menu").click(1usize, cx);
+            window.render_frame(cx);
+            window.click("composer-submit", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let audio = dir.join(&project.id).join("audio");
+        assert!(!audio.join("0001.wav").exists());
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(drawn(window, "1 line \u{00b7} 0 rendered"));
+            assert_eq!(window.find("script-line-0-play").disabled(), Some(true));
+        })
+        .unwrap();
+        let stored = cx.read(|cx| app.read(cx).open.as_ref().unwrap().script[0].voice.clone());
+        assert_eq!(
+            stored.as_deref(),
+            Some(models::CATALOGUE[1].voice.name),
+            "the Voice change commits"
+        );
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[gpui_kit::test]
+    fn adding_a_line_removes_a_stale_wav_at_its_position(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "stale-line-audio");
+        let root = std::env::temp_dir().join(format!("bedub-stale-add-{}", now_millis()));
+        store_test_voice_model(&app, &root, cx);
+        let wav = test_line_wav();
+        app.update(cx, |app, _| {
+            app.store
+                .save_script(&project.id, &[downloaded_line("One")])
+                .unwrap();
+            app.store.write_line_audio(&project.id, 0, &wav).unwrap();
+            app.store.write_line_audio(&project.id, 1, &wav).unwrap();
+        });
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(drawn(window, "1 line \u{00b7} 1 rendered"));
+            window.input("x", cx);
+            window.render_frame(cx);
+            window.click("composer-submit", cx);
+            window.render_frame(cx);
+            assert!(drawn(window, "2 lines \u{00b7} 1 rendered"));
+            assert_eq!(
+                window.find("script-line-1-play").disabled(),
+                Some(true),
+                "a new line never inherits stale audio"
+            );
+            assert!(
+                window.try_find("script-line-1-play-progress").is_some(),
+                "the new line still shows its Play ring"
+            );
+            window.click("script-line-1-expand", cx);
+            window.render_frame(cx);
+            assert!(drawn(window, "Not rendered"));
+            assert!(drawn_under(window, "line-dialog-details", "\u{2014}"));
+            window.press("escape", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let audio = dir.join(&project.id).join("audio");
+        assert!(audio.join("0001.wav").exists());
+        assert!(
+            !audio.join("0002.wav").exists(),
+            "adding a line removes the stale WAV at its position"
+        );
+        let lines = cx.read(|cx| app.read(cx).open.as_ref().unwrap().script.len());
+        assert_eq!(lines, 2);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[gpui_kit::test]
