@@ -51,8 +51,9 @@ _Avoid_: Text view, writer, transcript view, subtitle editor
 **Line dialog**:
 The modal opened by a Script line's Expand action or by double-clicking the line: its standard scrollable dialog body
 holds an unlabeled, spaced vertical form for the line's text, times and Voice, the shared **Player** with a leading
-**Render line** control, and an **Overrun** warning whose close action fits its Timeframe when the audio is longer
-than it; its footer offers Cancel and **Save Changes**.
+**Render line** control, and an alert area beneath the Player that shows either an **Overrun** warning, whose close
+action fits its Timeframe, or the refusal when End does not come after Start; its footer offers Cancel and
+**Save Changes**.
 _Avoid_: Expand dialog, details dialog, drawer, inspector
 
 **Save Changes**:

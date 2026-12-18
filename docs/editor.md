@@ -152,9 +152,13 @@ the next line pinned below it.
   `gap_3` spacing separates the form groups, `gap_2` separates the controls in the row, and
   `gap_4` separates the form, Player and warning sections while accessible names remain.
   Growing the Text field makes the standard dialog body scroll as it overflows.
-  Validation and silent refusals show inline under the fields.
-  An overrun warning alert sits beneath the Player; its close action sets the draft End to
-  `Start + audio duration`, and it has no close action while the dialog is read-only.
+  Validation and silent refusals show inline under the fields, except the End-after-Start
+  refusal (`The end time must come after the start time.`): after a refused Save Changes or
+  Render line it shows in the alert area beneath the Player as an error alert with no close
+  action, and clears on a time edit or Voice choice. That area holds either the End refusal
+  or an overrun warning, never both. An overrun warning alert sits beneath the Player; its
+  close action sets the draft End to `Start + audio duration`, and it has no close action
+  while the dialog is read-only.
   Pressing Enter in the fields or **Save Changes** validates, commits the change, saves
   under the Auto-save rule and closes the dialog; Cancel or Escape discards. While a render
   is active the form is read-only and Save Changes is disabled, but settled audio playback

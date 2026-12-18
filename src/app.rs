@@ -10252,7 +10252,9 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn the_line_dialog_render_line_refuses_an_invalid_draft_inline(cx: &mut TestAppContext) {
+    fn the_line_dialog_render_line_refuses_an_invalid_draft_in_the_alert_area(
+        cx: &mut TestAppContext,
+    ) {
         let (window, app, dir, project) = open_bedub_with_project(cx, "dialog-render-invalid");
         let root =
             std::env::temp_dir().join(format!("bedub-dialog-render-invalid-{}", now_millis()));
@@ -10266,9 +10268,27 @@ mod tests {
             window.press("down", cx);
             window.click("line-dialog-render", cx);
             window.render_frame(cx);
+            assert_eq!(
+                window.find("line-dialog-end-error").description(),
+                Some("The end time must come after the start time."),
+                "an invalid draft refuses to render in the alert area"
+            );
             assert!(
-                drawn(window, "The end time must come after the start time."),
-                "an invalid draft refuses to render inline"
+                window.find("line-dialog-end-error").bounds().top()
+                    >= window.find("line-dialog-play-box").bounds().bottom(),
+                "the End refusal sits in the alert area beneath the player"
+            );
+            let bounds = window.find("line-dialog-end-error").bounds();
+            window.click_at(
+                "line-dialog-end-error",
+                point(bounds.size.width - px(26.), px(20.)),
+                cx,
+            );
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("line-dialog-end-error").description(),
+                Some("The end time must come after the start time."),
+                "the End refusal alert has no close action"
             );
             assert!(
                 !app.read(cx).render_active(),
@@ -10952,13 +10972,28 @@ mod tests {
             window.press("down", cx);
             window.click("line-dialog-update", cx);
             window.render_frame(cx);
-            assert!(drawn(
-                window,
-                "The end time must come after the start time."
-            ));
+            assert_eq!(
+                window.find("line-dialog-end-error").description(),
+                Some("The end time must come after the start time."),
+                "the End refusal is announced from the alert area"
+            );
             assert!(
                 window.try_find("line-dialog-update").is_some(),
                 "an invalid edit keeps the Line dialog open"
+            );
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.click("line-dialog-end-seconds", cx);
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| window.press("up", cx))
+            .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("line-dialog-end-error").is_none(),
+                "raising End off the floor clears the alert before saving"
             );
         })
         .unwrap();
@@ -12635,7 +12670,7 @@ mod tests {
             window.click("line-dialog-render", cx);
             window.render_frame(cx);
             assert!(
-                !drawn(window, "The end time must come after the start time."),
+                window.try_find("line-dialog-end-error").is_none(),
                 "opening a clamped malformed line is not an edit"
             );
         })
