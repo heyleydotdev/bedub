@@ -1537,6 +1537,19 @@ impl BedubApp {
     /// Startup work with side effects; the window calls this once the app exists,
     /// while tests keep their fake downloads untouched.
     pub fn start(&mut self, cx: &mut Context<Self>) {
+        #[cfg(debug_assertions)]
+        if let Some(release) = update::dev::release() {
+            tracing::info!(
+                source = "app",
+                "Simulating Bedub {} update",
+                release.version
+            );
+            self.update_available = Some(release);
+            self.update_download = update::dev::download;
+            self.update_installer = update::dev::install;
+            self.update_quit = update::dev::quit;
+            cx.notify();
+        }
         if !cfg!(debug_assertions) && !cfg!(test) {
             self.start_update_checker(cx);
         }
@@ -4441,7 +4454,8 @@ impl BedubApp {
             .small()
             .size(TITLE_BAR_HEIGHT)
             .rounded(ButtonRounded::None)
-            .icon(Icon::new(IconName::ArrowUp).text_color(cx.theme().info))
+            .occlude()
+            .icon(Icon::new(IconName::RefreshCw).text_color(cx.theme().info))
             .tooltip("Update available")
             .accessibility_label("Update available")
             .on_click(cx.listener(|this, _, window, cx| this.open_update_dialog(window, cx)))
@@ -4465,6 +4479,7 @@ impl BedubApp {
             .small()
             .size(TITLE_BAR_HEIGHT)
             .rounded(ButtonRounded::None)
+            .occlude()
             .icon(Icon::new(IconName::ArrowDown).text_color(color))
             .tooltip("Downloads")
             .accessibility_label("Downloads");
@@ -5762,35 +5777,19 @@ fn update_dialog_footer(
 }
 
 fn update_primary_button(app: Entity<BedubApp>, phase: &update::Phase) -> AnyElement {
-    match phase {
-        update::Phase::Ready | update::Phase::Failed(_) => {
-            let (id, label) = if matches!(phase, update::Phase::Ready) {
-                ("update-install", "Update")
-            } else {
-                ("update-retry", "Retry")
-            };
-            Button::new(id)
-                .primary()
-                .label(label)
-                .on_click(move |_, _, cx| {
-                    app.update(cx, |this, cx| this.start_update_download(cx));
-                })
-                .into_any_element()
-        }
-        update::Phase::Downloading | update::Phase::Installing => {
-            let label = if matches!(phase, update::Phase::Installing) {
-                "Installing\u{2026}"
-            } else {
-                "Downloading\u{2026}"
-            };
-            Button::new("update-working")
-                .primary()
-                .icon(IconName::LoaderCircle)
-                .label(label)
-                .disabled(true)
-                .into_any_element()
-        }
-    }
+    let (id, label) = if matches!(phase, update::Phase::Failed(_)) {
+        ("update-retry", "Retry")
+    } else {
+        ("update-install", "Update")
+    };
+    Button::new(id)
+        .primary()
+        .label(label)
+        .disabled(phase.busy())
+        .on_click(move |_, _, cx| {
+            app.update(cx, |this, cx| this.start_update_download(cx));
+        })
+        .into_any_element()
 }
 
 impl Render for BedubApp {
@@ -8412,14 +8411,15 @@ mod tests {
                 );
                 window.press("escape", cx);
                 window.render_frame(cx);
-                assert!(
-                    window.try_find("update-working").is_some(),
-                    "{phase:?} ignores Escape"
+                assert_eq!(
+                    window.find("update-install").disabled(),
+                    Some(true),
+                    "{phase:?} keeps Update disabled and ignores Escape"
                 );
                 window.click_at("dialog", point(px(8.), px(100.)), cx);
                 window.render_frame(cx);
                 assert!(
-                    window.try_find("update-working").is_some(),
+                    window.try_find("update-install").is_some(),
                     "{phase:?} ignores the backdrop"
                 );
             })
