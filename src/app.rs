@@ -6372,7 +6372,7 @@ mod tests {
     const UI_TIMEOUT: Duration = Duration::from_secs(1);
 
     /// Clicks a rendered position through pointer events, with a one-pixel hand drift.
-    fn pointer_click(
+    fn pointer_click_with_drift(
         window: &mut gpui_kit::Window,
         position: gpui_kit::Point<gpui_kit::Pixels>,
         cx: &mut gpui_kit::App,
@@ -8460,6 +8460,28 @@ mod tests {
             } else {
                 "Downloading update\u{2026} 5 MB of 10 MB"
             };
+            // The locked state holds across the initial render, Escape and backdrop attempts.
+            let assert_busy = |window: &gpui_kit::Window, when: &str| {
+                assert_eq!(
+                    window.find("update-later").disabled(),
+                    Some(true),
+                    "{phase:?} keeps Later disabled {when}"
+                );
+                assert_eq!(
+                    window.find("update-install").label(),
+                    Some("Update"),
+                    "{phase:?} keeps Update as the primary action {when}"
+                );
+                assert_eq!(
+                    window.find("update-install").disabled(),
+                    Some(true),
+                    "{phase:?} keeps Update disabled {when}"
+                );
+                assert!(
+                    drawn(window, status),
+                    "{phase:?} reports its status in the dialog body {when}"
+                );
+            };
             cx.update_window(window, |_, window, cx| {
                 app.update(cx, |app, cx| {
                     app.update_phase = phase.clone();
@@ -8468,21 +8490,7 @@ mod tests {
                     cx.notify();
                 });
                 window.render_frame(cx);
-                assert_eq!(
-                    window.find("update-later").disabled(),
-                    Some(true),
-                    "{phase:?} disables Later"
-                );
-                assert_eq!(
-                    window.find("update-install").label(),
-                    Some("Update"),
-                    "{phase:?} keeps Update as the primary action"
-                );
-                assert_eq!(
-                    window.find("update-install").disabled(),
-                    Some(true),
-                    "{phase:?} disables Update"
-                );
+                assert_busy(window, "while busy");
                 assert!(
                     window.try_find("update-working").is_none(),
                     "{phase:?} has no separate working button or spinner"
@@ -8490,10 +8498,6 @@ mod tests {
                 assert!(
                     !drawn(window, "Downloading\u{2026}") && !drawn(window, "Installing\u{2026}"),
                     "{phase:?} has no swapped busy label on the primary action"
-                );
-                assert!(
-                    drawn(window, status),
-                    "{phase:?} reports its status in the dialog body"
                 );
                 if matches!(phase, update::Phase::Downloading) {
                     assert!(
@@ -8503,42 +8507,10 @@ mod tests {
                 }
                 window.press("escape", cx);
                 window.render_frame(cx);
-                assert_eq!(
-                    window.find("update-later").disabled(),
-                    Some(true),
-                    "{phase:?} keeps Later disabled after Escape"
-                );
-                assert_eq!(
-                    window.find("update-install").label(),
-                    Some("Update"),
-                    "{phase:?} keeps Update after Escape"
-                );
-                assert_eq!(
-                    window.find("update-install").disabled(),
-                    Some(true),
-                    "{phase:?} keeps Update disabled and ignores Escape"
-                );
-                assert!(
-                    drawn(window, status),
-                    "{phase:?} keeps its body status after Escape"
-                );
+                assert_busy(window, "after Escape");
                 window.click_at("dialog", point(px(8.), px(100.)), cx);
                 window.render_frame(cx);
-                assert_eq!(
-                    window.find("update-later").disabled(),
-                    Some(true),
-                    "{phase:?} keeps Later disabled after the backdrop"
-                );
-                assert_eq!(
-                    window.find("update-install").label(),
-                    Some("Update"),
-                    "{phase:?} keeps Update after the backdrop"
-                );
-                assert_eq!(
-                    window.find("update-install").disabled(),
-                    Some(true),
-                    "{phase:?} keeps Update disabled after the backdrop"
-                );
+                assert_busy(window, "after the backdrop");
             })
             .unwrap();
         }
@@ -8594,7 +8566,7 @@ mod tests {
                 "the Update trigger keeps its tooltip"
             );
             let at = trigger.bounds().center();
-            pointer_click(window, at, cx);
+            pointer_click_with_drift(window, at, cx);
             window.render_frame(cx);
             assert!(
                 window.try_find("update-install").is_some(),
@@ -8629,7 +8601,7 @@ mod tests {
             assert_eq!(trigger.label(), Some("Downloads"));
             assert_eq!(trigger.description(), Some("Downloads"));
             let at = trigger.bounds().center();
-            pointer_click(window, at, cx);
+            pointer_click_with_drift(window, at, cx);
             window.render_frame(cx);
             assert!(
                 window.try_find("queue-resume-0").is_some(),

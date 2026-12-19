@@ -346,25 +346,43 @@ pub mod dev {
     /// `BEDUB_FAKE_UPDATE`: `ready`, `fail` or `success`.
     pub const ENV: &str = "BEDUB_FAKE_UPDATE";
 
-    /// The fake newer Release, or `None` when the env var is unset or unknown.
-    pub fn release() -> Option<Release> {
-        let value = std::env::var(ENV).ok();
-        release_for(value.as_deref())
+    /// A debug-only fake Update mode accepted from `BEDUB_FAKE_UPDATE`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Mode {
+        Ready,
+        Fail,
+        Success,
     }
 
-    pub(super) fn release_for(value: Option<&str>) -> Option<Release> {
-        let value = value?;
-        matches!(value, "ready" | "fail" | "success").then(|| Release {
-            version: Version::parse("9.9.9").expect("fake version parses"),
-            notes: "### Added\n- Simulated update for visual testing.\n- Release notes render like a real Release."
-                .into(),
-            setup: Asset {
-                name: "bedub-9.9.9-windows-x64-setup.exe".into(),
-                url: String::new(),
-                bytes: 10 * 1024 * 1024,
-            },
-            checksums_url: String::new(),
-        })
+    impl Mode {
+        /// Parses `ready`, `fail` or `success`; unset or unknown values are `None`.
+        pub fn parse(value: Option<&str>) -> Option<Self> {
+            match value? {
+                "ready" => Some(Self::Ready),
+                "fail" => Some(Self::Fail),
+                "success" => Some(Self::Success),
+                _ => None,
+            }
+        }
+
+        fn release() -> Release {
+            Release {
+                version: Version::parse("9.9.9").expect("fake version parses"),
+                notes: "### Added\n- Simulated update for visual testing.\n- Release notes render like a real Release."
+                    .into(),
+                setup: Asset {
+                    name: "bedub-9.9.9-windows-x64-setup.exe".into(),
+                    url: String::new(),
+                    bytes: 10 * 1024 * 1024,
+                },
+                checksums_url: String::new(),
+            }
+        }
+    }
+
+    /// The fake newer Release, or `None` when the env var is unset or unknown.
+    pub fn release() -> Option<Release> {
+        Mode::parse(std::env::var(ENV).ok().as_deref()).map(|_| Mode::release())
     }
 
     /// Ticks fake progress for about a second, then fails for `fail` or succeeds.
@@ -379,7 +397,10 @@ pub mod dev {
             std::thread::sleep(Duration::from_millis(100));
             progress.store(release.setup.bytes * step / STEPS, Ordering::Relaxed);
         }
-        if std::env::var(ENV).as_deref() == Ok("fail") {
+        if matches!(
+            Mode::parse(std::env::var(ENV).ok().as_deref()),
+            Some(Mode::Fail)
+        ) {
             return Err("The update download failed (simulated).".to_owned());
         }
         Ok(dir.join(&release.setup.name))
@@ -629,10 +650,10 @@ mod tests {
     #[cfg(debug_assertions)]
     fn fake_update_accepts_only_known_values() {
         for value in ["ready", "fail", "success"] {
-            assert!(dev::release_for(Some(value)).is_some(), "{value}");
+            assert!(dev::Mode::parse(Some(value)).is_some(), "{value}");
         }
         for value in [None, Some(""), Some("other")] {
-            assert!(dev::release_for(value).is_none(), "{value:?}");
+            assert!(dev::Mode::parse(value).is_none(), "{value:?}");
         }
     }
 
