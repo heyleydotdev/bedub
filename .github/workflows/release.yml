@@ -1,0 +1,58 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check tag matches Cargo.toml
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          cargo_version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)
+          if [ "$version" != "$cargo_version" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match Cargo.toml version $cargo_version"
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Build release
+        run: cargo build --release --locked
+      - name: Install Inno Setup
+        shell: powershell
+        run: choco install innosetup -y --no-progress
+      - name: Build installer
+        shell: bash
+        run: |
+          test -f target/release/DirectML.dll
+          iscc=$(find "/c/Program Files (x86)" "/c/Program Files" -maxdepth 2 -iname ISCC.exe 2>/dev/null | head -1)
+          test -n "$iscc" || { echo "ISCC.exe not found"; exit 1; }
+          "$iscc" "/DAppVersion=$VERSION" installer/bedub.iss
+      - name: Checksums
+        shell: bash
+        run: |
+          cd dist
+          sha256sum "bedub-$VERSION-windows-x64-setup.exe" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Release notes
+        shell: bash
+        run: |
+          awk -v version="$VERSION" 'index($0, "## " version " ") == 1 { found = 1; next } found && /^## / { exit } found { print }' CHANGELOG.md > release-notes.md
+          grep -q '[^[:space:]]' release-notes.md || { echo "CHANGELOG.md has no non-empty section for $VERSION"; exit 1; }
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            "dist/bedub-$VERSION-windows-x64-setup.exe" \
+            "dist/SHA256SUMS.txt" \
+            --title "Bedub $VERSION" \
+            --notes-file release-notes.md

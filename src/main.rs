@@ -1,5 +1,6 @@
 mod app;
 mod assets;
+mod changelog;
 mod downloads;
 mod export;
 mod line_dialog;
@@ -20,6 +21,7 @@ mod test_voice;
 mod theme;
 mod time_input;
 mod transliterate;
+mod update;
 mod wav;
 
 use app::{bind_keys, BedubApp, APP_NAME};

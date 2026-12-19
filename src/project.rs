@@ -84,7 +84,7 @@ pub fn app_data_dir() -> PathBuf {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
         .unwrap_or_else(|| PathBuf::from("."))
-        .join("Bedub")
+        .join("com.heyleydotdev.bedub")
 }
 
 /// One folder per project, each holding `project.json`. Projects live in the default
@@ -356,6 +356,11 @@ mod tests {
             updated_at,
             script: Vec::new(),
         }
+    }
+
+    #[test]
+    fn app_data_dir_uses_the_reverse_dns_folder() {
+        assert!(app_data_dir().ends_with("com.heyleydotdev.bedub"));
     }
 
     fn temp_store(label: &str) -> (Store, PathBuf) {

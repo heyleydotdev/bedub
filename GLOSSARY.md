@@ -236,6 +236,52 @@ The interval between asking to remove a Model's downloaded files and their being
 Model shows this state until it ends.
 _Avoid_: Deleting, cleaning up
 
+**App data**:
+Bedub's per-user data folder, `%APPDATA%\com.heyleydotdev.bedub`, holding Projects, the
+Project location index, Models, Synthesis output, settings and Logs. There is no migration
+from the former `%APPDATA%\Bedub` folder; existing data there must be moved manually.
+_Avoid_: Save folder, cache, config dir
+
+**Release**:
+A published version of Bedub on GitHub Releases: its Windows setup installer and checksum
+file, with the matching Changelog section as release notes.
+_Avoid_: Build, version, update
+
+**Update**:
+A newer Release than the version running: Bedub checks GitHub Releases at startup and every
+four hours while running, and offers an Update when a newer stable Release carries an
+installer and checksum file.
+_Avoid_: Upgrade, patch, download
+
+**Update trigger**:
+The title bar's arrow-up control immediately before the Download queue trigger and the
+window controls, shown only while an Update is available. It opens the Update dialog.
+_Avoid_: Update button, notification badge, upgrade icon
+
+**Update dialog**:
+The modal opened by the Update trigger: it names the newer version, shows its Release notes,
+and offers Later and Update. Update downloads the installer with progress, verifies its
+checksum and size, saves the Script, starts the installer and exits so the installer can
+relaunch Bedub; downloading and installing lock the dialog, and failures stay inline with
+Retry.
+_Avoid_: Updater, download window, patch dialog
+
+**Changelog**:
+The record of what each Release changed, kept newest first in the repository and bundled
+into the app.
+_Avoid_: Release history, news feed, updates list
+
+**Changelog page**:
+The screen opened from Help > Changelog that shows the bundled Changelog offline.
+_Avoid_: What's new dialog, release notes page
+
+**Installer**:
+The per-user Windows setup program built for a Release: it installs `bedub.exe` and the
+DirectML runtime under the user's Programs folder, adds a Start Menu shortcut and
+uninstaller, replaces an installed version in place without touching user data, and on
+interactive uninstall asks whether to delete Bedub's Projects, Models, settings and logs.
+_Avoid_: Updater, package, portable zip
+
 **Title-bar menu**:
 One of the File, Edit and Help menus in the app's title bar: a trigger and the panel of
 app-wide actions it opens. Its contents and availability depend on whether a Project is
