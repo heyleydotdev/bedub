@@ -4479,16 +4479,21 @@ impl BedubApp {
             .small()
             .size(TITLE_BAR_HEIGHT)
             .rounded(ButtonRounded::None)
-            .occlude()
             .icon(Icon::new(IconName::ArrowDown).text_color(color))
             .tooltip("Downloads")
             .accessibility_label("Downloads");
 
-        Popover::new("downloads-popover")
-            .anchor(Anchor::TopRight)
-            .w(px(QUEUE_WIDTH))
-            .trigger(trigger)
-            .child(self.download_queue(cx))
+        // Occlude the wrapper, not the trigger: the popover listens for the press on
+        // its own wrapper, and blocking that would keep the queue from opening.
+        div()
+            .occlude()
+            .child(
+                Popover::new("downloads-popover")
+                    .anchor(Anchor::TopRight)
+                    .w(px(QUEUE_WIDTH))
+                    .trigger(trigger)
+                    .child(self.download_queue(cx)),
+            )
             .into_any_element()
     }
 
@@ -6365,6 +6370,19 @@ mod tests {
     use tracing_subscriber::layer::SubscriberExt as _;
 
     const UI_TIMEOUT: Duration = Duration::from_secs(1);
+
+    /// Clicks a rendered position through pointer events, with a one-pixel hand drift.
+    fn pointer_click(
+        window: &mut gpui_kit::Window,
+        position: gpui_kit::Point<gpui_kit::Pixels>,
+        cx: &mut gpui_kit::App,
+    ) {
+        let drift = point(position.x + px(1.), position.y);
+        window.pointer_move(position, None, cx);
+        window.pointer_down(position, MouseButton::Left, cx);
+        window.pointer_move(drift, Some(MouseButton::Left), cx);
+        window.pointer_up(drift, MouseButton::Left, cx);
+    }
 
     /// Whether the last drawn frame paints this text.
     fn drawn(window: &gpui_kit::Window, text: &str) -> bool {
@@ -8551,6 +8569,71 @@ mod tests {
             assert!(
                 gap >= px(0.) && gap <= px(1.),
                 "the Update trigger sits immediately before the downloads trigger: {gap:?}"
+            );
+        })
+        .unwrap();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[gpui_kit::test]
+    async fn pointer_click_on_the_rendered_update_trigger_opens_the_update_dialog(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, app) = open_bedub(cx);
+        app.update(cx, |app, _| {
+            app.update_available = Some(test_update_release());
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let trigger = window.find("update-available");
+            assert_eq!(trigger.label(), Some("Update available"));
+            assert_eq!(
+                trigger.description(),
+                Some("Update available"),
+                "the Update trigger keeps its tooltip"
+            );
+            let at = trigger.bounds().center();
+            pointer_click(window, at, cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find("update-install").is_some(),
+                "a pointer click on the rendered Update trigger opens the Update dialog"
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn pointer_click_on_the_rendered_downloads_trigger_opens_the_download_queue(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, app) = open_bedub(cx);
+        let root =
+            std::env::temp_dir().join(format!("bedub-downloads-trigger-click-{}", now_millis()));
+        let model = &models::CATALOGUE[0];
+        let model_dir = root.join(model.repo);
+        fs::create_dir_all(&model_dir).unwrap();
+        fs::write(
+            model_dir.join(format!("{}.part", model.files[0].name)),
+            b"x",
+        )
+        .unwrap();
+        app.update(cx, |app, _| {
+            app.downloads = Downloads::at(root.clone(), "http://127.0.0.1:1");
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let trigger = window.find("downloads");
+            assert_eq!(trigger.label(), Some("Downloads"));
+            assert_eq!(trigger.description(), Some("Downloads"));
+            let at = trigger.bounds().center();
+            pointer_click(window, at, cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find("queue-resume-0").is_some(),
+                "a pointer click on the rendered Downloads trigger opens the Download queue"
             );
         })
         .unwrap();

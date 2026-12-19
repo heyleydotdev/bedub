@@ -163,7 +163,7 @@ Bare names = cx.theme() tokens.
 
 - TitleBar::window_options() hides native bar; TitleBar bg(secondary) border_color(border); app name text_base HEADING_WEIGHT; menus; update trigger before queue trigger end; window controls end.
 - Nav: nav_button_style(cx) foreground, hover secondary_hover, active secondary_active; .small().w/h(TITLE_BAR_HEIGHT).rounded(ButtonRounded::None).occlude(); Back/Forward tooltip+label, disabled at ends.
-- Update trigger: ghost small w/h TITLE_BAR_HEIGHT rounded(ButtonRounded::None), IconName::ArrowUp with info colour, tooltip/aria `Update available`, id `update-available`; shown only while a newer Release is available; opens Update dialog.
+- Update trigger: ghost small w/h TITLE_BAR_HEIGHT rounded(ButtonRounded::None).occlude(), IconName::RefreshCw with info colour, tooltip/aria `Update available`, id `update-available`; shown only while a newer Release is available; opens Update dialog.
 
 ### Page header and Filters
 
@@ -202,5 +202,5 @@ Bare names = cx.theme() tokens.
 - Player: shared `player::player_box` used by Test voice and Line dialog; focusable outer box id `{play_id}-box` track_focus with focus ring; optional leading control before Play/Pause (Line dialog Render line button); 28px circular ghost Play/Pause via `row_control_button`, tooltip/accessibility `Play (Space)`/`Pause (Space)`; Slider label `Playback position — Left and Right seek 5 seconds`; times text_sm STATUS_FONT; box p_3 bg(muted), inactive opacity(0.5), inline error; waveform 56-point natural `LineChart`, fixed y 0..1 with 2px padding, full curve foreground 0.2 + played prefix foreground, non-interactive/no axes/grid/tooltip/appear, tick 50ms; seek drag pauses and release seeks then resumes only if playing; `player_key` maps unmodified Space/Left/Right; shortcuts active when player contains focus or audio is playing outside text fields, 5s clamped seek keeps play/pause state, inactive ignores.
 - LinePlayer: one shared line playback entity in app; row Play starts at 0/Stop resets, dialog Play/Pause/seek; progress_for_line; seek_by steps/clamps while keeping pause state; at most one line loaded; playback errors become inline dialog error or Editor danger band. TestVoice mirrors seek/Space handling in its own player state.
 - Sidebar::new("settings-sidebar") collapsible(false) w(px(SETTINGS_SIDEBAR_WIDTH)) 240.0; SidebarMenu/SidebarMenuItem icon+active.
-- Queue trigger ghost small TITLE_BAR_HEIGHT; popover Anchor::TopRight QUEUE_WIDTH 340.0; tone danger/info/warning. Update trigger sits immediately before it when available; Queue hidden while nothing unfinished.
+- Queue trigger: wrapper `.occlude()`, trigger ghost small TITLE_BAR_HEIGHT; popover Anchor::TopRight QUEUE_WIDTH 340.0; tone danger/info/warning. Update trigger sits immediately before it when available; Queue hidden while nothing unfinished.
 - Changelog blocks: heading ≤2 text_base HEADING_WEIGHT; deeper headings text_sm HEADING_WEIGHT muted; paragraph/bullet text_sm foreground; bullets 2px gap with muted dot; bundled CHANGELOG.md parsed without Markdown dependency.
