@@ -254,7 +254,7 @@ installer and checksum file.
 _Avoid_: Upgrade, patch, download
 
 **Update trigger**:
-The title bar's arrow-up control immediately before the Download queue trigger and the
+The title bar's refresh control immediately before the Download queue trigger and the
 window controls, shown only while an Update is available. It opens the Update dialog.
 _Avoid_: Update button, notification badge, upgrade icon
 
