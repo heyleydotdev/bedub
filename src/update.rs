@@ -348,11 +348,12 @@ pub mod dev {
 
     /// The fake newer Release, or `None` when the env var is unset or unknown.
     pub fn release() -> Option<Release> {
-        let value = std::env::var(ENV).ok()?;
-        release_for(&value)
+        let value = std::env::var(ENV).ok();
+        release_for(value.as_deref())
     }
 
-    pub(super) fn release_for(value: &str) -> Option<Release> {
+    pub(super) fn release_for(value: Option<&str>) -> Option<Release> {
+        let value = value?;
         matches!(value, "ready" | "fail" | "success").then(|| Release {
             version: Version::parse("9.9.9").expect("fake version parses"),
             notes: "### Added\n- Simulated update for visual testing.\n- Release notes render like a real Release."
@@ -628,10 +629,11 @@ mod tests {
     #[cfg(debug_assertions)]
     fn fake_update_accepts_only_known_values() {
         for value in ["ready", "fail", "success"] {
-            assert!(dev::release_for(value).is_some(), "{value}");
+            assert!(dev::release_for(Some(value)).is_some(), "{value}");
         }
-        assert!(dev::release_for("").is_none());
-        assert!(dev::release_for("other").is_none());
+        for value in [None, Some(""), Some("other")] {
+            assert!(dev::release_for(value).is_none(), "{value:?}");
+        }
     }
 
     #[test]
