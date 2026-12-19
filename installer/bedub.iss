@@ -57,7 +57,7 @@ begin
   if CurUninstallStep = usUninstall then
   begin
     if (not UninstallSilent) and
-       (MsgBox('Also delete your Bedub projects, models and settings?' + #13#10 +
+       (MsgBox('Also delete your Bedub projects, models, settings and logs?' + #13#10 +
                'Choose No to keep them for later.',
                mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES) then
     begin

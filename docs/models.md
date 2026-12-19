@@ -3,7 +3,8 @@
 The Model catalogue: download the Sinhala speech Models Bedub can run.
 
 Downloads go to `<app-data>/com.heyleydotdev.bedub/models/<repository>/` (APPDATA on Windows,
-`~/.local/share` elsewhere) and survive restarts.
+`~/.local/share` elsewhere) and survive restarts. There is no migration from the old
+`%APPDATA%\Bedub` folder; Models stored there must be moved manually.
 
 ## Layout
 

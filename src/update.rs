@@ -41,6 +41,7 @@ pub struct Version {
 }
 
 impl Version {
+    /// Parses an optional `v` followed by three numeric `MAJOR.MINOR.PATCH` parts, or `None`.
     pub fn parse(text: &str) -> Option<Self> {
         let text = text.trim().strip_prefix('v').unwrap_or(text.trim());
         let mut parts = text.split('.');
@@ -85,7 +86,6 @@ impl Phase {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Release {
     pub version: Version,
-    pub tag: String,
     pub notes: String,
     pub setup: Asset,
     pub checksums_url: String,
@@ -170,7 +170,6 @@ pub fn newer_release(json: &str, current: Version) -> Result<Option<Release>, St
     };
     Ok(Some(Release {
         version,
-        tag: release.tag_name.trim().to_owned(),
         notes: release.body,
         setup: Asset {
             name: setup.name.clone(),
@@ -288,13 +287,13 @@ fn fetch_to_part(
         hasher.update(&chunk[..read]);
         received += read as u64;
         progress.fetch_max(received, Ordering::Relaxed);
-        if release.setup.bytes > 0 && received > release.setup.bytes {
+        if received > release.setup.bytes {
             return Err("The update download was larger than expected.".to_owned());
         }
     }
     out.sync_all()
         .map_err(|error| format!("Could not finish writing the update: {error}"))?;
-    if release.setup.bytes > 0 && received != release.setup.bytes {
+    if received != release.setup.bytes {
         return Err(format!(
             "The update download stopped after {received} of {} bytes.",
             release.setup.bytes
@@ -388,7 +387,6 @@ mod tests {
             .unwrap()
             .expect("0.2.0 is newer");
         assert_eq!(newer.version, Version::parse("0.2.0").unwrap());
-        assert_eq!(newer.tag, "v0.2.0");
         assert_eq!(newer.notes, "### Added\n- Updates");
         assert_eq!(newer.setup.bytes, 123);
         assert_eq!(newer.setup.name, "bedub-0.2.0-windows-x64-setup.exe");
@@ -438,8 +436,11 @@ mod tests {
         dir
     }
 
-    /// Serves named routes over HTTP for a fixed number of requests.
-    fn serve(routes: Vec<(&'static str, Vec<u8>)>, requests: usize) -> (String, JoinHandle<()>) {
+    /// Serves named routes with status codes over HTTP for a fixed number of requests.
+    fn serve(
+        routes: Vec<(&'static str, u16, Vec<u8>)>,
+        requests: usize,
+    ) -> (String, JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let handle = thread::spawn(move || {
@@ -448,13 +449,18 @@ mod tests {
                     break;
                 };
                 let path = read_request_path(&stream);
-                let body = routes
+                let (status, body) = routes
                     .iter()
-                    .find(|(route, _)| *route == path)
-                    .map(|(_, body)| body.clone())
-                    .unwrap_or_default();
+                    .find(|(route, _, _)| *route == path)
+                    .map(|(_, status, body)| (*status, body.clone()))
+                    .unwrap_or((404, Vec::new()));
+                let reason = match status {
+                    200 => "OK",
+                    404 => "Not Found",
+                    _ => "Error",
+                };
                 let head = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
                 );
                 let _ = stream.write_all(head.as_bytes());
@@ -484,7 +490,6 @@ mod tests {
     fn release_for(base: &str, setup_bytes: u64) -> Release {
         Release {
             version: Version::parse("0.2.0").unwrap(),
-            tag: "v0.2.0".into(),
             notes: String::new(),
             setup: Asset {
                 name: "bedub-0.2.0-windows-x64-setup.exe".into(),
@@ -497,15 +502,14 @@ mod tests {
 
     #[test]
     fn downloads_and_verifies_the_installer() {
+        // SHA-256 of "installer bytes", from an independent worked example.
         let bytes = b"installer bytes".to_vec();
-        let sums = format!(
-            "{:x}  bedub-0.2.0-windows-x64-setup.exe\n",
-            Sha256::digest(&bytes)
-        );
+        let sums =
+            "e34210a6de4f653edf588301431c3d69a633638cbf587345cc50a7fed9f38f4c  bedub-0.2.0-windows-x64-setup.exe\n";
         let (base, handle) = serve(
             vec![
-                ("/SHA256SUMS.txt", sums.into_bytes()),
-                ("/bedub-0.2.0-windows-x64-setup.exe", bytes.clone()),
+                ("/SHA256SUMS.txt", 200, sums.as_bytes().to_vec()),
+                ("/bedub-0.2.0-windows-x64-setup.exe", 200, bytes.clone()),
             ],
             2,
         );
@@ -525,8 +529,8 @@ mod tests {
         let sums = format!("{}  bedub-0.2.0-windows-x64-setup.exe\n", "0".repeat(64));
         let (base, handle) = serve(
             vec![
-                ("/SHA256SUMS.txt", sums.into_bytes()),
-                ("/bedub-0.2.0-windows-x64-setup.exe", bytes.clone()),
+                ("/SHA256SUMS.txt", 200, sums.into_bytes()),
+                ("/bedub-0.2.0-windows-x64-setup.exe", 200, bytes.clone()),
             ],
             2,
         );
@@ -535,6 +539,68 @@ mod tests {
         let progress = AtomicU64::new(0);
         let error = download(&release, &dir, &progress).unwrap_err();
         assert!(error.contains("checksum"), "{error}");
+        assert!(!dir.join(&release.setup.name).exists());
+        assert!(!dir.join(format!("{}.part", release.setup.name)).exists());
+        handle.join().unwrap();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_size_mismatch_discards_the_partial_installer() {
+        let bytes = b"installer bytes".to_vec();
+        let sums = "e34210a6de4f653edf588301431c3d69a633638cbf587345cc50a7fed9f38f4c  bedub-0.2.0-windows-x64-setup.exe\n";
+        for declared in [0, bytes.len() as u64 - 1, bytes.len() as u64 + 1] {
+            let (base, handle) = serve(
+                vec![
+                    ("/SHA256SUMS.txt", 200, sums.as_bytes().to_vec()),
+                    ("/bedub-0.2.0-windows-x64-setup.exe", 200, bytes.clone()),
+                ],
+                2,
+            );
+            let release = release_for(&base, declared);
+            let dir = temp_dir(&format!("size-{declared}"));
+            let progress = AtomicU64::new(0);
+            let error = download(&release, &dir, &progress).unwrap_err();
+            assert!(error.contains("update download"), "{declared}: {error}");
+            assert!(!dir.join(&release.setup.name).exists());
+            assert!(!dir.join(format!("{}.part", release.setup.name)).exists());
+            handle.join().unwrap();
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn http_failures_leave_no_installer_or_partial_file() {
+        // The checksum request answers 404.
+        let bytes = b"installer bytes".to_vec();
+        let (base, handle) = serve(
+            vec![("/bedub-0.2.0-windows-x64-setup.exe", 200, bytes.clone())],
+            1,
+        );
+        let release = release_for(&base, bytes.len() as u64);
+        let dir = temp_dir("http-checksum");
+        let progress = AtomicU64::new(0);
+        let error = download(&release, &dir, &progress).unwrap_err();
+        assert!(error.contains("404"), "{error}");
+        assert!(!dir.join(&release.setup.name).exists());
+        assert!(!dir.join(format!("{}.part", release.setup.name)).exists());
+        handle.join().unwrap();
+        let _ = fs::remove_dir_all(dir);
+
+        // The checksum answers 200, then the setup request answers 500.
+        let sums = "e34210a6de4f653edf588301431c3d69a633638cbf587345cc50a7fed9f38f4c  bedub-0.2.0-windows-x64-setup.exe\n";
+        let (base, handle) = serve(
+            vec![
+                ("/SHA256SUMS.txt", 200, sums.as_bytes().to_vec()),
+                ("/bedub-0.2.0-windows-x64-setup.exe", 500, Vec::new()),
+            ],
+            2,
+        );
+        let release = release_for(&base, bytes.len() as u64);
+        let dir = temp_dir("http-setup");
+        let progress = AtomicU64::new(0);
+        let error = download(&release, &dir, &progress).unwrap_err();
+        assert!(error.contains("500"), "{error}");
         assert!(!dir.join(&release.setup.name).exists());
         assert!(!dir.join(format!("{}.part", release.setup.name)).exists());
         handle.join().unwrap();

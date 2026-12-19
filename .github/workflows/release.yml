@@ -13,8 +13,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Setup sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
       - name: Check tag matches Cargo.toml
         shell: bash
         run: |
@@ -47,7 +45,7 @@ jobs:
         shell: bash
         run: |
           awk -v version="$VERSION" 'index($0, "## " version " ") == 1 { found = 1; next } found && /^## / { exit } found { print }' CHANGELOG.md > release-notes.md
-          test -s release-notes.md || { echo "CHANGELOG.md has no section for $VERSION"; exit 1; }
+          grep -q '[^[:space:]]' release-notes.md || { echo "CHANGELOG.md has no non-empty section for $VERSION"; exit 1; }
       - name: Publish GitHub Release
         shell: bash
         env:

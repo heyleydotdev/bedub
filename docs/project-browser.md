@@ -39,6 +39,7 @@ Entry screen of Bedub. Premiere-Pro-like structure, minimal behavior.
 - `<id>` is generated from the creation time in milliseconds (bumped if that id is taken); it never changes, so rename never moves files.
 - `project.json` fields: `id`, `name`, `created_at`, `updated_at` (Unix epoch milliseconds), and `script` (the ordered Script lines, absent in files written before Scripts existed). Each line is `{ text, start_ms, end_ms, voice }`; files from before timed lines store strings, which load as text-only lines. Voices and models are not stored at the Project level yet.
 - "Last modified" is shown relative (`just now`, `5m ago`, `3h ago`, `2d ago`); no absolute date formatting yet.
+- There is no migration from the old `%APPDATA%\Bedub` folder; existing data there stays untouched until moved manually.
 
 ## Out of scope (v1)
 

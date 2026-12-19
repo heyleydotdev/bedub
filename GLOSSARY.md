@@ -236,6 +236,12 @@ The interval between asking to remove a Model's downloaded files and their being
 Model shows this state until it ends.
 _Avoid_: Deleting, cleaning up
 
+**App data**:
+Bedub's per-user data folder, `%APPDATA%\com.heyleydotdev.bedub`, holding Projects, the
+Project location index, Models, Synthesis output, settings and Logs. There is no migration
+from the former `%APPDATA%\Bedub` folder; existing data there must be moved manually.
+_Avoid_: Save folder, cache, config dir
+
 **Release**:
 A published version of Bedub on GitHub Releases: its Windows setup installer and checksum
 file, with the matching Changelog section as release notes.

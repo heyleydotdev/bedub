@@ -11,7 +11,9 @@ Bedub is Windows x64 only and ships a statically linked ONNX Runtime plus a
 for users to learn that a newer version exists or install it without re-downloading the
 project. Users also keep Projects, Models, settings and logs under the reverse-DNS folder
 `%APPDATA%\com.heyleydotdev.bedub`, outside the install folder, so updates and uninstalls
-must not silently destroy them and another Bedub cannot collide with them.
+must not silently destroy them and another Bedub cannot collide with them. There is no
+migration from the old `%APPDATA%\Bedub` folder; existing local data there stays untouched
+and must be moved manually.
 
 ## Decision
 
@@ -40,6 +42,14 @@ must not silently destroy them and another Bedub cannot collide with them.
 - Update check and download use the existing `ureq` and `sha2` dependencies. The installer
   build uses Inno Setup only in CI. Builds and installers stay unsigned and have no custom
   icon yet.
+
+## Release checklist
+
+1. Bump the version in `Cargo.toml`.
+2. Add a matching `## <version> ` section to `CHANGELOG.md`.
+3. Push the `v<version>` tag.
+4. Verify the published GitHub Release carries the installer, `SHA256SUMS.txt` and the
+   matching Changelog section.
 
 ## Considered Options
 

@@ -68,7 +68,16 @@ cargo test --locked
 4. Use **Render** for all unrendered lines and **Export** to save the joined audio where you choose.
 5. Test a downloaded voice with arbitrary Sinhala text from **Settings → Models → Test voice**.
 
-App logs live under `%APPDATA%/com.heyleydotdev.bedub/logs/`. Settings and custom project locations are kept in the same app-data folder.
+App logs live under `%APPDATA%/com.heyleydotdev.bedub/logs/`. Settings and custom project locations are kept in the same app-data folder. There is no migration from the old `%APPDATA%\Bedub` folder; existing data there stays untouched until moved manually.
+
+## Releasing
+
+1. Bump the version in `Cargo.toml`.
+2. Add a matching `## <version> ` section to `CHANGELOG.md`.
+3. Push the `v<version>` tag.
+4. Verify the published GitHub Release carries the installer, `SHA256SUMS.txt` and the matching Changelog section.
+
+The workflow rejects a tag whose version differs from `Cargo.toml` or has no non-empty Changelog section.
 
 ## Documentation
 

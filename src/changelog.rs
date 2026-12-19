@@ -34,6 +34,7 @@ pub fn bundled() -> &'static [Block] {
     })
 }
 
+/// Parses headings, paragraphs and bullet lists into blocks in source order.
 pub fn parse(markdown: &str) -> Vec<Block> {
     let mut blocks = Vec::new();
     let mut paragraph = Vec::new();
@@ -88,7 +89,7 @@ fn heading(line: &str) -> Option<(u8, &str)> {
 }
 
 /// Renders parsed blocks as a vertical column for the Changelog page and update dialog.
-pub fn blocks(blocks: &[Block], cx: &App) -> AnyElement {
+pub fn render_blocks(blocks: &[Block], cx: &App) -> AnyElement {
     let mut column = div()
         .flex()
         .flex_col()

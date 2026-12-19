@@ -1242,6 +1242,8 @@ pub struct BedubApp {
     update_download: update::DownloadFn,
     /// Starts the downloaded installer; tests swap in a fake.
     update_installer: update::InstallFn,
+    /// Asks the platform to quit; tests swap in a fake to observe the update handoff.
+    update_quit: fn(&mut App),
     downloads: Downloads,
     downloads_ticking: bool,
     /// The engine that owns the ONNX session; it lives as long as the app.
@@ -1490,6 +1492,7 @@ impl BedubApp {
             update_checking: false,
             update_download: update::download,
             update_installer: update::launch_installer,
+            update_quit: |cx| cx.quit(),
             downloads: Downloads::load(),
             downloads_ticking: false,
             synthesis: Synthesis::load(),
@@ -1534,7 +1537,7 @@ impl BedubApp {
     /// Startup work with side effects; the window calls this once the app exists,
     /// while tests keep their fake downloads untouched.
     pub fn start(&mut self, cx: &mut Context<Self>) {
-        if !cfg!(debug_assertions) {
+        if !cfg!(debug_assertions) && !cfg!(test) {
             self.start_update_checker(cx);
         }
         if self.settings.resume_downloads && self.downloads.resume_paused() {
@@ -2866,147 +2869,9 @@ impl BedubApp {
                     state.update_progress.load(Ordering::Relaxed),
                 )
             };
-            let notes = changelog::parse(&release.notes);
             let busy = phase.busy();
-
-            let mut body = div()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .w_full()
-                .font_weight(BODY_WEIGHT)
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            Label::new(format!("Bedub {} is available.", release.version))
-                                .text_base()
-                                .font_weight(HEADING_WEIGHT),
-                        )
-                        .child(
-                            Label::new(format!("You have Bedub {}.", env!("CARGO_PKG_VERSION")))
-                                .text_sm()
-                                .text_color(cx.theme().muted_foreground),
-                        ),
-                );
-            if !notes.is_empty() {
-                body = body.child(
-                    div()
-                        .id("update-notes")
-                        .max_h(px(220.))
-                        .overflow_y_scroll()
-                        .pr_1()
-                        .child(changelog::blocks(&notes, cx)),
-                );
-            }
-            match &phase {
-                update::Phase::Downloading | update::Phase::Installing => {
-                    let total = release.setup.bytes;
-                    let received = received.min(total);
-                    let percent = if total == 0 {
-                        0.
-                    } else {
-                        (received as f64 * 100. / total as f64) as f32
-                    };
-                    let label = if matches!(phase, update::Phase::Installing) {
-                        "Installing update\u{2026}".to_owned()
-                    } else {
-                        format!(
-                            "Downloading update\u{2026} {} of {}",
-                            models::format_mb(received),
-                            models::format_mb(total)
-                        )
-                    };
-                    body = body.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .w_full()
-                            .child(
-                                Label::new(label)
-                                    .text_sm()
-                                    .text_color(cx.theme().muted_foreground),
-                            )
-                            .child(
-                                Progress::new(ElementId::Name("update-progress".into()))
-                                    .accessibility_label("Update download progress")
-                                    .value(percent),
-                            ),
-                    );
-                }
-                update::Phase::Failed(error) => {
-                    body = body.child(
-                        div()
-                            .id("update-error")
-                            .test_support()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .w_full()
-                            .rounded(cx.theme().radius)
-                            .border_1()
-                            .border_color(cx.theme().border)
-                            .bg(cx.theme().muted)
-                            .p_3()
-                            .child(
-                                Label::new("The update could not be installed")
-                                    .text_sm()
-                                    .font_weight(HEADING_WEIGHT)
-                                    .text_color(cx.theme().danger),
-                            )
-                            .child(
-                                Label::new(error.clone())
-                                    .text_sm()
-                                    .text_color(cx.theme().danger),
-                            ),
-                    );
-                }
-                update::Phase::Ready => {}
-            }
-
-            let later = Button::new("update-later")
-                .label("Later")
-                .disabled(busy)
-                .on_click(|_, window, cx| window.close_dialog(cx))
-                .into_any_element();
-            let primary = match &phase {
-                update::Phase::Ready => {
-                    let app = owner.clone();
-                    Button::new("update-install")
-                        .primary()
-                        .label("Update")
-                        .on_click(move |_, _, cx| {
-                            app.update(cx, |this, cx| this.start_update_download(cx));
-                        })
-                        .into_any_element()
-                }
-                update::Phase::Failed(_) => {
-                    let app = owner.clone();
-                    Button::new("update-retry")
-                        .primary()
-                        .label("Retry")
-                        .on_click(move |_, _, cx| {
-                            app.update(cx, |this, cx| this.start_update_download(cx));
-                        })
-                        .into_any_element()
-                }
-                update::Phase::Downloading => Button::new("update-working")
-                    .primary()
-                    .icon(IconName::LoaderCircle)
-                    .label("Downloading\u{2026}")
-                    .disabled(true)
-                    .into_any_element(),
-                update::Phase::Installing => Button::new("update-working")
-                    .primary()
-                    .icon(IconName::LoaderCircle)
-                    .label("Installing\u{2026}")
-                    .disabled(true)
-                    .into_any_element(),
-            };
-
+            let body = update_dialog_body(&release, &phase, received, cx);
+            let footer = update_dialog_footer(owner, &phase, busy, cx);
             let cancel_app = app.clone();
             dialog
                 .title("Update Bedub")
@@ -3021,13 +2886,7 @@ impl BedubApp {
                     !owner.read(cx).update_phase.busy()
                 })
                 .child(body)
-                .footer(
-                    dialog_footer(cx)
-                        .mb(px(-DIALOG_PADDING))
-                        .justify_between()
-                        .child(later)
-                        .child(primary),
-                )
+                .footer(footer)
         });
     }
 
@@ -3106,10 +2965,16 @@ impl BedubApp {
     /// Saves the Script, starts the installer and quits so it can replace Bedub.
     fn apply_update(&mut self, installer: &Path, cx: &mut Context<Self>) -> Result<(), String> {
         if !self.save_script() {
-            return Err(self
+            let cause = self
                 .error
                 .clone()
-                .unwrap_or_else(|| "Could not save the Script before updating.".to_owned()));
+                .unwrap_or_else(|| "Could not save the Script before updating.".to_owned());
+            tracing::warn!(
+                source = "app",
+                "Could not save the Script before updating: {}",
+                cause
+            );
+            return Err(cause);
         }
         if let Err(error) = (self.update_installer)(installer) {
             tracing::warn!(
@@ -3120,7 +2985,7 @@ impl BedubApp {
             return Err(error);
         }
         tracing::info!(source = "app", "Starting Bedub update installer");
-        cx.quit();
+        (self.update_quit)(cx);
         Ok(())
     }
 
@@ -3964,12 +3829,12 @@ impl BedubApp {
             .flex_1()
             .min_h(px(0.))
             .overflow_y_scroll()
-            .p_6()
+            .p_4()
             .child(
                 div()
                     .w_full()
                     .max_w(px(720.))
-                    .child(changelog::blocks(changelog::bundled(), cx)),
+                    .child(changelog::render_blocks(changelog::bundled(), cx)),
             );
 
         div()
@@ -5750,6 +5615,184 @@ impl BedubApp {
     }
 }
 
+/// The Update dialog's body: versions, parsed Release notes and phase detail.
+fn update_dialog_body(
+    release: &update::Release,
+    phase: &update::Phase,
+    received: u64,
+    cx: &App,
+) -> Div {
+    let notes = changelog::parse(&release.notes);
+    let mut body = div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .w_full()
+        .font_weight(BODY_WEIGHT)
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    Label::new(format!("Bedub {} is available.", release.version))
+                        .text_base()
+                        .font_weight(HEADING_WEIGHT),
+                )
+                .child(
+                    Label::new(format!("You have Bedub {}.", env!("CARGO_PKG_VERSION")))
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground),
+                ),
+        );
+    if !notes.is_empty() {
+        body = body.child(
+            div()
+                .id("update-notes")
+                .max_h(px(220.))
+                .overflow_y_scroll()
+                .pr_1()
+                .child(changelog::render_blocks(&notes, cx)),
+        );
+    }
+    if let Some(detail) = update_phase_detail(phase, received, release.setup.bytes, cx) {
+        body = body.child(detail);
+    }
+    body
+}
+
+fn update_phase_detail(
+    phase: &update::Phase,
+    received: u64,
+    total: u64,
+    cx: &App,
+) -> Option<AnyElement> {
+    match phase {
+        update::Phase::Downloading | update::Phase::Installing => {
+            Some(update_progress_detail(phase, received, total, cx))
+        }
+        update::Phase::Failed(error) => Some(update_error_box(error, cx)),
+        update::Phase::Ready => None,
+    }
+}
+
+fn update_progress_detail(
+    phase: &update::Phase,
+    received: u64,
+    total: u64,
+    cx: &App,
+) -> AnyElement {
+    let received = received.min(total);
+    let percent = if total == 0 {
+        0.
+    } else {
+        (received as f64 * 100. / total as f64) as f32
+    };
+    let label = if matches!(phase, update::Phase::Installing) {
+        "Installing update\u{2026}".to_owned()
+    } else {
+        format!(
+            "Downloading update\u{2026} {} of {}",
+            models::format_mb(received),
+            models::format_mb(total)
+        )
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .w_full()
+        .child(
+            Label::new(label)
+                .text_sm()
+                .text_color(cx.theme().muted_foreground),
+        )
+        .child(
+            Progress::new(ElementId::Name("update-progress".into()))
+                .accessibility_label("Update download progress")
+                .value(percent),
+        )
+        .into_any_element()
+}
+
+fn update_error_box(error: &str, cx: &App) -> AnyElement {
+    div()
+        .id("update-error")
+        .test_support()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .w_full()
+        .rounded(cx.theme().radius)
+        .border_1()
+        .border_color(cx.theme().border)
+        .bg(cx.theme().muted)
+        .p_3()
+        .child(
+            Label::new("The update could not be installed")
+                .text_sm()
+                .font_weight(HEADING_WEIGHT)
+                .text_color(cx.theme().danger),
+        )
+        .child(
+            Label::new(error.to_owned())
+                .text_sm()
+                .font_family(STATUS_FONT)
+                .text_color(cx.theme().danger),
+        )
+        .into_any_element()
+}
+
+fn update_dialog_footer(
+    app: Entity<BedubApp>,
+    phase: &update::Phase,
+    busy: bool,
+    cx: &App,
+) -> DialogFooter {
+    let later = Button::new("update-later")
+        .label("Later")
+        .disabled(busy)
+        .on_click(|_, window, cx| window.close_dialog(cx))
+        .into_any_element();
+    dialog_footer(cx)
+        .mb(px(-DIALOG_PADDING))
+        .justify_between()
+        .child(later)
+        .child(update_primary_button(app, phase))
+}
+
+fn update_primary_button(app: Entity<BedubApp>, phase: &update::Phase) -> AnyElement {
+    match phase {
+        update::Phase::Ready | update::Phase::Failed(_) => {
+            let (id, label) = if matches!(phase, update::Phase::Ready) {
+                ("update-install", "Update")
+            } else {
+                ("update-retry", "Retry")
+            };
+            Button::new(id)
+                .primary()
+                .label(label)
+                .on_click(move |_, _, cx| {
+                    app.update(cx, |this, cx| this.start_update_download(cx));
+                })
+                .into_any_element()
+        }
+        update::Phase::Downloading | update::Phase::Installing => {
+            let label = if matches!(phase, update::Phase::Installing) {
+                "Installing\u{2026}"
+            } else {
+                "Downloading\u{2026}"
+            };
+            Button::new("update-working")
+                .primary()
+                .icon(IconName::LoaderCircle)
+                .label(label)
+                .disabled(true)
+                .into_any_element()
+        }
+    }
+}
+
 impl Render for BedubApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content = if self.logs_open {
@@ -6317,7 +6360,7 @@ mod tests {
     use std::{
         fs,
         path::{Path, PathBuf},
-        sync::{Arc, Condvar, Mutex},
+        sync::{atomic::Ordering, Arc, Condvar, Mutex},
         time::Duration,
     };
     use tracing_subscriber::layer::SubscriberExt as _;
@@ -8097,7 +8140,9 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    async fn help_changelog_opens_the_bundled_page_and_back_returns(cx: &mut TestAppContext) {
+    async fn help_changelog_opens_the_bundled_page_and_back_forward_and_escape_navigate(
+        cx: &mut TestAppContext,
+    ) {
         let (window, app) = open_bedub(cx);
 
         cx.update_window(window, |_, window, cx| {
@@ -8128,12 +8173,21 @@ mod tests {
             .unwrap();
         cx.wait_for(window, UI_TIMEOUT, |_, cx| !app.read(cx).changelog_open)
             .await;
+
+        cx.update_window(window, |_, window, cx| window.click("nav-forward", cx))
+            .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| app.read(cx).changelog_open)
+            .await;
+
+        cx.update_window(window, |_, window, cx| window.press("escape", cx))
+            .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| !app.read(cx).changelog_open)
+            .await;
     }
 
     fn test_update_release() -> update::Release {
         update::Release {
             version: update::Version::parse("9.9.9").unwrap(),
-            tag: "v9.9.9".into(),
             notes: "A newer thing.".into(),
             setup: update::Asset {
                 name: "bedub-9.9.9-windows-x64-setup.exe".into(),
@@ -8150,6 +8204,28 @@ mod tests {
         _: &std::sync::atomic::AtomicU64,
     ) -> Result<PathBuf, String> {
         Err("The connection failed.".to_owned())
+    }
+
+    static UPDATE_INSTALLER_CALLED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    static UPDATE_QUIT_CALLED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    fn successful_update_download(
+        _: &update::Release,
+        dir: &Path,
+        _: &std::sync::atomic::AtomicU64,
+    ) -> Result<PathBuf, String> {
+        Ok(dir.join("bedub-test-update-setup.exe"))
+    }
+
+    fn successful_update_installer(_: &Path) -> Result<(), String> {
+        UPDATE_INSTALLER_CALLED.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn record_update_quit(_: &mut gpui_kit::App) {
+        UPDATE_QUIT_CALLED.store(true, Ordering::SeqCst);
     }
 
     #[gpui_kit::test]
@@ -8234,6 +8310,152 @@ mod tests {
             let _ = cx;
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn successful_update_download_and_installer_quits(cx: &mut TestAppContext) {
+        UPDATE_INSTALLER_CALLED.store(false, Ordering::SeqCst);
+        UPDATE_QUIT_CALLED.store(false, Ordering::SeqCst);
+        let (window, app) = open_bedub(cx);
+
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, _| {
+                app.update_available = Some(test_update_release());
+                app.update_download = successful_update_download;
+                app.update_installer = successful_update_installer;
+                app.update_quit = record_update_quit;
+            });
+            window.render_frame(cx);
+            window.click("update-available", cx);
+            window.render_frame(cx);
+            window.click("update-install", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |_, _| {
+            UPDATE_QUIT_CALLED.load(Ordering::SeqCst)
+        })
+        .await;
+        assert!(
+            UPDATE_INSTALLER_CALLED.load(Ordering::SeqCst),
+            "the injected installer runs before Bedub quits"
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn ready_update_dialog_shows_running_version_and_dismisses_on_escape_and_backdrop(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, app) = open_bedub(cx);
+        app.update(cx, |app, _| {
+            app.update_available = Some(test_update_release());
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("update-available", cx);
+            window.render_frame(cx);
+            assert!(
+                drawn(
+                    window,
+                    &format!("You have Bedub {}.", env!("CARGO_PKG_VERSION"))
+                ),
+                "the dialog names the running version"
+            );
+            window.press("escape", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            window.try_find("update-install").is_none()
+        })
+        .await;
+
+        cx.update_window(window, |_, window, cx| {
+            window.click("update-available", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("update-install").is_some());
+            window.click_at("dialog", point(px(8.), px(100.)), cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            window.try_find("update-install").is_none()
+        })
+        .await;
+    }
+
+    #[gpui_kit::test]
+    async fn update_dialog_busy_phases_lock_later_escape_and_backdrop(cx: &mut TestAppContext) {
+        let (window, app) = open_bedub(cx);
+        app.update(cx, |app, _| {
+            app.update_available = Some(test_update_release());
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("update-available", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        for phase in [update::Phase::Downloading, update::Phase::Installing] {
+            cx.update_window(window, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    app.update_phase = phase.clone();
+                    cx.notify();
+                });
+                window.render_frame(cx);
+                assert_eq!(
+                    window.find("update-later").disabled(),
+                    Some(true),
+                    "{phase:?} disables Later"
+                );
+                window.press("escape", cx);
+                window.render_frame(cx);
+                assert!(
+                    window.try_find("update-working").is_some(),
+                    "{phase:?} ignores Escape"
+                );
+                window.click_at("dialog", point(px(8.), px(100.)), cx);
+                window.render_frame(cx);
+                assert!(
+                    window.try_find("update-working").is_some(),
+                    "{phase:?} ignores the backdrop"
+                );
+            })
+            .unwrap();
+        }
+    }
+
+    #[gpui_kit::test]
+    async fn update_trigger_sits_immediately_before_the_downloads_trigger(cx: &mut TestAppContext) {
+        let (window, app) = open_bedub(cx);
+        let root = std::env::temp_dir().join(format!("bedub-update-placement-{}", now_millis()));
+        let model = &models::CATALOGUE[0];
+        let model_dir = root.join(model.repo);
+        fs::create_dir_all(&model_dir).unwrap();
+        fs::write(
+            model_dir.join(format!("{}.part", model.files[0].name)),
+            b"x",
+        )
+        .unwrap();
+        app.update(cx, |app, _| {
+            app.downloads = Downloads::at(root.clone(), "http://127.0.0.1:1");
+            app.update_available = Some(test_update_release());
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let update = window.find("update-available").bounds();
+            let downloads = window.find("downloads").bounds();
+            let gap = downloads.left() - update.right();
+            assert!(
+                gap >= px(0.) && gap <= px(1.),
+                "the Update trigger sits immediately before the downloads trigger: {gap:?}"
+            );
+        })
+        .unwrap();
+        let _ = fs::remove_dir_all(root);
     }
 
     #[gpui_kit::test]
