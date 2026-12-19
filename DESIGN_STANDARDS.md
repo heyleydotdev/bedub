@@ -68,7 +68,7 @@ Bedub's dark desktop component library and style rules. Entry: rule, use, semant
 ### Dialog
 
 - **Surface** — popover body; 500px; 16px pad; title/description. Use: forms/info/confirm. Sem: dialog; title; focus trap.
-- **Update dialog** — width 500px; title `Update Bedub`; names available version and running version; scrollable release notes (max 220px, small block renderer); downloading/installing Progress with label; failure muted Cause-style box id `update-error`; footer Later disabled while busy and primary Update/Retry/Downloading…/Installing… (LoaderCircle); busy locks Escape/backdrop; Update trigger opens it. Use: Help update flow. Sem: dialog; busy; inline error.
+- **Update dialog** — width 500px; title `Update Bedub`; names available version and running version; scrollable release notes (max 220px, small block renderer); body alone shows downloading/installing status with Progress and label, or failure muted Cause-style box id `update-error`; footer Later disabled while busy and primary Update enabled when ready, disabled while busy, Retry after failure (no swapped busy label or spinner); busy locks Escape/backdrop; Update trigger opens it. Use: Help update flow. Sem: dialog; busy; inline error.
 - **Form** — first field focused; Edit Project Name preselected; inline error; Cause box. Use: create/edit/export/line. Sem: dialog.
 - **Alert** — footer split equal; Cancel first focused; danger last. Use: delete/cancel/clear. Sem: alertdialog; safe focus.
 - **Footer/Busy** — secondary Footer band, actions only; owned work locks Escape/backdrop/X, Cancel stays, unlocks on confirm. Use: dialog actions; Export/save/delete. Sem: footer; busy.
@@ -98,7 +98,7 @@ Bedub's dark desktop component library and style rules. Entry: rule, use, semant
 ### Sidebar and Frame
 
 - **Settings sidebar** — chrome; 240px; icon items, active state; content beside. Use: Settings. Sem: nav.
-- **Window** — dark; native hidden; TitleBar; app name, Back/Forward, menus, queue trigger at end. Use: frame. Sem: title bar; named controls.
+- **Window** — dark; native hidden; TitleBar; app name, Back/Forward, menus, Update trigger when available before queue trigger at end. Use: frame. Sem: title bar; named controls.
 - **Nav** — square flush TITLE_BAR_HEIGHT; ButtonRounded::None; pointer fill; Back/Forward tooltip+label; disabled at ends. Use: history. Sem: button; disabled.
 - **Separator** — hairline between groups. Use: popovers/menus. Sem: separator.
 
@@ -163,7 +163,7 @@ Bare names = cx.theme() tokens.
 
 - TitleBar::window_options() hides native bar; TitleBar bg(secondary) border_color(border); app name text_base HEADING_WEIGHT; menus; update trigger before queue trigger end; window controls end.
 - Nav: nav_button_style(cx) foreground, hover secondary_hover, active secondary_active; .small().w/h(TITLE_BAR_HEIGHT).rounded(ButtonRounded::None).occlude(); Back/Forward tooltip+label, disabled at ends.
-- Update trigger: ghost small w/h TITLE_BAR_HEIGHT rounded(ButtonRounded::None), IconName::ArrowUp with info colour, tooltip/aria `Update available`, id `update-available`; shown only while a newer Release is available; opens Update dialog.
+- Update trigger: ghost small w/h TITLE_BAR_HEIGHT rounded(ButtonRounded::None).occlude(), IconName::RefreshCw with info colour, tooltip/aria `Update available`, id `update-available`; shown only while a newer Release is available; opens Update dialog.
 
 ### Page header and Filters
 
@@ -202,5 +202,5 @@ Bare names = cx.theme() tokens.
 - Player: shared `player::player_box` used by Test voice and Line dialog; focusable outer box id `{play_id}-box` track_focus with focus ring; optional leading control before Play/Pause (Line dialog Render line button); 28px circular ghost Play/Pause via `row_control_button`, tooltip/accessibility `Play (Space)`/`Pause (Space)`; Slider label `Playback position — Left and Right seek 5 seconds`; times text_sm STATUS_FONT; box p_3 bg(muted), inactive opacity(0.5), inline error; waveform 56-point natural `LineChart`, fixed y 0..1 with 2px padding, full curve foreground 0.2 + played prefix foreground, non-interactive/no axes/grid/tooltip/appear, tick 50ms; seek drag pauses and release seeks then resumes only if playing; `player_key` maps unmodified Space/Left/Right; shortcuts active when player contains focus or audio is playing outside text fields, 5s clamped seek keeps play/pause state, inactive ignores.
 - LinePlayer: one shared line playback entity in app; row Play starts at 0/Stop resets, dialog Play/Pause/seek; progress_for_line; seek_by steps/clamps while keeping pause state; at most one line loaded; playback errors become inline dialog error or Editor danger band. TestVoice mirrors seek/Space handling in its own player state.
 - Sidebar::new("settings-sidebar") collapsible(false) w(px(SETTINGS_SIDEBAR_WIDTH)) 240.0; SidebarMenu/SidebarMenuItem icon+active.
-- Queue trigger ghost small TITLE_BAR_HEIGHT; popover Anchor::TopRight QUEUE_WIDTH 340.0; tone danger/info/warning. Update trigger sits immediately before it when available; Queue hidden while nothing unfinished.
+- Queue trigger: wrapper `.occlude()`, trigger ghost small TITLE_BAR_HEIGHT; popover Anchor::TopRight QUEUE_WIDTH 340.0; tone danger/info/warning. Update trigger sits immediately before it when available; Queue hidden while nothing unfinished.
 - Changelog blocks: heading ≤2 text_base HEADING_WEIGHT; deeper headings text_sm HEADING_WEIGHT muted; paragraph/bullet text_sm foreground; bullets 2px gap with muted dot; bundled CHANGELOG.md parsed without Markdown dependency.

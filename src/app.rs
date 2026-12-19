@@ -1537,6 +1537,19 @@ impl BedubApp {
     /// Startup work with side effects; the window calls this once the app exists,
     /// while tests keep their fake downloads untouched.
     pub fn start(&mut self, cx: &mut Context<Self>) {
+        #[cfg(debug_assertions)]
+        if let Some(release) = update::dev::release() {
+            tracing::info!(
+                source = "app",
+                "Simulating Bedub {} update",
+                release.version
+            );
+            self.update_available = Some(release);
+            self.update_download = update::dev::download;
+            self.update_installer = update::dev::install;
+            self.update_quit = update::dev::quit;
+            cx.notify();
+        }
         if !cfg!(debug_assertions) && !cfg!(test) {
             self.start_update_checker(cx);
         }
@@ -4441,7 +4454,8 @@ impl BedubApp {
             .small()
             .size(TITLE_BAR_HEIGHT)
             .rounded(ButtonRounded::None)
-            .icon(Icon::new(IconName::ArrowUp).text_color(cx.theme().info))
+            .occlude()
+            .icon(Icon::new(IconName::RefreshCw).text_color(cx.theme().info))
             .tooltip("Update available")
             .accessibility_label("Update available")
             .on_click(cx.listener(|this, _, window, cx| this.open_update_dialog(window, cx)))
@@ -4469,11 +4483,17 @@ impl BedubApp {
             .tooltip("Downloads")
             .accessibility_label("Downloads");
 
-        Popover::new("downloads-popover")
-            .anchor(Anchor::TopRight)
-            .w(px(QUEUE_WIDTH))
-            .trigger(trigger)
-            .child(self.download_queue(cx))
+        // Occlude the wrapper, not the trigger: the popover listens for the press on
+        // its own wrapper, and blocking that would keep the queue from opening.
+        div()
+            .occlude()
+            .child(
+                Popover::new("downloads-popover")
+                    .anchor(Anchor::TopRight)
+                    .w(px(QUEUE_WIDTH))
+                    .trigger(trigger)
+                    .child(self.download_queue(cx)),
+            )
             .into_any_element()
     }
 
@@ -5762,35 +5782,19 @@ fn update_dialog_footer(
 }
 
 fn update_primary_button(app: Entity<BedubApp>, phase: &update::Phase) -> AnyElement {
-    match phase {
-        update::Phase::Ready | update::Phase::Failed(_) => {
-            let (id, label) = if matches!(phase, update::Phase::Ready) {
-                ("update-install", "Update")
-            } else {
-                ("update-retry", "Retry")
-            };
-            Button::new(id)
-                .primary()
-                .label(label)
-                .on_click(move |_, _, cx| {
-                    app.update(cx, |this, cx| this.start_update_download(cx));
-                })
-                .into_any_element()
-        }
-        update::Phase::Downloading | update::Phase::Installing => {
-            let label = if matches!(phase, update::Phase::Installing) {
-                "Installing\u{2026}"
-            } else {
-                "Downloading\u{2026}"
-            };
-            Button::new("update-working")
-                .primary()
-                .icon(IconName::LoaderCircle)
-                .label(label)
-                .disabled(true)
-                .into_any_element()
-        }
-    }
+    let (id, label) = if matches!(phase, update::Phase::Failed(_)) {
+        ("update-retry", "Retry")
+    } else {
+        ("update-install", "Update")
+    };
+    Button::new(id)
+        .primary()
+        .label(label)
+        .disabled(phase.busy())
+        .on_click(move |_, _, cx| {
+            app.update(cx, |this, cx| this.start_update_download(cx));
+        })
+        .into_any_element()
 }
 
 impl Render for BedubApp {
@@ -6366,6 +6370,19 @@ mod tests {
     use tracing_subscriber::layer::SubscriberExt as _;
 
     const UI_TIMEOUT: Duration = Duration::from_secs(1);
+
+    /// Clicks a rendered position through pointer events, with a one-pixel hand drift.
+    fn pointer_click_with_drift(
+        window: &mut gpui_kit::Window,
+        position: gpui_kit::Point<gpui_kit::Pixels>,
+        cx: &mut gpui_kit::App,
+    ) {
+        let drift = point(position.x + px(1.), position.y);
+        window.pointer_move(position, None, cx);
+        window.pointer_down(position, MouseButton::Left, cx);
+        window.pointer_move(drift, Some(MouseButton::Left), cx);
+        window.pointer_up(drift, MouseButton::Left, cx);
+    }
 
     /// Whether the last drawn frame paints this text.
     fn drawn(window: &gpui_kit::Window, text: &str) -> bool {
@@ -8192,7 +8209,7 @@ mod tests {
             setup: update::Asset {
                 name: "bedub-9.9.9-windows-x64-setup.exe".into(),
                 url: "https://example.test/setup.exe".into(),
-                bytes: 42,
+                bytes: 10 * 1024 * 1024,
             },
             checksums_url: "https://example.test/SHA256SUMS.txt".into(),
         }
@@ -8254,6 +8271,16 @@ mod tests {
                 window.try_find("update-install").is_some(),
                 "clicking the trigger opens the Update dialog"
             );
+            assert_eq!(
+                window.find("update-install").label(),
+                Some("Update"),
+                "Ready offers Update as the primary action"
+            );
+            assert_ne!(
+                window.find("update-install").disabled(),
+                Some(true),
+                "Ready leaves Update enabled"
+            );
             assert!(
                 drawn(window, "Bedub 9.9.9 is available."),
                 "the dialog names the available version"
@@ -8298,6 +8325,16 @@ mod tests {
                 drawn(window, "The connection failed."),
                 "the failure stays inline in the Update dialog"
             );
+            assert_eq!(
+                window.find("update-retry").label(),
+                Some("Retry"),
+                "a failed download replaces Update with Retry"
+            );
+            assert_ne!(
+                window.find("update-retry").disabled(),
+                Some(true),
+                "Retry is enabled after a failed download"
+            );
             assert_ne!(
                 window.find("update-later").disabled(),
                 Some(true),
@@ -8316,7 +8353,14 @@ mod tests {
     async fn successful_update_download_and_installer_quits(cx: &mut TestAppContext) {
         UPDATE_INSTALLER_CALLED.store(false, Ordering::SeqCst);
         UPDATE_QUIT_CALLED.store(false, Ordering::SeqCst);
-        let (window, app) = open_bedub(cx);
+        let (window, app, dir, project) = open_bedub_with_project(cx, "update-success");
+
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+            window.input("Saved before update", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
 
         cx.update_window(window, |_, window, cx| {
             app.update(cx, |app, _| {
@@ -8340,6 +8384,18 @@ mod tests {
             UPDATE_INSTALLER_CALLED.load(Ordering::SeqCst),
             "the injected installer runs before Bedub quits"
         );
+        let saved = cx.read(|cx| {
+            app.read(cx)
+                .store
+                .list()
+                .into_iter()
+                .find(|candidate| candidate.id == project.id)
+                .expect("the project")
+                .script
+        });
+        assert_eq!(saved.len(), 1, "the Script is saved before updating");
+        assert_eq!(saved[0].text, "Saved before update");
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[gpui_kit::test]
@@ -8399,29 +8455,62 @@ mod tests {
         .unwrap();
 
         for phase in [update::Phase::Downloading, update::Phase::Installing] {
-            cx.update_window(window, |_, window, cx| {
-                app.update(cx, |app, cx| {
-                    app.update_phase = phase.clone();
-                    cx.notify();
-                });
-                window.render_frame(cx);
+            let status = if matches!(phase, update::Phase::Installing) {
+                "Installing update\u{2026}"
+            } else {
+                "Downloading update\u{2026} 5 MB of 10 MB"
+            };
+            // The locked state holds across the initial render, Escape and backdrop attempts.
+            let assert_busy = |window: &gpui_kit::Window, when: &str| {
                 assert_eq!(
                     window.find("update-later").disabled(),
                     Some(true),
-                    "{phase:?} disables Later"
+                    "{phase:?} keeps Later disabled {when}"
                 );
+                assert_eq!(
+                    window.find("update-install").label(),
+                    Some("Update"),
+                    "{phase:?} keeps Update as the primary action {when}"
+                );
+                assert_eq!(
+                    window.find("update-install").disabled(),
+                    Some(true),
+                    "{phase:?} keeps Update disabled {when}"
+                );
+                assert!(
+                    drawn(window, status),
+                    "{phase:?} reports its status in the dialog body {when}"
+                );
+            };
+            cx.update_window(window, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    app.update_phase = phase.clone();
+                    app.update_progress
+                        .store(5 * 1024 * 1024, Ordering::Relaxed);
+                    cx.notify();
+                });
+                window.render_frame(cx);
+                assert_busy(window, "while busy");
+                assert!(
+                    window.try_find("update-working").is_none(),
+                    "{phase:?} has no separate working button or spinner"
+                );
+                assert!(
+                    !drawn(window, "Downloading\u{2026}") && !drawn(window, "Installing\u{2026}"),
+                    "{phase:?} has no swapped busy label on the primary action"
+                );
+                if matches!(phase, update::Phase::Downloading) {
+                    assert!(
+                        window.try_find("update-progress").is_some(),
+                        "downloading shows its progress bar in the dialog body"
+                    );
+                }
                 window.press("escape", cx);
                 window.render_frame(cx);
-                assert!(
-                    window.try_find("update-working").is_some(),
-                    "{phase:?} ignores Escape"
-                );
+                assert_busy(window, "after Escape");
                 window.click_at("dialog", point(px(8.), px(100.)), cx);
                 window.render_frame(cx);
-                assert!(
-                    window.try_find("update-working").is_some(),
-                    "{phase:?} ignores the backdrop"
-                );
+                assert_busy(window, "after the backdrop");
             })
             .unwrap();
         }
@@ -8452,6 +8541,71 @@ mod tests {
             assert!(
                 gap >= px(0.) && gap <= px(1.),
                 "the Update trigger sits immediately before the downloads trigger: {gap:?}"
+            );
+        })
+        .unwrap();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[gpui_kit::test]
+    async fn pointer_click_on_the_rendered_update_trigger_opens_the_update_dialog(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, app) = open_bedub(cx);
+        app.update(cx, |app, _| {
+            app.update_available = Some(test_update_release());
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let trigger = window.find("update-available");
+            assert_eq!(trigger.label(), Some("Update available"));
+            assert_eq!(
+                trigger.description(),
+                Some("Update available"),
+                "the Update trigger keeps its tooltip"
+            );
+            let at = trigger.bounds().center();
+            pointer_click_with_drift(window, at, cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find("update-install").is_some(),
+                "a pointer click on the rendered Update trigger opens the Update dialog"
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn pointer_click_on_the_rendered_downloads_trigger_opens_the_download_queue(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, app) = open_bedub(cx);
+        let root =
+            std::env::temp_dir().join(format!("bedub-downloads-trigger-click-{}", now_millis()));
+        let model = &models::CATALOGUE[0];
+        let model_dir = root.join(model.repo);
+        fs::create_dir_all(&model_dir).unwrap();
+        fs::write(
+            model_dir.join(format!("{}.part", model.files[0].name)),
+            b"x",
+        )
+        .unwrap();
+        app.update(cx, |app, _| {
+            app.downloads = Downloads::at(root.clone(), "http://127.0.0.1:1");
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let trigger = window.find("downloads");
+            assert_eq!(trigger.label(), Some("Downloads"));
+            assert_eq!(trigger.description(), Some("Downloads"));
+            let at = trigger.bounds().center();
+            pointer_click_with_drift(window, at, cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find("queue-resume-0").is_some(),
+                "a pointer click on the rendered Downloads trigger opens the Download queue"
             );
         })
         .unwrap();

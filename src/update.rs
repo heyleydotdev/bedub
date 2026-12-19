@@ -338,6 +338,83 @@ pub fn launch_installer(path: &Path) -> Result<(), String> {
         .map_err(|error| format!("Could not start the update installer: {error}"))
 }
 
+/// Debug-only fake Update for checking the Update dialog visually.
+#[cfg(debug_assertions)]
+pub mod dev {
+    use super::*;
+
+    /// `BEDUB_FAKE_UPDATE`: `ready`, `fail` or `success`.
+    pub const ENV: &str = "BEDUB_FAKE_UPDATE";
+
+    /// A debug-only fake Update mode accepted from `BEDUB_FAKE_UPDATE`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Mode {
+        Ready,
+        Fail,
+        Success,
+    }
+
+    impl Mode {
+        /// Parses `ready`, `fail` or `success`; unset or unknown values are `None`.
+        pub fn parse(value: Option<&str>) -> Option<Self> {
+            match value? {
+                "ready" => Some(Self::Ready),
+                "fail" => Some(Self::Fail),
+                "success" => Some(Self::Success),
+                _ => None,
+            }
+        }
+
+        fn release() -> Release {
+            Release {
+                version: Version::parse("9.9.9").expect("fake version parses"),
+                notes: "### Added\n- Simulated update for visual testing.\n- Release notes render like a real Release."
+                    .into(),
+                setup: Asset {
+                    name: "bedub-9.9.9-windows-x64-setup.exe".into(),
+                    url: String::new(),
+                    bytes: 10 * 1024 * 1024,
+                },
+                checksums_url: String::new(),
+            }
+        }
+    }
+
+    /// The fake newer Release, or `None` when the env var is unset or unknown.
+    pub fn release() -> Option<Release> {
+        Mode::parse(std::env::var(ENV).ok().as_deref()).map(|_| Mode::release())
+    }
+
+    /// Ticks fake progress for about a second, then fails for `fail` or succeeds.
+    pub fn download(
+        release: &Release,
+        dir: &Path,
+        progress: &AtomicU64,
+    ) -> Result<PathBuf, String> {
+        const STEPS: u64 = 10;
+        progress.store(0, Ordering::Relaxed);
+        for step in 1..=STEPS {
+            std::thread::sleep(Duration::from_millis(100));
+            progress.store(release.setup.bytes * step / STEPS, Ordering::Relaxed);
+        }
+        if matches!(
+            Mode::parse(std::env::var(ENV).ok().as_deref()),
+            Some(Mode::Fail)
+        ) {
+            return Err("The update download failed (simulated).".to_owned());
+        }
+        Ok(dir.join(&release.setup.name))
+    }
+
+    /// Reports success without launching anything.
+    pub fn install(_: &Path) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Keeps the fake update from quitting the app.
+    pub fn quit(_: &mut gpui_kit::App) {}
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -566,6 +643,17 @@ mod tests {
             assert!(!dir.join(format!("{}.part", release.setup.name)).exists());
             handle.join().unwrap();
             let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn fake_update_accepts_only_known_values() {
+        for value in ["ready", "fail", "success"] {
+            assert!(dev::Mode::parse(Some(value)).is_some(), "{value}");
+        }
+        for value in [None, Some(""), Some("other")] {
+            assert!(dev::Mode::parse(value).is_none(), "{value:?}");
         }
     }
 
