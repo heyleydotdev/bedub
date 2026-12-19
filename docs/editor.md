@@ -150,9 +150,13 @@ the next line pinned below it.
   of `max(selector width, 160px)`), and the shared compact `සිං`/`EN` Input mode
   toggle at the end. Field labels are omitted;
   `gap_3` spacing separates the form groups, `gap_2` separates the controls in the row, and
-  `gap_4` separates the form, Player and warning sections while accessible names remain.
+  `gap_4` separates the form, Player and alert sections while accessible names remain.
   Growing the Text field makes the standard dialog body scroll as it overflows.
-  Validation and silent refusals show inline under the fields.
+  Validation and silent refusals show inline under the fields, except the End-after-Start
+  refusal (`The end time must come after the start time.`): after a refused Save Changes or
+  Render line it shows in the shared alert area beneath the Player as a danger-toned error
+  alert with an error icon and no close action, and clears on any Start or End edit or a
+  Voice choice. That area holds either the End refusal or an overrun warning, never both.
   An overrun warning alert sits beneath the Player; its close action sets the draft End to
   `Start + audio duration`, and it has no close action while the dialog is read-only.
   Pressing Enter in the fields or **Save Changes** validates, commits the change, saves
@@ -167,9 +171,9 @@ the next line pinned below it.
   availability follows the draft Voice, so choosing a downloaded Voice for a previously
   unrenderable line enables Render line before Save Changes. Clicking it with edited fields
   validates and commits the draft first without closing the dialog (invalid fields show
-  inline and start nothing); with no edits it renders the saved line again without
-  rewriting the saved line. A finished render leaves the dialog open with the new audio
-  playable and never auto-plays it.
+  their refusal, the End-after-Start one in the alert area, and start nothing); with no
+  edits it renders the saved line again without rewriting the saved line. A finished render
+  leaves the dialog open with the new audio playable and never auto-plays it.
 - The player reuses the Test voice player look — smooth curved 56-point waveform (a faint
   full curve under a foreground played prefix), 28px circular ghost Play/Pause, seek bar
   and mono times. Dragging the seek bar pauses audio and, on release, seeks and resumes if

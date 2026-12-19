@@ -103,6 +103,9 @@ pub fn editable_times(line: &ScriptLine) -> (u64, u64) {
     (start, end)
 }
 
+/// The refusal for a draft whose End does not follow its Start.
+pub const END_AFTER_START_ERROR: &str = "The end time must come after the start time.";
+
 /// The line a composer draft describes, or the inline message that refuses it.
 pub fn line_from_fields(
     start: u64,
@@ -111,7 +114,7 @@ pub fn line_from_fields(
     voice: Option<String>,
 ) -> Result<ScriptLine, String> {
     if end <= start {
-        return Err("The end time must come after the start time.".to_owned());
+        return Err(END_AFTER_START_ERROR.to_owned());
     }
     // A Script line is one line of speech: line breaks and repeated spaces collapse,
     // because the Voice models take a single line.
@@ -258,11 +261,11 @@ mod tests {
     fn a_draft_names_the_field_that_needs_fixing() {
         assert_eq!(
             line_from_fields(1_000, 1_000, "Text", None),
-            Err("The end time must come after the start time.".to_owned())
+            Err(END_AFTER_START_ERROR.to_owned())
         );
         assert_eq!(
             line_from_fields(2_000, 1_000, "Text", None),
-            Err("The end time must come after the start time.".to_owned())
+            Err(END_AFTER_START_ERROR.to_owned())
         );
         assert_eq!(
             line_from_fields(1_000, 2_000, "   ", None),

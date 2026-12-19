@@ -32,6 +32,11 @@ const TEXT_MAX_HEIGHT: f32 = 400.;
 const TEXT_RESIZE_HANDLE_HEIGHT: f32 = 8.;
 const VOICE_TRAY_MIN_WIDTH: f32 = 160.;
 
+/// Whether `message` is the End-after-Start refusal, which the alert area owns.
+fn is_end_time_error(message: &str) -> bool {
+    message == script::END_AFTER_START_ERROR
+}
+
 /// The smallest whole millisecond at least as long as `duration`.
 fn ceiling_ms(duration: Duration) -> u64 {
     let ms = duration.as_millis() as u64;
@@ -257,6 +262,14 @@ impl LineDialog {
         };
         self.draft_timeframe(cx)
             .map_or(audio.duration, |slot| audio.duration.min(slot))
+    }
+
+    /// The End-after-Start refusal, shown in the alert area beneath the Player.
+    fn end_time_error(&self) -> Option<String> {
+        self.error
+            .as_ref()
+            .filter(|message| is_end_time_error(message.as_str()))
+            .cloned()
     }
 
     /// The overrun message and the draft End that makes the timeframe fit the audio.
@@ -574,7 +587,10 @@ impl LineDialog {
             .read_with(cx, |app, _| app.downloaded_voice_names())
             .unwrap_or_default();
         let voice = voice_select_label("line-dialog-voice-dot", self.voice.as_deref(), &downloaded);
-        let message = self.error.clone();
+        let message = self
+            .error
+            .clone()
+            .filter(|message| !is_end_time_error(message));
         let menu_view = cx.entity();
         let menu_app = app.clone();
         let danger = cx.theme().danger;
@@ -767,7 +783,7 @@ impl Render for LineDialog {
         );
 
         let read_only = snapshot.read_only;
-        let overrun = self.overrun(&snapshot, cx).map(|(message, end_ms)| {
+        let alert = if let Some((message, end_ms)) = self.overrun(&snapshot, cx) {
             let alert = Alert::warning("line-dialog-overrun-alert", message.clone());
             let alert = if read_only {
                 alert
@@ -777,13 +793,26 @@ impl Render for LineDialog {
                     fit_view.update(cx, |this, cx| this.fit_timeframe(end_ms, cx));
                 })
             };
-            div()
-                .id("line-dialog-overrun")
-                .test_support()
-                .aria_description(message)
-                .w_full()
-                .child(alert)
-        });
+            Some(
+                div()
+                    .id("line-dialog-overrun")
+                    .test_support()
+                    .aria_description(message)
+                    .w_full()
+                    .child(alert)
+                    .into_any_element(),
+            )
+        } else {
+            self.end_time_error().map(|message| {
+                div()
+                    .id("line-dialog-end-error")
+                    .test_support()
+                    .aria_description(message.clone())
+                    .w_full()
+                    .child(Alert::error("line-dialog-end-error-alert", message))
+                    .into_any_element()
+            })
+        };
 
         div()
             .flex()
@@ -803,7 +832,7 @@ impl Render for LineDialog {
                     .w_full()
                     .child(self.editor(&snapshot, cx))
                     .child(player)
-                    .when_some(overrun, |this, overrun| this.child(overrun)),
+                    .when_some(alert, |this, alert| this.child(alert)),
             )
             .into_any_element()
     }
