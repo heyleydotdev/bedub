@@ -68,7 +68,7 @@ Bedub's dark desktop component library and style rules. Entry: rule, use, semant
 ### Dialog
 
 - **Surface** — popover body; 500px; 16px pad; title/description. Use: forms/info/confirm. Sem: dialog; title; focus trap.
-- **Update dialog** — width 500px; title `Update Bedub`; names available version and running version; scrollable release notes (max 220px, small block renderer); downloading/installing Progress with label; failure muted Cause-style box id `update-error`; footer Later disabled while busy and primary Update/Retry/Downloading…/Installing… (LoaderCircle); busy locks Escape/backdrop; Update trigger opens it. Use: Help update flow. Sem: dialog; busy; inline error.
+- **Update dialog** — width 500px; title `Update Bedub`; names available version and running version; scrollable release notes (max 220px, small block renderer); body alone shows downloading/installing status with Progress and label, or failure muted Cause-style box id `update-error`; footer Later disabled while busy and primary Update enabled when ready, disabled while busy, Retry after failure (no swapped busy label or spinner); busy locks Escape/backdrop; Update trigger opens it. Use: Help update flow. Sem: dialog; busy; inline error.
 - **Form** — first field focused; Edit Project Name preselected; inline error; Cause box. Use: create/edit/export/line. Sem: dialog.
 - **Alert** — footer split equal; Cancel first focused; danger last. Use: delete/cancel/clear. Sem: alertdialog; safe focus.
 - **Footer/Busy** — secondary Footer band, actions only; owned work locks Escape/backdrop/X, Cancel stays, unlocks on confirm. Use: dialog actions; Export/save/delete. Sem: footer; busy.
@@ -98,7 +98,7 @@ Bedub's dark desktop component library and style rules. Entry: rule, use, semant
 ### Sidebar and Frame
 
 - **Settings sidebar** — chrome; 240px; icon items, active state; content beside. Use: Settings. Sem: nav.
-- **Window** — dark; native hidden; TitleBar; app name, Back/Forward, menus, queue trigger at end. Use: frame. Sem: title bar; named controls.
+- **Window** — dark; native hidden; TitleBar; app name, Back/Forward, menus, Update trigger when available before queue trigger at end. Use: frame. Sem: title bar; named controls.
 - **Nav** — square flush TITLE_BAR_HEIGHT; ButtonRounded::None; pointer fill; Back/Forward tooltip+label; disabled at ends. Use: history. Sem: button; disabled.
 - **Separator** — hairline between groups. Use: popovers/menus. Sem: separator.
 
