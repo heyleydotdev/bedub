@@ -28,6 +28,9 @@ Built with Rust and [GPUI Kit](https://gpui-kit.com/).
 - **Renderer**: run a single line, render all unrendered lines, force re-render, detect audio that overruns its line timeframe, and fit it on request.
 - **Export**: join rendered lines in Script order into one WAV or MP3 file, trimmed to each line's timeframe.
 - **Logs**: filterable in-app log of app, Project, download and synthesis events kept across restarts.
+- **Changelog**: Help > Changelog shows the bundled release history offline.
+- **Updates**: checks GitHub Releases every four hours while running, shows an Update trigger in the title bar when a newer version is available, and updates through a dialog with release notes, download progress and checksum verification.
+- **Install**: a per-user Windows installer bundles the DirectML runtime; uninstalling can delete or keep your Bedub data.
 
 ## Requirements
 
@@ -59,13 +62,13 @@ cargo test --locked
 
 ## How it works
 
-1. Create a Project in the Project Browser; it stores `project.json` under `%APPDATA%/Bedub/projects/<id>/` by default, or in a folder you choose.
-2. Open **File → Settings → Models** and download one or more voices. Models are stored under `%APPDATA%/Bedub/models/`.
+1. Create a Project in the Project Browser; it stores `project.json` under `%APPDATA%/com.heyleydotdev.bedub/projects/<id>/` by default, or in a folder you choose.
+2. Open **File → Settings → Models** and download one or more voices. Models are stored under `%APPDATA%/com.heyleydotdev.bedub/models/`.
 3. Write Script lines in the Editor, setting Start, End and Voice. Rendered audio is written to `<Project>/audio/NNNN.wav`.
 4. Use **Render** for all unrendered lines and **Export** to save the joined audio where you choose.
 5. Test a downloaded voice with arbitrary Sinhala text from **Settings → Models → Test voice**.
 
-App logs live under `%APPDATA%/Bedub/logs/`. Settings and custom project locations are kept in the same app-data folder.
+App logs live under `%APPDATA%/com.heyleydotdev.bedub/logs/`. Settings and custom project locations are kept in the same app-data folder.
 
 ## Documentation
 

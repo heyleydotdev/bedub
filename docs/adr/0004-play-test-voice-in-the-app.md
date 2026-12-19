@@ -31,7 +31,7 @@ in-flight load, so a real cancel is possible on both stages.
   after the call returns.
 - While a job is active, every dismiss path is disabled. `Cancel` is available until the
   worker confirms; a cancelled job writes no file.
-- The generated WAV is still written under `<app-data>/Bedub/synthesis/<Voice>/` so the old
+- The generated WAV is still written under `<app-data>/com.heyleydotdev.bedub/synthesis/<Voice>/` so the old
   artifact trail survives, but it is never opened automatically. `Open file` keeps the
   external-player path available.
 

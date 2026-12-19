@@ -2,7 +2,7 @@
 
 The Model catalogue: download the Sinhala speech Models Bedub can run.
 
-Downloads go to `<app-data>/Bedub/models/<repository>/` (APPDATA on Windows,
+Downloads go to `<app-data>/com.heyleydotdev.bedub/models/<repository>/` (APPDATA on Windows,
 `~/.local/share` elsewhere) and survive restarts.
 
 ## Layout
@@ -43,7 +43,7 @@ Downloads go to `<app-data>/Bedub/models/<repository>/` (APPDATA on Windows,
   cancel. An idle dialog shows no status. The player is always visible but inactive until a
   Take exists: waveform, play/pause, seek slider and elapsed/total time, with a flat
   waveform and `0:00 / 0:00` while it has nothing to play. Generation
-  writes a timestamped WAV under `<app-data>/Bedub/synthesis/<Voice>/` but does not open it;
+  writes a timestamped WAV under `<app-data>/com.heyleydotdev.bedub/synthesis/<Voice>/` but does not open it;
   `Open file` does. A failure sits below the text field with the cause in a Geist Mono box
   and the previous take still plays; the Log gets one Error entry under the Synthesis source.
   Real audio output is verified manually on a machine with an output device; automated tests
