@@ -8191,7 +8191,7 @@ mod tests {
             setup: update::Asset {
                 name: "bedub-9.9.9-windows-x64-setup.exe".into(),
                 url: "https://example.test/setup.exe".into(),
-                bytes: 42,
+                bytes: 10 * 1024 * 1024,
             },
             checksums_url: "https://example.test/SHA256SUMS.txt".into(),
         }
@@ -8253,6 +8253,16 @@ mod tests {
                 window.try_find("update-install").is_some(),
                 "clicking the trigger opens the Update dialog"
             );
+            assert_eq!(
+                window.find("update-install").label(),
+                Some("Update"),
+                "Ready offers Update as the primary action"
+            );
+            assert_ne!(
+                window.find("update-install").disabled(),
+                Some(true),
+                "Ready leaves Update enabled"
+            );
             assert!(
                 drawn(window, "Bedub 9.9.9 is available."),
                 "the dialog names the available version"
@@ -8297,6 +8307,16 @@ mod tests {
                 drawn(window, "The connection failed."),
                 "the failure stays inline in the Update dialog"
             );
+            assert_eq!(
+                window.find("update-retry").label(),
+                Some("Retry"),
+                "a failed download replaces Update with Retry"
+            );
+            assert_ne!(
+                window.find("update-retry").disabled(),
+                Some(true),
+                "Retry is enabled after a failed download"
+            );
             assert_ne!(
                 window.find("update-later").disabled(),
                 Some(true),
@@ -8315,7 +8335,14 @@ mod tests {
     async fn successful_update_download_and_installer_quits(cx: &mut TestAppContext) {
         UPDATE_INSTALLER_CALLED.store(false, Ordering::SeqCst);
         UPDATE_QUIT_CALLED.store(false, Ordering::SeqCst);
-        let (window, app) = open_bedub(cx);
+        let (window, app, dir, project) = open_bedub_with_project(cx, "update-success");
+
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+            window.input("Saved before update", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
 
         cx.update_window(window, |_, window, cx| {
             app.update(cx, |app, _| {
@@ -8339,6 +8366,18 @@ mod tests {
             UPDATE_INSTALLER_CALLED.load(Ordering::SeqCst),
             "the injected installer runs before Bedub quits"
         );
+        let saved = cx.read(|cx| {
+            app.read(cx)
+                .store
+                .list()
+                .into_iter()
+                .find(|candidate| candidate.id == project.id)
+                .expect("the project")
+                .script
+        });
+        assert_eq!(saved.len(), 1, "the Script is saved before updating");
+        assert_eq!(saved[0].text, "Saved before update");
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[gpui_kit::test]
@@ -8398,9 +8437,16 @@ mod tests {
         .unwrap();
 
         for phase in [update::Phase::Downloading, update::Phase::Installing] {
+            let status = if matches!(phase, update::Phase::Installing) {
+                "Installing update\u{2026}"
+            } else {
+                "Downloading update\u{2026} 5 MB of 10 MB"
+            };
             cx.update_window(window, |_, window, cx| {
                 app.update(cx, |app, cx| {
                     app.update_phase = phase.clone();
+                    app.update_progress
+                        .store(5 * 1024 * 1024, Ordering::Relaxed);
                     cx.notify();
                 });
                 window.render_frame(cx);
@@ -8409,18 +8455,71 @@ mod tests {
                     Some(true),
                     "{phase:?} disables Later"
                 );
+                assert_eq!(
+                    window.find("update-install").label(),
+                    Some("Update"),
+                    "{phase:?} keeps Update as the primary action"
+                );
+                assert_eq!(
+                    window.find("update-install").disabled(),
+                    Some(true),
+                    "{phase:?} disables Update"
+                );
+                assert!(
+                    window.try_find("update-working").is_none(),
+                    "{phase:?} has no separate working button or spinner"
+                );
+                assert!(
+                    !drawn(window, "Downloading\u{2026}") && !drawn(window, "Installing\u{2026}"),
+                    "{phase:?} has no swapped busy label on the primary action"
+                );
+                assert!(
+                    drawn(window, status),
+                    "{phase:?} reports its status in the dialog body"
+                );
+                if matches!(phase, update::Phase::Downloading) {
+                    assert!(
+                        window.try_find("update-progress").is_some(),
+                        "downloading shows its progress bar in the dialog body"
+                    );
+                }
                 window.press("escape", cx);
                 window.render_frame(cx);
+                assert_eq!(
+                    window.find("update-later").disabled(),
+                    Some(true),
+                    "{phase:?} keeps Later disabled after Escape"
+                );
+                assert_eq!(
+                    window.find("update-install").label(),
+                    Some("Update"),
+                    "{phase:?} keeps Update after Escape"
+                );
                 assert_eq!(
                     window.find("update-install").disabled(),
                     Some(true),
                     "{phase:?} keeps Update disabled and ignores Escape"
                 );
+                assert!(
+                    drawn(window, status),
+                    "{phase:?} keeps its body status after Escape"
+                );
                 window.click_at("dialog", point(px(8.), px(100.)), cx);
                 window.render_frame(cx);
-                assert!(
-                    window.try_find("update-install").is_some(),
-                    "{phase:?} ignores the backdrop"
+                assert_eq!(
+                    window.find("update-later").disabled(),
+                    Some(true),
+                    "{phase:?} keeps Later disabled after the backdrop"
+                );
+                assert_eq!(
+                    window.find("update-install").label(),
+                    Some("Update"),
+                    "{phase:?} keeps Update after the backdrop"
+                );
+                assert_eq!(
+                    window.find("update-install").disabled(),
+                    Some(true),
+                    "{phase:?} keeps Update disabled after the backdrop"
                 );
             })
             .unwrap();
