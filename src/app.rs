@@ -4409,9 +4409,6 @@ impl BedubApp {
         line: ScriptLine,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        if self.render_active() {
-            return Err("Wait for the render to finish before editing.".to_owned());
-        }
         let audio_changed = {
             let store = &self.store;
             let Some(open) = self.open_script.as_mut() else {
@@ -11494,6 +11491,14 @@ mod tests {
             result,
             Err("Wait for the render to finish".to_owned()),
             "the model rule refuses a dialog render while another render is active"
+        );
+        let edit = app.update(cx, |app, cx| {
+            app.update_line_from_dialog(1, downloaded_line("Changed"), cx)
+        });
+        assert_eq!(
+            edit,
+            Err("Wait for the render to finish before editing.".to_owned()),
+            "the model's render lock refusal reaches the Line dialog edit path"
         );
         gate.resume();
         cx.wait_for(window, UI_TIMEOUT, |_, cx| !app.read(cx).render_active())

@@ -406,13 +406,7 @@ impl TestVoice {
 
     /// Moves the take `seconds` from its position, clamped and keeping playback state.
     fn seek_by(&mut self, seconds: f32, cx: &mut Context<Self>) {
-        if self.busy() {
-            return;
-        }
-        let Some(duration) = self.take.as_ref().map(|take| take.duration) else {
-            return;
-        };
-        if duration.is_zero() {
+        if self.busy() || self.take.is_none() {
             return;
         }
         self.player

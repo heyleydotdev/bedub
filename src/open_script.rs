@@ -44,8 +44,13 @@ pub(crate) enum RenderOutcome {
 
 /// One settled Render line, so the app can log its failure.
 pub(crate) struct SettledRender {
+    /// The Script position this line belongs to.
+    #[allow(dead_code)]
+    // Settlement logs only Model and failure; index keeps the result complete.
     pub index: usize,
+    /// The catalogue index of the Model that spoke the line, if any.
     pub model: Option<usize>,
+    /// Why the line failed, when it did.
     pub failure: Option<String>,
 }
 
@@ -146,10 +151,12 @@ impl OpenScript {
         }
     }
 
+    /// The open Project, as last saved or refreshed.
     pub(crate) fn project(&self) -> &Project {
         &self.project
     }
 
+    /// The current Script lines, aligned with rendered audio and failures.
     pub(crate) fn script(&self) -> &[ScriptLine] {
         &self.project.script
     }
@@ -221,9 +228,16 @@ impl OpenScript {
         if index < self.last_render_failures.len() {
             self.last_render_failures.remove(index);
         }
+        // Shifted WAVs moved on disk, so later cached paths must follow their slots.
+        for (new_index, audio) in self.rendered_lines.iter_mut().enumerate().skip(index) {
+            if let Some(audio) = audio {
+                audio.path = store.line_audio_path(&self.project.id, new_index)?;
+            }
+        }
         Ok(())
     }
 
+    /// How many Script lines currently have rendered audio.
     pub(crate) fn rendered_count(&self) -> usize {
         self.rendered_lines
             .iter()
@@ -231,20 +245,24 @@ impl OpenScript {
             .count()
     }
 
+    /// The rendered audio for `index`, or `None` when it has none or is out of range.
     pub(crate) fn rendered_audio(&self, index: usize) -> Option<&LineAudio> {
         self.rendered_lines.get(index).and_then(Option::as_ref)
     }
 
+    /// Whether `index` has rendered audio.
     pub(crate) fn is_rendered(&self, index: usize) -> bool {
         self.rendered_audio(index).is_some()
     }
 
+    /// The last render attempt's failure cause for `index`, if any.
     pub(crate) fn failure(&self, index: usize) -> Option<&str> {
         self.last_render_failures
             .get(index)
             .and_then(Option::as_deref)
     }
 
+    /// Whether `index`'s last render attempt failed.
     pub(crate) fn is_failed(&self, index: usize) -> bool {
         self.failure(index).is_some()
     }
@@ -286,6 +304,7 @@ impl OpenScript {
             .is_some_and(|slot| audio.duration > slot)
     }
 
+    /// Whether any Script line targets a downloaded Voice.
     pub(crate) fn any_renderable(&self, downloaded: &[&str]) -> bool {
         self.project
             .script
@@ -293,6 +312,7 @@ impl OpenScript {
             .any(|line| line_target(line, downloaded).is_ok())
     }
 
+    /// Whether any renderable Script line lacks rendered audio.
     pub(crate) fn has_missing_render(&self, downloaded: &[&str]) -> bool {
         self.project
             .script
@@ -380,16 +400,19 @@ impl OpenScript {
         true
     }
 
+    /// Whether a Render run has queued or running jobs.
     pub(crate) fn render_active(&self) -> bool {
         self.render.as_ref().is_some_and(RenderBatch::active)
     }
 
+    /// Whether the active Render run renders only `index`.
     pub(crate) fn is_single_line_render(&self, index: usize) -> bool {
         self.render
             .as_ref()
             .is_some_and(|render| render.active() && render.kind == RenderKind::Line(index))
     }
 
+    /// The pending job rendering `index`, if any.
     pub(crate) fn queued_job(&self, index: usize) -> Option<u64> {
         let render = self.render.as_ref().filter(|render| render.active())?;
         render
@@ -423,15 +446,13 @@ impl OpenScript {
         job: u64,
         outcome: RenderOutcome,
     ) -> Option<SettledRender> {
-        let Some((index, model, project_id)) = self.render.as_ref().and_then(|render| {
+        let (index, model, project_id) = self.render.as_ref().and_then(|render| {
             if !render.jobs.contains(&job) {
                 return None;
             }
             let line = render.lines.iter().find(|line| line.job == Some(job))?;
             Some((line.index, line.model, render.project_id.clone()))
-        }) else {
-            return None;
-        };
+        })?;
         let mut failure = None;
         let state = match outcome {
             RenderOutcome::Audio(bytes) => match wav::analyse(&bytes, player::WAVEFORM_POINTS) {
@@ -558,14 +579,17 @@ impl OpenScript {
         self.render = render;
     }
 
+    /// The injected Render batch, for window tests.
     pub(crate) fn test_render(&self) -> Option<&RenderBatch> {
         self.render.as_ref()
     }
 
+    /// The rendered audio state, for window tests.
     pub(crate) fn test_rendered(&self) -> &[Option<LineAudio>] {
         &self.rendered_lines
     }
 
+    /// The open Project for test mutation.
     pub(crate) fn test_project_mut(&mut self) -> &mut Project {
         &mut self.project
     }
@@ -702,6 +726,48 @@ mod tests {
             "the later line's audio moves down a slot"
         );
         assert!(!store.line_audio_path(&project.id, 1).unwrap().exists());
+        let (path, _) = open
+            .playback_clip(0)
+            .expect("the shifted line still has a playable clip");
+        assert_eq!(
+            path,
+            store.line_audio_path(&project.id, 0).unwrap(),
+            "the cached path follows the shifted WAV"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_active_render_locks_script_edits_without_changing_state() {
+        let (store, dir) = temp_store("render-lock");
+        let lines = [
+            line("One", 0, 1_000, Some(voice())),
+            line("Two", 1_000, 2_000, Some(voice())),
+        ];
+        let project = project_with_script(&store, &dir, "Project", &lines);
+        let audio = wav_samples(&[0.2; 2_400]);
+        store.write_line_audio(&project.id, 0, &audio).unwrap();
+        let mut open = OpenScript::open(&store, &project);
+        assert!(open.start_render_line(1, &[voice()], |_, _| 11));
+
+        assert_eq!(
+            open.add_line(&store, line("Three", 2_000, 3_000, Some(voice()))),
+            Err(RENDER_LOCK_ERROR.to_owned())
+        );
+        assert_eq!(
+            open.update_line(&store, 0, line("Changed", 0, 1_000, Some(voice()))),
+            Err(RENDER_LOCK_ERROR.to_owned())
+        );
+        assert_eq!(
+            open.delete_line(&store, 0),
+            Err(RENDER_LOCK_ERROR.to_owned())
+        );
+
+        assert_eq!(open.script(), lines.as_slice());
+        assert_eq!(open.rendered_count(), 1);
+        assert!(open.is_rendered(0));
+        assert_eq!(open.queued_job(1), Some(11));
+        assert_eq!(store.read_line_audio(&project.id, 0).unwrap(), audio);
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -767,6 +833,33 @@ mod tests {
         assert!(render.jobs.is_empty());
         assert_eq!(render.lines[0].state, RenderedState::Done);
         assert!(open.render_progress().is_none());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unreadable_finished_audio_fails_without_writing_a_wav() {
+        let (store, dir) = temp_store("finish-unreadable");
+        let lines = [line("Hello", 0, 2_000, Some(voice()))];
+        let project = project_with_script(&store, &dir, "Project", &lines);
+        let mut open = OpenScript::open(&store, &project);
+        let downloaded = [voice()];
+        assert!(open.start_render_line(0, &downloaded, |_, _| 12));
+
+        let settled = open
+            .finish_render(&store, 12, RenderOutcome::Audio(vec![0, 1, 2]))
+            .expect("the pending job settles");
+
+        assert_eq!(
+            settled.failure.as_deref(),
+            Some("The generated audio could not be read.")
+        );
+        assert_eq!(
+            open.failure(0),
+            Some("The generated audio could not be read.")
+        );
+        assert!(!open.is_rendered(0));
+        assert!(store.read_line_audio(&project.id, 0).is_none());
+        assert!(!store.line_audio_path(&project.id, 0).unwrap().exists());
         let _ = fs::remove_dir_all(dir);
     }
 

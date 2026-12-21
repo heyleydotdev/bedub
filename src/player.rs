@@ -159,6 +159,7 @@ pub struct ClipPlayer {
 }
 
 impl ClipPlayer {
+    /// An idle player with no clip loaded or error set.
     pub fn new() -> Self {
         Self {
             clip: None,
@@ -172,14 +173,17 @@ impl ClipPlayer {
         }
     }
 
+    /// The Script line the loaded clip belongs to, or `None` for a Take or no clip.
     pub fn active_line(&self) -> Option<usize> {
         self.clip.as_ref().and_then(|clip| clip.line)
     }
 
+    /// Whether audio is currently playing.
     pub fn is_playing(&self) -> bool {
         self.playing
     }
 
+    /// The playhead position within the loaded clip.
     pub fn position(&self) -> Duration {
         self.position
     }
@@ -220,12 +224,7 @@ impl ClipPlayer {
         cx: &mut Context<Self>,
     ) {
         self.error = None;
-        self.stop_current();
-        self.clip = Some(PlaybackClip {
-            line: Some(line),
-            path,
-            duration,
-        });
+        self.load_clip(Some(line), path, duration);
         self.start_clip(cx);
         cx.notify();
     }
@@ -239,13 +238,8 @@ impl ClipPlayer {
         duration: Duration,
         cx: &mut Context<Self>,
     ) {
-        self.stop_current();
+        self.load_clip(line, path, duration);
         self.error = None;
-        self.clip = Some(PlaybackClip {
-            line,
-            path,
-            duration,
-        });
         cx.notify();
     }
 
@@ -302,12 +296,7 @@ impl ClipPlayer {
             cx.notify();
             return;
         }
-        self.stop_current();
-        self.clip = Some(PlaybackClip {
-            line,
-            path,
-            duration,
-        });
+        self.load_clip(line, path, duration);
         self.position = if duration.is_zero() || start >= duration {
             Duration::ZERO
         } else {
@@ -315,6 +304,15 @@ impl ClipPlayer {
         };
         self.start_clip(cx);
         cx.notify();
+    }
+
+    fn load_clip(&mut self, line: Option<usize>, path: PathBuf, duration: Duration) {
+        self.stop_current();
+        self.clip = Some(PlaybackClip {
+            line,
+            path,
+            duration,
+        });
     }
 
     fn start_clip(&mut self, cx: &mut Context<Self>) {
@@ -379,7 +377,10 @@ impl ClipPlayer {
         if self.seeking {
             return;
         }
-        let Some(duration) = self.clip_duration(line) else {
+        let Some(duration) = self
+            .clip_duration(line)
+            .filter(|duration| !duration.is_zero())
+        else {
             return;
         };
         let target = Duration::from_secs_f64(
@@ -472,16 +473,7 @@ impl ClipPlayer {
                     let ended = player.empty() || player.get_pos() >= clip.duration;
                     let pos = player.get_pos().min(clip.duration);
                     if ended {
-                        this.player = None;
-                        this.sink = None;
-                        this.playing = false;
-                        this.ticking = false;
-                        this.position = Duration::ZERO;
-                        this.seeking = false;
-                        // A Take keeps its clip so its slider works at rest again.
-                        if clip.line.is_some() {
-                            this.clip = None;
-                        }
+                        this.end_playback();
                     } else if !this.seeking {
                         this.position = pos;
                     }
@@ -494,6 +486,20 @@ impl ClipPlayer {
             }
         })
         .detach();
+    }
+
+    /// Ends playback at the clip's end: a Take keeps its clip metadata for the
+    /// slider and shortcuts; a Script line forgets its clip.
+    fn end_playback(&mut self) {
+        self.player = None;
+        self.sink = None;
+        self.playing = false;
+        self.ticking = false;
+        self.position = Duration::ZERO;
+        self.seeking = false;
+        if self.clip.as_ref().is_some_and(|clip| clip.line.is_some()) {
+            self.clip = None;
+        }
     }
 }
 
@@ -999,6 +1005,91 @@ mod tests {
                 playing.read(cx).is_playing(),
                 "seeking a playing clip keeps playing"
             );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn playback_end_keeps_a_take_clip_and_clears_a_line_clip(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let duration = Duration::from_secs(5);
+            let take = cx.new(|cx| {
+                let mut player = ClipPlayer::new();
+                player.prepare(None, missing_clip(), duration, cx);
+                player.playing = true;
+                player.ticking = true;
+                player.seeking = true;
+                player.position = Duration::from_secs(3);
+                player
+            });
+            take.update(cx, |player, _| player.end_playback());
+            let take = take.read(cx);
+            assert_eq!(take.position(), Duration::ZERO);
+            assert!(!take.is_playing());
+            assert!(!take.seeking);
+            assert!(!take.ticking);
+            assert!(take.player.is_none());
+            assert!(take.sink.is_none());
+            assert_eq!(
+                take.clip.as_ref().map(|clip| (clip.line, clip.duration)),
+                Some((None, duration)),
+                "a Take keeps its clip metadata after playback ends"
+            );
+
+            let line = cx.new(|cx| {
+                let mut player = ClipPlayer::new();
+                player.prepare(Some(0), missing_clip(), duration, cx);
+                player.playing = true;
+                player.seeking = true;
+                player.position = Duration::from_secs(3);
+                player
+            });
+            line.update(cx, |player, _| player.end_playback());
+            let line = line.read(cx);
+            assert_eq!(line.position(), Duration::ZERO);
+            assert!(!line.is_playing());
+            assert!(!line.seeking);
+            assert!(line.clip.is_none(), "a Script line forgets its clip");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn playback_errors_clear_on_stop_and_before_a_retry(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let player = cx.new(|_| ClipPlayer::new());
+            let path = missing_clip();
+            let duration = Duration::from_secs(5);
+            player.update(cx, |player, cx| {
+                player.prepare(None, path.clone(), duration, cx);
+                player.set_error(None, "Stale error".to_owned());
+            });
+            assert_eq!(player.read(cx).error(), Some("Stale error"));
+
+            player.update(cx, |player, cx| {
+                player.toggle_play_pause(None, path.clone(), duration, Duration::ZERO, cx)
+            });
+            let retried = player.read(cx).error().map(str::to_owned);
+            assert!(
+                retried
+                    .as_deref()
+                    .is_some_and(|message| message != "Stale error"),
+                "a retry clears the stale error before reporting its own"
+            );
+            player.update(cx, |player, cx| player.stop(cx));
+            assert_eq!(player.read(cx).error(), None, "Stop clears the error");
+
+            player.update(cx, |player, cx| {
+                player.set_error(None, "Stale error".to_owned());
+                player.play_from_start(0, path, duration, cx);
+            });
+            let started = player.read(cx).error().map(str::to_owned);
+            assert!(
+                started
+                    .as_deref()
+                    .is_some_and(|message| message != "Stale error"),
+                "starting a clip clears the stale error before reporting its own"
+            );
+            player.update(cx, |player, cx| player.stop(cx));
+            assert_eq!(player.read(cx).error(), None, "Stop clears the error");
         });
     }
 }
