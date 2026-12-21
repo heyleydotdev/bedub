@@ -132,19 +132,20 @@ pub(crate) fn clip_peaks(peaks: &[f32], duration: Duration, limit: Duration) -> 
 
 #[derive(Clone)]
 struct PlaybackClip {
-    line: usize,
+    /// The Script line this clip belongs to, or `None` for a Test voice Take.
+    line: Option<usize>,
     path: PathBuf,
     duration: Duration,
 }
 
 #[derive(Clone)]
 struct PlaybackError {
-    line: usize,
+    line: Option<usize>,
     message: String,
 }
 
-/// The app's one line playback engine: at most one line is loaded at a time.
-pub struct LinePlayer {
+/// One player's playback engine: at most one clip is loaded at a time.
+pub struct ClipPlayer {
     clip: Option<PlaybackClip>,
     playing: bool,
     position: Duration,
@@ -157,7 +158,8 @@ pub struct LinePlayer {
     error: Option<PlaybackError>,
 }
 
-impl LinePlayer {
+impl ClipPlayer {
+    /// An idle player with no clip loaded or error set.
     pub fn new() -> Self {
         Self {
             clip: None,
@@ -171,14 +173,17 @@ impl LinePlayer {
         }
     }
 
+    /// The Script line the loaded clip belongs to, or `None` for a Take or no clip.
     pub fn active_line(&self) -> Option<usize> {
-        self.clip.as_ref().map(|clip| clip.line)
+        self.clip.as_ref().and_then(|clip| clip.line)
     }
 
+    /// Whether audio is currently playing.
     pub fn is_playing(&self) -> bool {
         self.playing
     }
 
+    /// The playhead position within the loaded clip.
     pub fn position(&self) -> Duration {
         self.position
     }
@@ -186,7 +191,7 @@ impl LinePlayer {
     /// The percentage of `line`'s audio heard so far, or 0 when it is not loaded.
     pub fn progress_for_line(&self, line: usize) -> f32 {
         match &self.clip {
-            Some(clip) if clip.line == line && !clip.duration.is_zero() => {
+            Some(clip) if clip.line == Some(line) && !clip.duration.is_zero() => {
                 (self.position.as_secs_f32() / clip.duration.as_secs_f32()).clamp(0., 1.)
             }
             _ => 0.,
@@ -202,11 +207,11 @@ impl LinePlayer {
     pub fn error_for_line(&self, line: usize) -> Option<&str> {
         self.error
             .as_ref()
-            .filter(|error| error.line == line)
+            .filter(|error| error.line == Some(line))
             .map(|error| error.message.as_str())
     }
 
-    fn set_error(&mut self, line: usize, message: String) {
+    fn set_error(&mut self, line: Option<usize>, message: String) {
         self.error = Some(PlaybackError { line, message });
     }
 
@@ -219,20 +224,29 @@ impl LinePlayer {
         cx: &mut Context<Self>,
     ) {
         self.error = None;
-        self.stop_current();
-        self.clip = Some(PlaybackClip {
-            line,
-            path,
-            duration,
-        });
+        self.load_clip(Some(line), path, duration);
         self.start_clip(cx);
         cx.notify();
     }
 
-    /// The dialog's Play/Pause path: resumes a paused line or starts a new one.
+    /// Loads a clip's duration and path without opening the audio device, so a
+    /// slider or shortcut can seek before the first Play.
+    pub fn prepare(
+        &mut self,
+        line: Option<usize>,
+        path: PathBuf,
+        duration: Duration,
+        cx: &mut Context<Self>,
+    ) {
+        self.load_clip(line, path, duration);
+        self.error = None;
+        cx.notify();
+    }
+
+    /// The dialog's Play/Pause path: resumes a paused clip or starts a new one.
     pub fn toggle_play_pause(
         &mut self,
-        line: usize,
+        line: Option<usize>,
         path: PathBuf,
         duration: Duration,
         start: Duration,
@@ -282,12 +296,7 @@ impl LinePlayer {
             cx.notify();
             return;
         }
-        self.stop_current();
-        self.clip = Some(PlaybackClip {
-            line,
-            path,
-            duration,
-        });
+        self.load_clip(line, path, duration);
         self.position = if duration.is_zero() || start >= duration {
             Duration::ZERO
         } else {
@@ -295,6 +304,15 @@ impl LinePlayer {
         };
         self.start_clip(cx);
         cx.notify();
+    }
+
+    fn load_clip(&mut self, line: Option<usize>, path: PathBuf, duration: Duration) {
+        self.stop_current();
+        self.clip = Some(PlaybackClip {
+            line,
+            path,
+            duration,
+        });
     }
 
     fn start_clip(&mut self, cx: &mut Context<Self>) {
@@ -326,7 +344,7 @@ impl LinePlayer {
         self.seeking = false;
     }
 
-    fn clip_duration(&self, line: usize) -> Option<Duration> {
+    fn clip_duration(&self, line: Option<usize>) -> Option<Duration> {
         self.clip
             .as_ref()
             .filter(|clip| clip.line == line)
@@ -334,7 +352,7 @@ impl LinePlayer {
     }
 
     /// Moves the playhead and decoder to `target`, keeping the playback state.
-    fn seek_to(&mut self, line: usize, target: Duration, cx: &mut Context<Self>) {
+    fn seek_to(&mut self, line: Option<usize>, target: Duration, cx: &mut Context<Self>) {
         self.position = target;
         if let Err(message) = seek_player(self.player.as_ref(), target, &mut self.playing) {
             self.set_error(line, message);
@@ -344,7 +362,7 @@ impl LinePlayer {
 
     /// A drag in the dialog pauses audio and moves the playhead to `fraction` of
     /// the clip without seeking the decoder yet.
-    pub fn seek_preview(&mut self, line: usize, fraction: f32, cx: &mut Context<Self>) {
+    pub fn seek_preview(&mut self, line: Option<usize>, fraction: f32, cx: &mut Context<Self>) {
         let Some(duration) = self.clip_duration(line) else {
             return;
         };
@@ -355,11 +373,14 @@ impl LinePlayer {
 
     /// Moves a paused or playing clip `seconds` from its current position, clamped
     /// to the clip; playback keeps its state.
-    pub fn seek_by(&mut self, line: usize, seconds: f32, cx: &mut Context<Self>) {
+    pub fn seek_by(&mut self, line: Option<usize>, seconds: f32, cx: &mut Context<Self>) {
         if self.seeking {
             return;
         }
-        let Some(duration) = self.clip_duration(line) else {
+        let Some(duration) = self
+            .clip_duration(line)
+            .filter(|duration| !duration.is_zero())
+        else {
             return;
         };
         let target = Duration::from_secs_f64(
@@ -370,7 +391,7 @@ impl LinePlayer {
 
     /// Releasing the dialog slider applies `fraction` of the clip as a seek,
     /// resuming playback if the drag paused it.
-    pub fn seek_release(&mut self, line: usize, fraction: f32, cx: &mut Context<Self>) {
+    pub fn seek_release(&mut self, line: Option<usize>, fraction: f32, cx: &mut Context<Self>) {
         let Some(duration) = self.clip_duration(line) else {
             return;
         };
@@ -452,13 +473,7 @@ impl LinePlayer {
                     let ended = player.empty() || player.get_pos() >= clip.duration;
                     let pos = player.get_pos().min(clip.duration);
                     if ended {
-                        this.player = None;
-                        this.sink = None;
-                        this.playing = false;
-                        this.ticking = false;
-                        this.position = Duration::ZERO;
-                        this.seeking = false;
-                        this.clip = None;
+                        this.end_playback();
                     } else if !this.seeking {
                         this.position = pos;
                     }
@@ -472,14 +487,40 @@ impl LinePlayer {
         })
         .detach();
     }
+
+    /// Ends playback at the clip's end: a Take keeps its clip metadata for the
+    /// slider and shortcuts; a Script line forgets its clip.
+    fn end_playback(&mut self) {
+        self.player = None;
+        self.sink = None;
+        self.playing = false;
+        self.ticking = false;
+        self.position = Duration::ZERO;
+        self.seeking = false;
+        if self.clip.as_ref().is_some_and(|clip| clip.line.is_some()) {
+            self.clip = None;
+        }
+    }
 }
 
 #[cfg(test)]
-impl LinePlayer {
-    /// Seeds a clip without an audio device, so UI tests can exercise shortcuts.
+impl ClipPlayer {
+    /// Seeds a Script line's clip without an audio device, so UI tests can exercise shortcuts.
     pub(crate) fn test_seed(
         &mut self,
         line: usize,
+        path: PathBuf,
+        duration: Duration,
+        playing: bool,
+        position: Duration,
+    ) {
+        self.test_seed_clip(Some(line), path, duration, playing, position);
+    }
+
+    /// Seeds a clip for either a Script line or a Test voice Take without an audio device.
+    pub(crate) fn test_seed_clip(
+        &mut self,
+        line: Option<usize>,
         path: PathBuf,
         duration: Duration,
         playing: bool,
@@ -772,7 +813,7 @@ fn time_label(duration: Duration) -> String {
 mod tests {
     use std::{path::PathBuf, time::Duration};
 
-    use super::LinePlayer;
+    use super::ClipPlayer;
     use gpui_kit::{AppContext as _, TestAppContext};
 
     fn missing_clip() -> PathBuf {
@@ -795,7 +836,7 @@ mod tests {
     #[gpui_kit::test]
     fn one_line_plays_at_a_time_and_stop_resets_the_playhead(cx: &mut TestAppContext) {
         cx.update(|cx| {
-            let player = cx.new(|_| LinePlayer::new());
+            let player = cx.new(|_| ClipPlayer::new());
             let path = missing_clip();
             let duration = Duration::from_secs(5);
             player.update(cx, |player, cx| {
@@ -813,7 +854,7 @@ mod tests {
             );
             assert_eq!(player.read(cx).progress_for_line(0), 0.0);
 
-            player.update(cx, |player, cx| player.seek_release(1, 0.5, cx));
+            player.update(cx, |player, cx| player.seek_release(Some(1), 0.5, cx));
             assert!((player.read(cx).progress_for_line(1) - 0.5).abs() < 0.001);
             player.update(cx, |player, cx| player.stop(cx));
             assert_eq!(player.read(cx).active_line(), None);
@@ -825,21 +866,21 @@ mod tests {
     #[gpui_kit::test]
     fn a_dialog_start_position_and_seeks_update_the_playhead(cx: &mut TestAppContext) {
         cx.update(|cx| {
-            let player = cx.new(|_| LinePlayer::new());
+            let player = cx.new(|_| ClipPlayer::new());
             let path = missing_clip();
             let duration = Duration::from_secs(5);
             player.update(cx, |player, cx| {
-                player.toggle_play_pause(0, path, duration, Duration::from_secs(2), cx)
+                player.toggle_play_pause(Some(0), path, duration, Duration::from_secs(2), cx)
             });
             assert_eq!(player.read(cx).position(), Duration::from_secs(2));
             assert!((player.read(cx).progress_for_line(0) - 0.4).abs() < 0.001);
 
-            player.update(cx, |player, cx| player.seek_preview(0, 0.8, cx));
+            player.update(cx, |player, cx| player.seek_preview(Some(0), 0.8, cx));
             assert!(
                 (player.read(cx).position().as_secs_f32() - 4.0).abs() < 0.001,
                 "a preview moves the playhead"
             );
-            player.update(cx, |player, cx| player.seek_release(0, 1.5, cx));
+            player.update(cx, |player, cx| player.seek_release(Some(0), 1.5, cx));
             assert_eq!(
                 player.read(cx).position(),
                 duration,
@@ -849,13 +890,47 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn a_take_clip_toggles_and_seeks_without_a_line_identity(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let player = cx.new(|_| ClipPlayer::new());
+            let path = missing_clip();
+            let duration = Duration::from_secs(5);
+            player.update(cx, |player, cx| {
+                player.prepare(None, path.clone(), duration, cx)
+            });
+            assert_eq!(player.read(cx).active_line(), None);
+            assert_eq!(player.read(cx).progress_for_line(0), 0.0);
+
+            player.update(cx, |player, cx| player.seek_release(None, 0.6, cx));
+            assert!((player.read(cx).position().as_secs_f32() - 3.0).abs() < 0.001);
+
+            player.update(cx, |player, cx| {
+                player.toggle_play_pause(None, path, duration, Duration::ZERO, cx)
+            });
+            assert!(
+                player.read(cx).error().is_some(),
+                "a missing Take reports its playback error"
+            );
+            assert_eq!(
+                player.read(cx).error_for_line(0),
+                None,
+                "a Take error does not attach to a Script line"
+            );
+            assert_eq!(player.read(cx).active_line(), None);
+
+            player.update(cx, |player, cx| player.stop(cx));
+            assert_eq!(player.read(cx).position(), Duration::ZERO);
+        });
+    }
+
+    #[gpui_kit::test]
     fn seeking_pauses_without_flipping_the_playing_state(cx: &mut TestAppContext) {
         cx.update(|cx| {
             let duration = Duration::from_secs(5);
             let clip = |playing| {
-                let mut player = LinePlayer::new();
+                let mut player = ClipPlayer::new();
                 player.clip = Some(super::PlaybackClip {
-                    line: 0,
+                    line: Some(0),
                     path: missing_clip(),
                     duration,
                 });
@@ -863,7 +938,7 @@ mod tests {
                 player
             };
             let playing = cx.new(|_| clip(true));
-            playing.update(cx, |player, cx| player.seek_preview(0, 0.4, cx));
+            playing.update(cx, |player, cx| player.seek_preview(Some(0), 0.4, cx));
             assert!(
                 playing.read(cx).is_playing(),
                 "dragging keeps the playing state"
@@ -872,7 +947,7 @@ mod tests {
                 (playing.read(cx).position().as_secs_f32() - 2.0).abs() < 0.001,
                 "the preview follows the drag"
             );
-            playing.update(cx, |player, cx| player.seek_release(0, 0.8, cx));
+            playing.update(cx, |player, cx| player.seek_release(Some(0), 0.8, cx));
             assert!(
                 playing.read(cx).is_playing(),
                 "release resumes a playing clip"
@@ -880,8 +955,8 @@ mod tests {
             assert!((playing.read(cx).position().as_secs_f32() - 4.0).abs() < 0.001);
 
             let paused = cx.new(|_| clip(false));
-            paused.update(cx, |player, cx| player.seek_preview(0, 0.4, cx));
-            paused.update(cx, |player, cx| player.seek_release(0, 0.8, cx));
+            paused.update(cx, |player, cx| player.seek_preview(Some(0), 0.4, cx));
+            paused.update(cx, |player, cx| player.seek_release(Some(0), 0.8, cx));
             assert!(
                 !paused.read(cx).is_playing(),
                 "seeking a paused clip stays paused"
@@ -895,9 +970,9 @@ mod tests {
         cx.update(|cx| {
             let duration = Duration::from_secs(8);
             let seed = |playing| {
-                let mut player = LinePlayer::new();
+                let mut player = ClipPlayer::new();
                 player.clip = Some(super::PlaybackClip {
-                    line: 0,
+                    line: Some(0),
                     path: missing_clip(),
                     duration,
                 });
@@ -906,30 +981,115 @@ mod tests {
                 player
             };
             let paused = cx.new(|_| seed(false));
-            paused.update(cx, |player, cx| player.seek_by(0, 5., cx));
+            paused.update(cx, |player, cx| player.seek_by(Some(0), 5., cx));
             assert_eq!(paused.read(cx).position(), Duration::from_secs(7));
             assert!(
                 !paused.read(cx).is_playing(),
                 "seeking a paused clip stays paused"
             );
-            paused.update(cx, |player, cx| player.seek_by(0, 5., cx));
+            paused.update(cx, |player, cx| player.seek_by(Some(0), 5., cx));
             assert_eq!(
                 paused.read(cx).position(),
                 duration,
                 "a seek clamps to the end"
             );
-            paused.update(cx, |player, cx| player.seek_by(0, -5., cx));
+            paused.update(cx, |player, cx| player.seek_by(Some(0), -5., cx));
             assert_eq!(paused.read(cx).position(), Duration::from_secs(3));
-            paused.update(cx, |player, cx| player.seek_by(0, -10., cx));
+            paused.update(cx, |player, cx| player.seek_by(Some(0), -10., cx));
             assert_eq!(paused.read(cx).position(), Duration::ZERO);
 
             let playing = cx.new(|_| seed(true));
-            playing.update(cx, |player, cx| player.seek_by(0, 5., cx));
+            playing.update(cx, |player, cx| player.seek_by(Some(0), 5., cx));
             assert_eq!(playing.read(cx).position(), Duration::from_secs(7));
             assert!(
                 playing.read(cx).is_playing(),
                 "seeking a playing clip keeps playing"
             );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn playback_end_keeps_a_take_clip_and_clears_a_line_clip(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let duration = Duration::from_secs(5);
+            let take = cx.new(|cx| {
+                let mut player = ClipPlayer::new();
+                player.prepare(None, missing_clip(), duration, cx);
+                player.playing = true;
+                player.ticking = true;
+                player.seeking = true;
+                player.position = Duration::from_secs(3);
+                player
+            });
+            take.update(cx, |player, _| player.end_playback());
+            let take = take.read(cx);
+            assert_eq!(take.position(), Duration::ZERO);
+            assert!(!take.is_playing());
+            assert!(!take.seeking);
+            assert!(!take.ticking);
+            assert!(take.player.is_none());
+            assert!(take.sink.is_none());
+            assert_eq!(
+                take.clip.as_ref().map(|clip| (clip.line, clip.duration)),
+                Some((None, duration)),
+                "a Take keeps its clip metadata after playback ends"
+            );
+
+            let line = cx.new(|cx| {
+                let mut player = ClipPlayer::new();
+                player.prepare(Some(0), missing_clip(), duration, cx);
+                player.playing = true;
+                player.seeking = true;
+                player.position = Duration::from_secs(3);
+                player
+            });
+            line.update(cx, |player, _| player.end_playback());
+            let line = line.read(cx);
+            assert_eq!(line.position(), Duration::ZERO);
+            assert!(!line.is_playing());
+            assert!(!line.seeking);
+            assert!(line.clip.is_none(), "a Script line forgets its clip");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn playback_errors_clear_on_stop_and_before_a_retry(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let player = cx.new(|_| ClipPlayer::new());
+            let path = missing_clip();
+            let duration = Duration::from_secs(5);
+            player.update(cx, |player, cx| {
+                player.prepare(None, path.clone(), duration, cx);
+                player.set_error(None, "Stale error".to_owned());
+            });
+            assert_eq!(player.read(cx).error(), Some("Stale error"));
+
+            player.update(cx, |player, cx| {
+                player.toggle_play_pause(None, path.clone(), duration, Duration::ZERO, cx)
+            });
+            let retried = player.read(cx).error().map(str::to_owned);
+            assert!(
+                retried
+                    .as_deref()
+                    .is_some_and(|message| message != "Stale error"),
+                "a retry clears the stale error before reporting its own"
+            );
+            player.update(cx, |player, cx| player.stop(cx));
+            assert_eq!(player.read(cx).error(), None, "Stop clears the error");
+
+            player.update(cx, |player, cx| {
+                player.set_error(None, "Stale error".to_owned());
+                player.play_from_start(0, path, duration, cx);
+            });
+            let started = player.read(cx).error().map(str::to_owned);
+            assert!(
+                started
+                    .as_deref()
+                    .is_some_and(|message| message != "Stale error"),
+                "starting a clip clears the stale error before reporting its own"
+            );
+            player.update(cx, |player, cx| player.stop(cx));
+            assert_eq!(player.read(cx).error(), None, "Stop clears the error");
         });
     }
 }

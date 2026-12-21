@@ -22,7 +22,7 @@ use crate::{
         dialog_footer, input_mode_button, input_mode_toggle, render_line_button,
         voice_select_label, BedubApp, SubmitLine, BODY_WEIGHT, DIALOG_PADDING, SINHALA_FONT,
     },
-    player::{self, player_box, player_key, LinePlayer, PlayerView},
+    player::{self, player_box, player_key, ClipPlayer, PlayerView},
     script::{self, ScriptLine},
     time_input::{TimeEdited, TimeInput, TimeInputState},
 };
@@ -59,7 +59,7 @@ impl Render for TextResizeDrag {
 /// The Line dialog body.
 pub struct LineDialog {
     app: WeakEntity<BedubApp>,
-    player: Entity<LinePlayer>,
+    player: Entity<ClipPlayer>,
     index: usize,
     /// The draft when the dialog opened, so an untouched legacy line is not rewritten.
     initial_text: String,
@@ -92,7 +92,7 @@ pub struct LineDialog {
 impl LineDialog {
     pub fn new(
         app: WeakEntity<BedubApp>,
-        player: Entity<LinePlayer>,
+        player: Entity<ClipPlayer>,
         index: usize,
         line: &ScriptLine,
         drag_speed: f32,
@@ -427,8 +427,9 @@ impl LineDialog {
             return;
         }
         if self.player.read(cx).active_line() == Some(self.index) {
-            self.player
-                .update(cx, |player, cx| player.seek_by(self.index, seconds, cx));
+            self.player.update(cx, |player, cx| {
+                player.seek_by(Some(self.index), seconds, cx)
+            });
         } else {
             self.pre_play_start = Duration::from_secs_f64(
                 (self.pre_play_start.as_secs_f64() + seconds as f64)
@@ -501,7 +502,7 @@ impl LineDialog {
         };
         let start = self.pre_play_start;
         self.player.update(cx, |player, cx| {
-            player.toggle_play_pause(self.index, audio.path, duration, start, cx);
+            player.toggle_play_pause(Some(self.index), audio.path, duration, start, cx);
         });
         self.was_active = true;
         cx.notify();
@@ -519,7 +520,7 @@ impl LineDialog {
             SliderEvent::Change(_) => {
                 if active {
                     self.player.update(cx, |player, cx| {
-                        player.seek_preview(self.index, fraction, cx)
+                        player.seek_preview(Some(self.index), fraction, cx)
                     });
                 } else {
                     self.set_pre_play(fraction, cx);
@@ -528,7 +529,7 @@ impl LineDialog {
             SliderEvent::Release(_) => {
                 if active {
                     self.player.update(cx, |player, cx| {
-                        player.seek_release(self.index, fraction, cx)
+                        player.seek_release(Some(self.index), fraction, cx)
                     });
                 } else {
                     self.set_pre_play(fraction, cx);
@@ -549,7 +550,7 @@ impl LineDialog {
 
     fn on_player_changed(
         &mut self,
-        player: &Entity<LinePlayer>,
+        player: &Entity<ClipPlayer>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {

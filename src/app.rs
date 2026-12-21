@@ -55,14 +55,15 @@ use crate::{
     line_dialog,
     logging::{self, Entry as LogEntry, Level as LogLevel, Source as LogSource},
     models,
-    player::{self, LineAudio, LinePlayer},
+    open_script::{self, OpenScript},
+    player::{ClipPlayer, LineAudio},
     project::{app_data_dir, now_millis, untitled_name, visible_projects, Project, Sort, Store},
     script::{self, ScriptLine},
     settings,
     synthesis::{self, JobState, Synthesis},
     test_voice,
     time_input::{self, TimeEdited, TimeInput, TimeInputState},
-    update, wav,
+    update,
 };
 
 /// Narrowest a Project card may get; the grid only adds a column once it fits.
@@ -538,62 +539,6 @@ fn can_test_voice(state: JobState) -> bool {
     )
 }
 
-/// One active or last Render run and the Synthesis jobs the worker owns for it.
-struct RenderBatch {
-    /// The Project the WAVs are written into.
-    project_id: String,
-    kind: RenderKind,
-    /// Every Script line this run covers, in Script order.
-    lines: Vec<RenderedLine>,
-    /// The job ids still queued or running; empty once the batch has settled.
-    jobs: Vec<u64>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum RenderKind {
-    All,
-    Line(usize),
-}
-
-impl RenderBatch {
-    fn active(&self) -> bool {
-        !self.jobs.is_empty()
-    }
-
-    /// Settles the line rendered by `job` to `state` and drops the job from the batch.
-    fn settle(&mut self, job: u64, state: RenderedState) {
-        self.jobs.retain(|pending| *pending != job);
-        if let Some(line) = self.lines.iter_mut().find(|line| line.job == Some(job)) {
-            line.state = state;
-        }
-    }
-
-    fn settled_count(&self) -> usize {
-        self.lines
-            .iter()
-            .filter(|line| line.state != RenderedState::Queued)
-            .count()
-    }
-}
-
-struct RenderedLine {
-    /// The Script position this line belongs to.
-    index: usize,
-    /// The job rendering this line; `None` for a skipped line.
-    job: Option<u64>,
-    /// The catalogue index of the Model that speaks it.
-    model: Option<usize>,
-    state: RenderedState,
-}
-
-#[derive(PartialEq, Eq, Debug)]
-enum RenderedState {
-    Queued,
-    Done,
-    Failed(String),
-    Cancelled,
-}
-
 /// The Line dialog's read-only facts, rebuilt from the app on every frame.
 #[derive(Clone, Debug)]
 pub(crate) struct LineDialogSnapshot {
@@ -666,36 +611,6 @@ fn export_section(app: &Entity<BedubApp>, export: &RenderExport, cx: &App) -> An
                 .child(button(Format::Mp3)),
         )
         .into_any_element()
-}
-
-/// The Model that speaks a Script line, or why Render must skip it.
-fn line_target(line: &ScriptLine, downloaded: &[&str]) -> Result<usize, &'static str> {
-    voice_target(line.voice.as_deref(), downloaded)
-}
-
-/// The Model that speaks `voice`, or why Render must skip it.
-fn voice_target(voice: Option<&str>, downloaded: &[&str]) -> Result<usize, &'static str> {
-    let Some(voice) = voice else {
-        return Err("No Voice");
-    };
-    match models::CATALOGUE
-        .iter()
-        .position(|model| model.voice.name == voice)
-    {
-        Some(model) if downloaded.contains(&voice) => Ok(model),
-        _ => Err("Voice not downloaded"),
-    }
-}
-
-fn any_renderable_line(lines: &[ScriptLine], downloaded: &[&str]) -> bool {
-    lines
-        .iter()
-        .any(|line| line_target(line, downloaded).is_ok())
-}
-
-/// The rendered audio's playback and export length, cut to the line's timeframe.
-fn audio_in_timeframe(audio: &LineAudio, line: &ScriptLine) -> Duration {
-    script::timeframe(line).map_or(audio.duration, |slot| audio.duration.min(slot))
 }
 
 /// A Voice's label: its name, `(not downloaded)` when missing, or `None`.
@@ -1189,7 +1104,7 @@ pub struct BedubApp {
     projects: Vec<Project>,
     sort: Sort,
     search: Entity<InputState>,
-    open: Option<Project>,
+    open_script: Option<OpenScript>,
     settings_open: bool,
     settings_section: SettingsSection,
     /// The app-wide settings the Settings page edits.
@@ -1249,16 +1164,10 @@ pub struct BedubApp {
     /// The engine that owns the ONNX session; it lives as long as the app.
     synthesis: Synthesis,
     synthesis_ticking: bool,
-    /// The open Editor's active or last Render run.
-    render: Option<RenderBatch>,
     /// The Export dialog's format choice and last result.
     render_export: RenderExport,
-    /// The current Script's readable line audio, aligned with its lines.
-    rendered_lines: Vec<Option<LineAudio>>,
-    /// The last render attempt's failure cause per line, session-only.
-    last_render_failures: Vec<Option<String>>,
     /// The app's shared line playback engine.
-    line_player: Entity<LinePlayer>,
+    line_player: Entity<ClipPlayer>,
     /// The open Line dialog and the line it edits.
     line_dialog: Option<Entity<line_dialog::LineDialog>>,
     /// The open Test voice dialog and the Model it tests; one at a time.
@@ -1422,7 +1331,7 @@ impl BedubApp {
             },
         );
 
-        let line_player = cx.new(|_| LinePlayer::new());
+        let line_player = cx.new(|_| ClipPlayer::new());
         let line_player_sub = cx.observe(&line_player, |_, _, cx| cx.notify());
 
         let this = cx.entity().downgrade();
@@ -1461,7 +1370,7 @@ impl BedubApp {
             store,
             sort: settings.sort,
             search,
-            open: None,
+            open_script: None,
             settings_open: false,
             settings_section: SettingsSection::default(),
             settings,
@@ -1497,10 +1406,7 @@ impl BedubApp {
             downloads_ticking: false,
             synthesis: Synthesis::load(),
             synthesis_ticking: false,
-            render: None,
             render_export: RenderExport::default(),
-            rendered_lines: Vec::new(),
-            last_render_failures: Vec::new(),
             line_player,
             line_dialog: None,
             test_voice: None,
@@ -1648,35 +1554,21 @@ impl BedubApp {
 
     fn menu_state(&self) -> MenuState {
         MenuState {
-            has_project: self.open.is_some(),
+            has_project: self.open_script.is_some(),
             text: self.menu_text,
         }
     }
 
     /// The Editor header's Render availability at this moment.
     fn render_menu_state(&self) -> RenderMenuState {
-        let has_lines = self
-            .open
-            .as_ref()
-            .is_some_and(|project| !project.script.is_empty());
         let downloaded = self.downloaded_voice_names();
-        let has_renderable_line = self
-            .open
-            .as_ref()
-            .is_some_and(|project| any_renderable_line(&project.script, &downloaded));
-        let has_missing = self.open.as_ref().is_some_and(|project| {
-            project.script.iter().enumerate().any(|(index, line)| {
-                line_target(line, &downloaded).is_ok()
-                    && self
-                        .rendered_lines
-                        .get(index)
-                        .is_none_or(|audio| audio.is_none())
-            })
-        });
+        let Some(open) = self.open_script.as_ref() else {
+            return RenderMenuState::default();
+        };
         RenderMenuState {
-            has_lines,
-            has_renderable_line,
-            has_missing,
+            has_lines: !open.script().is_empty(),
+            has_renderable_line: open.any_renderable(&downloaded),
+            has_missing: open.has_missing_render(&downloaded),
         }
     }
 
@@ -1786,43 +1678,25 @@ impl BedubApp {
     fn show_editor(&mut self, project: &Project, window: &mut Window, cx: &mut Context<Self>) {
         // A batch and its rendered state belong to one Project; jumping to another must
         // not expose the wrong audio.
-        let same_project = self.open.as_ref().is_some_and(|open| open.id == project.id);
-        if !same_project {
+        let same_project = self
+            .open_script
+            .as_ref()
+            .is_some_and(|open| open.project().id == project.id);
+        if same_project {
+            if let Some(open) = self.open_script.as_mut() {
+                open.refresh_project(project);
+            }
+        } else {
             self.clear_render();
             self.stop_line_playback(cx);
-            self.rendered_lines = self.load_rendered_lines(project);
-            self.last_render_failures = vec![None; project.script.len()];
+            self.open_script = Some(OpenScript::open(&self.store, project));
         }
-        self.open = Some(project.clone());
         self.rebuild_script_row_sizes();
         self.reset_composer(window, cx);
         window.focus(&self.composer.text.read(cx).focus_handle(cx), cx);
         self.settings_open = false;
         self.close_logs();
         self.error = None;
-    }
-
-    /// Reads every Script line's readable WAV into the rendered cache.
-    fn load_rendered_lines(&self, project: &Project) -> Vec<Option<LineAudio>> {
-        (0..project.script.len())
-            .map(|index| {
-                let bytes = self.store.read_line_audio(&project.id, index)?;
-                let analysis = wav::analyse(&bytes, player::WAVEFORM_POINTS)?;
-                let path = self.store.line_audio_path(&project.id, index).ok()?;
-                Some(LineAudio {
-                    path,
-                    duration: analysis.duration,
-                    peaks: analysis.peaks,
-                })
-            })
-            .collect()
-    }
-
-    fn rendered_count(&self) -> usize {
-        self.rendered_lines
-            .iter()
-            .filter(|line| line.is_some())
-            .count()
     }
 
     fn stop_line_playback(&mut self, cx: &mut Context<Self>) {
@@ -1835,60 +1709,17 @@ impl BedubApp {
         }
     }
 
-    fn set_rendered_line(&mut self, index: usize, audio: Option<LineAudio>) {
-        if self.rendered_lines.len() <= index {
-            self.rendered_lines.resize_with(index + 1, || None);
-        }
-        self.rendered_lines[index] = audio;
-    }
-
-    fn set_line_failure(&mut self, index: usize, failure: Option<String>) {
-        if self.last_render_failures.len() <= index {
-            self.last_render_failures.resize(index + 1, None);
-        }
-        let was_failed = self.last_render_failures[index].is_some();
-        let failed = failure.is_some();
-        self.last_render_failures[index] = failure;
-        if was_failed != failed {
-            self.rebuild_script_row_sizes();
-        }
-    }
-
     /// Rebuilds the virtual Script list's fixed row heights from the open Script.
     fn rebuild_script_row_sizes(&mut self) {
-        let len = self.open.as_ref().map_or(0, |project| project.script.len());
+        let Some(open) = self.open_script.as_ref() else {
+            self.script_row_sizes = Rc::new(Vec::new());
+            return;
+        };
         self.script_row_sizes = Rc::new(
-            (0..len)
-                .map(|index| {
-                    let failed = self
-                        .last_render_failures
-                        .get(index)
-                        .is_some_and(Option::is_some);
-                    size(px(0.), script_row_height(failed))
-                })
+            (0..open.script().len())
+                .map(|index| size(px(0.), script_row_height(open.is_failed(index))))
                 .collect(),
         );
-    }
-
-    fn remove_line_audio(&mut self, index: usize, cx: &mut Context<Self>) -> Result<(), String> {
-        let Some(project_id) = self.open.as_ref().map(|project| project.id.clone()) else {
-            return Err("The Project is no longer open.".to_owned());
-        };
-        self.store.remove_line_audio(&project_id, index)?;
-        self.stop_playback_if_line(index, cx);
-        Ok(())
-    }
-
-    /// Drops a line's WAV, playback, rendered state and last failure after an edit.
-    fn invalidate_line_audio(
-        &mut self,
-        index: usize,
-        cx: &mut Context<Self>,
-    ) -> Result<(), String> {
-        self.remove_line_audio(index, cx)?;
-        self.set_rendered_line(index, None);
-        self.set_line_failure(index, None);
-        Ok(())
     }
 
     /// The screen the app is showing, in the shape history records.
@@ -1899,10 +1730,13 @@ impl BedubApp {
             Location::Changelog
         } else if self.settings_open {
             Location::Settings {
-                under: self.open.as_ref().map(|project| project.id.clone()),
+                under: self
+                    .open_script
+                    .as_ref()
+                    .map(|open| open.project().id.clone()),
             }
-        } else if let Some(project) = &self.open {
-            Location::Editor(project.id.clone())
+        } else if let Some(open) = &self.open_script {
+            Location::Editor(open.project().id.clone())
         } else {
             Location::Browser
         }
@@ -1926,12 +1760,12 @@ impl BedubApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let leaving_editor = self.open.is_some()
+        let leaving_editor = self.open_script.is_some()
             && !self.settings_open
             && !self.logs_open
             && !self.changelog_open
             && !matches!(location, Location::Editor(id)
-                if self.open.as_ref().is_some_and(|project| &project.id == id));
+                if self.open_script.as_ref().is_some_and(|open| &open.project().id == id));
         if leaving_editor {
             self.stop_line_playback(cx);
         }
@@ -1943,11 +1777,9 @@ impl BedubApp {
         }
         match location {
             Location::Browser => {
-                self.open = None;
                 self.clear_render();
+                self.open_script = None;
                 self.stop_line_playback(cx);
-                self.rendered_lines.clear();
-                self.last_render_failures.clear();
                 self.rebuild_script_row_sizes();
                 self.settings_open = false;
                 self.error = None;
@@ -1972,7 +1804,8 @@ impl BedubApp {
                 if let Some(project) = project {
                     self.show_editor(&project, window, cx);
                 } else {
-                    self.open = None;
+                    self.clear_render();
+                    self.open_script = None;
                     self.rebuild_script_row_sizes();
                 }
                 self.settings_open = true;
@@ -2013,12 +1846,15 @@ impl BedubApp {
     }
 
     fn close_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.open.is_none() || !self.save_script() {
+        if self.open_script.is_none() || !self.save_script() {
             cx.notify();
             return;
         }
         let _span = tracing::info_span!("project.close").entered();
-        let id = self.open.as_ref().map(|project| project.id.clone());
+        let id = self
+            .open_script
+            .as_ref()
+            .map(|open| open.project().id.clone());
         self.apply_location(&Location::Browser, window, cx);
         self.history.record(Location::Browser);
         if let Some(id) = id {
@@ -2030,7 +1866,10 @@ impl BedubApp {
     /// Settings sits above the Browser and Editor; opening it saves the Script and keeps
     /// the Project open, so Back returns to the Editor.
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let under = self.open.as_ref().map(|project| project.id.clone());
+        let under = self
+            .open_script
+            .as_ref()
+            .map(|open| open.project().id.clone());
         self.navigate_to(Location::Settings { under }, window, cx);
     }
 
@@ -2516,46 +2355,22 @@ impl BedubApp {
         if self.render_active() {
             return;
         }
-        let Some(project) = self.open.clone() else {
-            return;
-        };
         let downloaded = self.downloaded_voice_names();
-        let mut targets = Vec::new();
-        for (index, line) in project.script.iter().enumerate() {
-            let Ok(model) = line_target(line, &downloaded) else {
-                continue;
+        let started = {
+            let (Some(open), synthesis) = (self.open_script.as_mut(), &mut self.synthesis) else {
+                return;
             };
-            let rendered = self.rendered_lines.get(index).is_some_and(Option::is_some);
-            if force || !rendered {
-                targets.push((index, line.text.clone(), model));
-            }
-        }
-        if targets.is_empty() {
+            open.start_render(force, &downloaded, |model, text| {
+                synthesis.submit(model, text)
+            })
+        };
+        if !started {
             return;
         }
         self.stop_line_playback(cx);
         self.render_export.reset();
-        for (index, _, _) in &targets {
-            self.set_line_failure(*index, None);
-        }
-        let mut render = RenderBatch {
-            project_id: project.id.clone(),
-            kind: RenderKind::All,
-            lines: Vec::with_capacity(targets.len()),
-            jobs: Vec::new(),
-        };
-        for (index, text, model) in targets {
-            let job = self.synthesis.submit(model, text);
-            render.jobs.push(job);
-            render.lines.push(RenderedLine {
-                index,
-                job: Some(job),
-                model: Some(model),
-                state: RenderedState::Queued,
-            });
-        }
-        self.render = Some(render);
         self.pump_synthesis(cx);
+        self.rebuild_script_row_sizes();
         cx.notify();
     }
 
@@ -2564,47 +2379,34 @@ impl BedubApp {
         if self.render_active() {
             return;
         }
-        let Some(project) = self.open.clone() else {
-            return;
-        };
-        let Some(line) = project.script.get(index).cloned() else {
-            return;
-        };
         let downloaded = self.downloaded_voice_names();
-        let Ok(model) = line_target(&line, &downloaded) else {
-            return;
+        let started = {
+            let (Some(open), synthesis) = (self.open_script.as_mut(), &mut self.synthesis) else {
+                return;
+            };
+            open.start_render_line(index, &downloaded, |model, text| {
+                synthesis.submit(model, text)
+            })
         };
+        if !started {
+            return;
+        }
         self.stop_line_playback(cx);
         self.render_export.reset();
-        self.set_line_failure(index, None);
-        let job = self.synthesis.submit(model, line.text.clone());
-        self.render = Some(RenderBatch {
-            project_id: project.id,
-            kind: RenderKind::Line(index),
-            lines: vec![RenderedLine {
-                index,
-                job: Some(job),
-                model: Some(model),
-                state: RenderedState::Queued,
-            }],
-            jobs: vec![job],
-        });
         self.pump_synthesis(cx);
+        self.rebuild_script_row_sizes();
         cx.notify();
     }
 
     pub(crate) fn render_active(&self) -> bool {
-        self.render.as_ref().is_some_and(RenderBatch::active)
+        self.open_script
+            .as_ref()
+            .is_some_and(OpenScript::render_active)
     }
 
     /// The stage of a line waiting inside an active render, when it has a job.
     fn line_pending_status(&self, index: usize) -> Option<&'static str> {
-        let render = self.render.as_ref().filter(|render| render.active())?;
-        let line = render
-            .lines
-            .iter()
-            .find(|line| line.index == index && line.state == RenderedState::Queued)?;
-        let job = line.job?;
+        let job = self.open_script.as_ref()?.queued_job(index)?;
         Some(match self.synthesis.job_state(job) {
             JobState::Loading => "Loading model\u{2026}",
             JobState::Running | JobState::Cancelling => "Rendering\u{2026}",
@@ -2618,17 +2420,14 @@ impl BedubApp {
 
     /// Stops the batch: queued jobs never run and their lines settle as Cancelled.
     fn cancel_render_batch(&mut self) -> bool {
-        let Some(render) = self.render.as_mut() else {
-            return false;
-        };
-        if render.jobs.is_empty() {
+        let jobs = self
+            .open_script
+            .as_mut()
+            .map_or_else(Vec::new, OpenScript::cancel_render);
+        if jobs.is_empty() {
             return false;
         }
-        self.synthesis.cancel_ids(&render.jobs);
-        let jobs = std::mem::take(&mut render.jobs);
-        for job in jobs {
-            render.settle(job, RenderedState::Cancelled);
-        }
+        self.synthesis.cancel_ids(&jobs);
         true
     }
 
@@ -2649,8 +2448,12 @@ impl BedubApp {
     /// Drops the batch and stops its jobs when the Editor leaves its Project.
     fn clear_render(&mut self) {
         self.render_export.reset();
-        if let Some(render) = self.render.take() {
-            self.synthesis.cancel_ids(&render.jobs);
+        let jobs = self
+            .open_script
+            .as_mut()
+            .map_or_else(Vec::new, OpenScript::clear_render);
+        if !jobs.is_empty() {
+            self.synthesis.cancel_ids(&jobs);
         }
     }
 
@@ -2667,12 +2470,10 @@ impl BedubApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let rendered = self.render.as_ref().is_some_and(|render| {
-            render
-                .lines
-                .iter()
-                .any(|line| line.job == Some(finished.id))
-        });
+        let rendered = self
+            .open_script
+            .as_ref()
+            .is_some_and(|open| open.is_render_job(finished.id));
         if rendered {
             self.finish_render(finished, cx);
         } else {
@@ -2682,90 +2483,39 @@ impl BedubApp {
 
     /// Writes a finished Render line's audio, or records why it failed.
     fn finish_render(&mut self, finished: synthesis::Finished, cx: &mut Context<Self>) {
-        let Some((index, model, project_id)) = self.render.as_ref().and_then(|render| {
-            if !render.jobs.contains(&finished.id) {
-                return None;
-            }
-            let line = render
-                .lines
-                .iter()
-                .find(|line| line.job == Some(finished.id))?;
-            Some((line.index, line.model, render.project_id.clone()))
-        }) else {
-            // Cancel or a Model release settled this line already; a late result changes nothing.
-            cx.notify();
-            return;
+        let job = finished.id;
+        let outcome = match finished.outcome {
+            synthesis::Outcome::Audio(bytes) => open_script::RenderOutcome::Audio(bytes),
+            synthesis::Outcome::Failed(cause) => open_script::RenderOutcome::Failed(cause),
+            synthesis::Outcome::Cancelled => open_script::RenderOutcome::Cancelled,
         };
-        let mut failure = None;
-        let state = match finished.outcome {
-            synthesis::Outcome::Audio(bytes) => match wav::analyse(&bytes, player::WAVEFORM_POINTS)
-            {
-                None => {
-                    let cause = "The generated audio could not be read.".to_owned();
-                    log_render_failure(model, &cause);
-                    failure = Some(cause.clone());
-                    RenderedState::Failed(cause)
-                }
-                Some(analysis) => match self.store.write_line_audio(&project_id, index, &bytes) {
-                    Ok(()) => match self.store.line_audio_path(&project_id, index) {
-                        Ok(path) => {
-                            self.set_rendered_line(
-                                index,
-                                Some(LineAudio {
-                                    path,
-                                    duration: analysis.duration,
-                                    peaks: analysis.peaks,
-                                }),
-                            );
-                            RenderedState::Done
-                        }
-                        Err(cause) => {
-                            log_render_failure(model, &cause);
-                            failure = Some(cause.clone());
-                            RenderedState::Failed(cause)
-                        }
-                    },
-                    Err(cause) => {
-                        log_render_failure(model, &cause);
-                        failure = Some(cause.clone());
-                        RenderedState::Failed(cause)
-                    }
-                },
-            },
-            synthesis::Outcome::Failed(cause) => {
-                log_render_failure(model, &cause);
-                failure = Some(cause.clone());
-                RenderedState::Failed(cause)
-            }
-            synthesis::Outcome::Cancelled => RenderedState::Cancelled,
+        let settled = {
+            let store = &self.store;
+            self.open_script
+                .as_mut()
+                .and_then(|open| open.finish_render(store, job, outcome))
         };
-        self.set_line_failure(index, failure);
-        if let Some(render) = self.render.as_mut() {
-            render.settle(finished.id, state);
+        if let Some(settled) = settled {
+            if let Some(cause) = settled.failure {
+                log_render_failure(settled.model, &cause);
+            }
+            self.rebuild_script_row_sizes();
+            self.notify_line_dialog(cx);
         }
-        self.notify_line_dialog(cx);
         cx.notify();
     }
 
     /// Settles Render lines whose Model is being released, so the batch cannot hang.
     fn drop_render_model(&mut self, model: usize, cx: &mut Context<Self>) {
-        const CAUSE: &str = "The Model was removed.";
-        let mut failed = Vec::new();
-        if let Some(render) = self.render.as_mut() {
-            let jobs: Vec<(u64, usize)> = render
-                .lines
-                .iter()
-                .filter(|line| line.model == Some(model) && line.state == RenderedState::Queued)
-                .filter_map(|line| line.job.map(|job| (job, line.index)))
-                .collect();
-            for (job, index) in jobs {
-                render.settle(job, RenderedState::Failed(CAUSE.to_owned()));
-                failed.push(index);
+        let failed = self
+            .open_script
+            .as_mut()
+            .map_or_else(Vec::new, |open| open.drop_model(model));
+        if !failed.is_empty() {
+            for _ in failed {
+                log_render_failure(Some(model), open_script::MODEL_REMOVED_CAUSE);
             }
-        }
-        for index in failed {
-            log_render_failure(Some(model), CAUSE);
-            self.set_line_failure(index, Some(CAUSE.to_owned()));
+            self.rebuild_script_row_sizes();
         }
         self.notify_line_dialog(cx);
         cx.notify();
@@ -3004,19 +2754,29 @@ impl BedubApp {
 
     /// Returns whether the Script made it to disk, so Exit can refuse to quit.
     fn save_script(&mut self) -> bool {
-        let Some(project) = self.open.clone() else {
+        let Some(project_id) = self
+            .open_script
+            .as_ref()
+            .map(|open| open.project().id.clone())
+        else {
             return true;
         };
-        let _span = tracing::info_span!("project.save", project = %project.id).entered();
-        match self.store.save_script(&project.id, &project.script) {
-            Ok(saved) => {
-                self.open = Some(saved);
+        let _span = tracing::info_span!("project.save", project = %project_id).entered();
+        let result = {
+            let store = &self.store;
+            self.open_script
+                .as_mut()
+                .expect("the open Script")
+                .save(store)
+        };
+        match result {
+            Ok(()) => {
                 self.reload();
                 self.error = None;
                 true
             }
             Err(e) => {
-                tracing::error!(source = "project", project = %project.id, "{}", e);
+                tracing::error!(source = "project", project = %project_id, "{}", e);
                 self.error = Some(e);
                 false
             }
@@ -3041,9 +2801,9 @@ impl BedubApp {
     /// Puts the form back in add mode, with the next line's defaults.
     fn reset_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let script = self
-            .open
+            .open_script
             .as_ref()
-            .map(|project| project.script.clone())
+            .map(|open| open.script().to_vec())
             .unwrap_or_default();
         let defaults =
             script::line_defaults(&script, self.downloaded_voice_names().first().copied());
@@ -3081,9 +2841,9 @@ impl BedubApp {
             return;
         }
         let Some(line) = self
-            .open
+            .open_script
             .as_ref()
-            .and_then(|project| project.script.get(index))
+            .and_then(|open| open.script().get(index))
             .cloned()
         else {
             return;
@@ -3098,7 +2858,7 @@ impl BedubApp {
     }
 
     fn clear_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.open.is_none() {
+        if self.open_script.is_none() {
             return;
         }
         self.reset_composer(window, cx);
@@ -3108,7 +2868,7 @@ impl BedubApp {
 
     /// Adds the form's line to the bottom, or updates the line it was loaded from.
     fn submit_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.open.is_none() || self.render_active() {
+        if self.open_script.is_none() || self.render_active() {
             return;
         }
         let start = self.composer.start.read(cx).ms();
@@ -3122,54 +2882,37 @@ impl BedubApp {
                 return;
             }
         };
-        let Some(project) = self.open.as_ref() else {
-            return;
-        };
-        let editing = self
-            .composer
-            .editing
-            .filter(|&index| index < project.script.len());
-        let new_index = editing.unwrap_or(project.script.len());
-        let audio_changed = match editing {
-            Some(index) => {
-                let old = &project.script[index];
-                old.text != line.text || old.voice != line.voice
+        let editing = self.composer.editing.filter(|&index| {
+            self.open_script
+                .as_ref()
+                .is_some_and(|open| index < open.script().len())
+        });
+        let result = {
+            let store = &self.store;
+            let open = self.open_script.as_mut().expect("the open Script");
+            match editing {
+                Some(index) => open
+                    .update_line(store, index, line)
+                    .map(|audio_changed| (index, audio_changed)),
+                None => open.add_line(store, line).map(|index| (index, true)),
             }
-            // A new line never inherits a stale out-of-range WAV.
-            None => true,
         };
-        if audio_changed {
-            let result = match editing {
-                Some(index) => self.invalidate_line_audio(index, cx),
-                None => self.remove_line_audio(new_index, cx),
-            };
-            if let Err(cause) = result {
+        let (index, audio_changed) = match result {
+            Ok(updated) => updated,
+            Err(cause) => {
                 self.composer.error = Some(cause);
                 cx.notify();
                 return;
             }
-        }
-        let Some(project) = self.open.as_mut() else {
-            return;
         };
-        match editing {
-            Some(index) => {
-                project.script[index] = line;
-            }
-            None => {
-                project.script.push(line);
-                // Only a new line moves the list; an update keeps the reader's place.
-                self.editor_scroll.scroll_to_bottom();
-            }
+        if audio_changed {
+            self.stop_playback_if_line(index, cx);
         }
-        match editing {
-            Some(index) => self.set_line_failure(index, None),
-            None => {
-                self.rendered_lines.push(None);
-                self.last_render_failures.push(None);
-                self.rebuild_script_row_sizes();
-            }
+        if editing.is_none() {
+            // Only a new line moves the list; an update keeps the reader's place.
+            self.editor_scroll.scroll_to_bottom();
         }
+        self.rebuild_script_row_sizes();
         self.save_after_change();
         self.reset_composer(window, cx);
         window.focus(&self.composer.text.read(cx).focus_handle(cx), cx);
@@ -3180,34 +2923,26 @@ impl BedubApp {
         if self.render_active() {
             return;
         }
-        let Some(project) = self.open.as_ref() else {
+        let Some(open) = self.open_script.as_ref() else {
             return;
         };
-        if index >= project.script.len() {
+        if index >= open.script().len() {
             return;
         }
-        let project_id = project.id.clone();
-        let old_len = project.script.len();
-        if let Err(cause) = self
-            .store
-            .shift_line_audio_after_delete(&project_id, index, old_len)
-        {
+        let result = {
+            let store = &self.store;
+            self.open_script
+                .as_mut()
+                .expect("the open Script")
+                .delete_line(store, index)
+        };
+        if let Err(cause) = result {
             tracing::error!(source = "synthesis", "{}", cause);
             self.error = Some(cause);
             cx.notify();
             return;
         }
         self.stop_line_playback(cx);
-        let Some(project) = self.open.as_mut() else {
-            return;
-        };
-        project.script.remove(index);
-        if index < self.rendered_lines.len() {
-            self.rendered_lines.remove(index);
-        }
-        if index < self.last_render_failures.len() {
-            self.last_render_failures.remove(index);
-        }
         self.rebuild_script_row_sizes();
         self.render_export.reset();
         self.save_after_change();
@@ -3336,7 +3071,7 @@ impl BedubApp {
         }
         if self.settings_open || self.logs_open || self.changelog_open {
             self.history_back(window, cx);
-        } else if self.open.is_some() {
+        } else if self.open_script.is_some() {
             self.clear_composer(window, cx);
         }
     }
@@ -4610,13 +4345,13 @@ impl BedubApp {
         if self.line_dialog.is_some() {
             return;
         }
-        let Some(project) = self.open.as_ref() else {
+        let Some(open) = self.open_script.as_ref() else {
             return;
         };
-        let Some(line) = project.script.get(index).cloned() else {
+        let Some(line) = open.script().get(index).cloned() else {
             return;
         };
-        let total = project.script.len();
+        let total = open.script().len();
         let app = cx.entity().downgrade();
         let player = self.line_player.clone();
         let drag_speed = self.settings.time_field_drag_speed;
@@ -4674,44 +4409,31 @@ impl BedubApp {
         line: ScriptLine,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        if self.render_active() {
-            return Err("Wait for the render to finish before editing.".to_owned());
-        }
-        let Some(project) = self.open.as_ref() else {
-            return Err("The Project is no longer open.".to_owned());
+        let audio_changed = {
+            let store = &self.store;
+            let Some(open) = self.open_script.as_mut() else {
+                return Err("The Project is no longer open.".to_owned());
+            };
+            open.update_line(store, index, line)?
         };
-        let Some(old) = project.script.get(index) else {
-            return Err("The Script line is no longer there.".to_owned());
-        };
-        let audio_changed = old.text != line.text || old.voice != line.voice;
         if audio_changed {
-            self.invalidate_line_audio(index, cx)?;
-        } else {
-            self.set_line_failure(index, None);
+            self.stop_playback_if_line(index, cx);
         }
-        let Some(project) = self.open.as_mut() else {
-            return Err("The Project is no longer open.".to_owned());
-        };
-        project.script[index] = line;
+        self.rebuild_script_row_sizes();
         self.save_after_change();
         Ok(())
     }
 
     /// Whether a Script line's rendered audio overruns its timeframe, including
     /// an unsaved draft timeframe while its Line dialog is open.
-    pub(crate) fn overrun_warning(&self, index: usize, line: &ScriptLine, cx: &App) -> bool {
-        let Some(audio) = self.rendered_lines.get(index).and_then(Option::as_ref) else {
-            return false;
-        };
+    pub(crate) fn overrun_warning(&self, index: usize, cx: &App) -> bool {
         let draft = self.line_dialog.as_ref().and_then(|dialog| {
             let dialog = dialog.read(cx);
             dialog.edits_line(index).then(|| dialog.draft_timeframe(cx))
         });
-        let timeframe = match draft {
-            Some(timeframe) => timeframe,
-            None => script::timeframe(line),
-        };
-        timeframe.is_some_and(|slot| audio.duration > slot)
+        self.open_script
+            .as_ref()
+            .is_some_and(|open| open.overrun(index, draft))
     }
 
     /// The Line dialog's current audio, or `None` when the line is gone.
@@ -4721,11 +4443,11 @@ impl BedubApp {
         index: usize,
         draft_voice: Option<&str>,
     ) -> Option<LineDialogSnapshot> {
-        let project = self.open.as_ref()?;
-        project.script.get(index)?;
+        let open = self.open_script.as_ref()?;
+        open.script().get(index)?;
         let downloaded = self.downloaded_voice_names();
         Some(LineDialogSnapshot {
-            audio: self.rendered_lines.get(index).and_then(Clone::clone),
+            audio: open.rendered_audio(index).cloned(),
             pending: self.line_pending(index),
             read_only: self.render_active(),
             render_action: self.render_line_action(index, draft_voice, &downloaded),
@@ -4792,10 +4514,9 @@ impl BedubApp {
     /// The Editor Page header's main action; it opens the Export dialog.
     fn export_button(&self, cx: &mut Context<Self>) -> AnyElement {
         let ready = self
-            .open
+            .open_script
             .as_ref()
-            .is_some_and(|project| !project.script.is_empty())
-            && self.rendered_count() > 0
+            .is_some_and(|open| !open.script().is_empty() && open.rendered_count() > 0)
             && !self.render_active();
         Button::new("export-open")
             .primary()
@@ -4810,7 +4531,10 @@ impl BedubApp {
 
     /// Opens the export-only Export dialog for the open Project.
     fn open_export_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.open.is_none() || self.render_active() || self.rendered_count() == 0 {
+        let Some(open) = self.open_script.as_ref() else {
+            return;
+        };
+        if self.render_active() || open.rendered_count() == 0 {
             return;
         }
         let app = cx.entity().downgrade();
@@ -4821,15 +4545,18 @@ impl BedubApp {
             let cancel_app = app.clone();
             let state = owner.read(cx);
             let project_name = state
-                .open
+                .open_script
                 .as_ref()
-                .map(|project| project.name.clone())
+                .map(|open| open.project().name.clone())
                 .unwrap_or_default();
             let total = state
-                .open
+                .open_script
                 .as_ref()
-                .map_or(0, |project| project.script.len());
-            let rendered = state.rendered_count();
+                .map_or(0, |open| open.script().len());
+            let rendered = state
+                .open_script
+                .as_ref()
+                .map_or(0, |open| open.rendered_count());
             let not_rendered = total.saturating_sub(rendered);
             let busy = state.render_export.busy();
             let can_export = rendered > 0 && !busy;
@@ -4904,9 +4631,9 @@ impl BedubApp {
 
     /// Whether the open Project is still `project_id`.
     fn owns_project(&self, project_id: &str) -> bool {
-        self.open
+        self.open_script
             .as_ref()
-            .is_some_and(|project| project.id == project_id)
+            .is_some_and(|open| open.project().id == project_id)
     }
 
     /// The folder to export `project_id` from, or records why it is missing.
@@ -4928,24 +4655,18 @@ impl BedubApp {
         if self.render_active() {
             return;
         }
-        let Some(project) = self.open.as_ref() else {
-            return;
+        let (lines, project_id, name) = {
+            let Some(open) = self.open_script.as_ref() else {
+                return;
+            };
+            let lines = open.export_lines();
+            if lines.is_empty() {
+                return;
+            }
+            let project_id = open.project().id.clone();
+            let name = export::file_stem(&open.project().name, &project_id);
+            (lines, project_id, name)
         };
-        let lines: Vec<(usize, Option<Duration>)> = self
-            .rendered_lines
-            .iter()
-            .enumerate()
-            .filter_map(|(index, audio)| {
-                audio
-                    .as_ref()
-                    .map(|_| (index, project.script.get(index).and_then(script::timeframe)))
-            })
-            .collect();
-        if lines.is_empty() {
-            return;
-        }
-        let project_id = project.id.clone();
-        let name = export::file_stem(&project.name, &project_id);
         let format = self.render_export.format;
         let Some(folder) = self.export_folder(&project_id, cx) else {
             return;
@@ -5033,15 +4754,17 @@ impl BedubApp {
 
     /// The muted Page header status: render progress or the Script's rendered count.
     fn editor_detail(&self) -> String {
-        let total = self.open.as_ref().map_or(0, |project| project.script.len());
-        if let Some(render) = self.render.as_ref().filter(|render| render.active()) {
-            return match render.kind {
-                RenderKind::All => format!(
+        let Some(open) = self.open_script.as_ref() else {
+            return "0 lines \u{00b7} 0 rendered".to_owned();
+        };
+        let total = open.script().len();
+        if let Some(progress) = open.render_progress() {
+            return match progress.kind {
+                open_script::RenderKind::All => format!(
                     "Rendering {} of {}\u{2026}",
-                    render.settled_count(),
-                    render.lines.len()
+                    progress.settled, progress.total
                 ),
-                RenderKind::Line(index) => {
+                open_script::RenderKind::Line(index) => {
                     format!("Rendering line {} of {}\u{2026}", index + 1, total)
                 }
             };
@@ -5050,7 +4773,7 @@ impl BedubApp {
             "{} line{} \u{00b7} {} rendered",
             total,
             if total == 1 { "" } else { "s" },
-            self.rendered_count()
+            open.rendered_count()
         )
     }
 
@@ -5084,7 +4807,7 @@ impl BedubApp {
                     let downloaded = this.downloaded_voice_names();
                     range
                         .filter_map(|index| {
-                            let line = this.open.as_ref()?.script.get(index)?;
+                            let line = this.open_script.as_ref()?.script().get(index)?;
                             Some(this.script_row(index, line, &downloaded, cx))
                         })
                         .collect()
@@ -5306,17 +5029,13 @@ impl BedubApp {
         if self.line_pending(index) {
             return;
         }
-        let Some(audio) = self.rendered_lines.get(index).and_then(Clone::clone) else {
-            return;
-        };
-        let Some(line) = self
-            .open
+        let Some((path, duration)) = self
+            .open_script
             .as_ref()
-            .and_then(|project| project.script.get(index))
+            .and_then(|open| open.playback_clip(index))
         else {
             return;
         };
-        let duration = audio_in_timeframe(&audio, line);
         let stopping = {
             let player = self.line_player.read(cx);
             player.active_line() == Some(index) && player.is_playing()
@@ -5325,7 +5044,7 @@ impl BedubApp {
             self.line_player.update(cx, |player, cx| player.stop(cx));
         } else {
             self.line_player.update(cx, |player, cx| {
-                player.play_from_start(index, audio.path, duration, cx)
+                player.play_from_start(index, path, duration, cx)
             });
         }
         cx.notify();
@@ -5333,7 +5052,10 @@ impl BedubApp {
 
     /// The row's Play/Stop control, with a ring showing playback progress.
     fn play_control(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
-        let audio_present = self.rendered_lines.get(index).is_some_and(Option::is_some);
+        let audio_present = self
+            .open_script
+            .as_ref()
+            .is_some_and(|open| open.is_rendered(index));
         let pending = self.line_pending(index);
         let enabled = audio_present && !pending;
         let (active_playback, playing, progress) = {
@@ -5396,18 +5118,17 @@ impl BedubApp {
         downloaded: &[&str],
     ) -> RenderLineAction {
         let active = self.render_active();
-        let single_active = active
-            && self
-                .render
-                .as_ref()
-                .is_some_and(|render| render.kind == RenderKind::Line(index));
+        let single_active = self
+            .open_script
+            .as_ref()
+            .is_some_and(|open| open.is_single_line_render(index));
         if single_active {
             return RenderLineAction::Cancel;
         }
         if let Some(status) = self.line_pending_status(index) {
             return RenderLineAction::Pending(status);
         }
-        match (voice_target(voice, downloaded), active) {
+        match (open_script::voice_target(voice, downloaded), active) {
             (Err(reason), _) => RenderLineAction::Disabled(reason),
             (Ok(_), true) => RenderLineAction::Disabled("Wait for the render to finish"),
             (Ok(_), false) => RenderLineAction::Render,
@@ -5456,9 +5177,9 @@ impl BedubApp {
         let locked = self.render_active();
         let selected = self.composer.editing == Some(index);
         let failure = self
-            .last_render_failures
-            .get(index)
-            .and_then(|failure| failure.as_deref())
+            .open_script
+            .as_ref()
+            .and_then(|open| open.failure(index))
             .map(|cause| SharedString::from(format!("Last render failed: {cause}")));
         let failed = failure.is_some();
         let start = line
@@ -5477,7 +5198,7 @@ impl BedubApp {
         let tooltip_text = text.clone();
         let play = self.play_control(index, cx);
         let render = self.render_line_control(index, line, downloaded, cx);
-        let overrun = self.overrun_warning(index, line, cx);
+        let overrun = self.overrun_warning(index, cx);
         let expand_tip = if overrun {
             "Expand \u{2014} audio is longer than its timeframe"
         } else {
@@ -5805,7 +5526,13 @@ impl Render for BedubApp {
             self.changelog_page(cx)
         } else if self.settings_open {
             self.settings_page(window, cx)
-        } else if let Some(project) = self.open.clone() {
+        } else if self.open_script.is_some() {
+            let project = self
+                .open_script
+                .as_ref()
+                .expect("the open Script")
+                .project()
+                .clone();
             self.editor_view(&project, cx)
         } else {
             self.browser(window, cx)
@@ -6333,16 +6060,18 @@ fn ago(timestamp: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        app_menus, bind_keys, can_test_voice, grid_cols, has_unfinished_downloads, line_target,
-        queue_actions, queue_tone, BedubApp, Format, History, Location, MenuItem, MenuState,
-        QueueAction, QueueTone, RenderBatch, RenderKind, RenderedLine, RenderedState, ScriptLine,
-        SettingsSection, TextFieldSnapshot, CARD_MIN_WIDTH, GRID_MAX_COLS, HEADER_HEIGHT,
-        HEADER_SIDE_WIDTH, MODEL_CARD_MIN_WIDTH, MODEL_GRID_MAX_COLS, SEARCH_WIDTH,
+        app_menus, bind_keys, can_test_voice, grid_cols, has_unfinished_downloads, queue_actions,
+        queue_tone, BedubApp, Format, History, Location, MenuItem, MenuState, QueueAction,
+        QueueTone, ScriptLine, SettingsSection, TextFieldSnapshot, CARD_MIN_WIDTH, GRID_MAX_COLS,
+        HEADER_HEIGHT, HEADER_SIDE_WIDTH, MODEL_CARD_MIN_WIDTH, MODEL_GRID_MAX_COLS, SEARCH_WIDTH,
     };
     use crate::{
         downloads::{self, Download, DownloadState, Downloads},
         logging::{Entry as LogEntry, Level as LogLevel, Source as LogSource},
         models::{self, Model},
+        open_script::{
+            line_target, OpenScript, RenderBatch, RenderKind, RenderedLine, RenderedState,
+        },
         project::{app_data_dir, now_millis, Project, Sort, Store},
         synthesis::{CancelToken, Finished, JobState, Outcome, Runner, Synthesis, SHARED_SENTENCE},
         update,
@@ -8003,7 +7732,12 @@ mod tests {
                 .find(|candidate| candidate.id == project.id)
                 .expect("the project")
                 .script;
-            (script, app.open.as_ref().map(|open| open.id.clone()))
+            (
+                script,
+                app.open_script
+                    .as_ref()
+                    .map(|open| open.project().id.clone()),
+            )
         });
         assert_eq!(script.len(), 1, "Settings saves the Script");
         assert_eq!(script[0].text, "Saved line");
@@ -8017,7 +7751,7 @@ mod tests {
             .unwrap();
         assert!(!settings_open(cx, &app));
         assert!(
-            cx.read(|cx| app.read(cx).open.is_some()),
+            cx.read(|cx| app.read(cx).open_script.is_some()),
             "Back returns to the Editor with the Project open"
         );
 
@@ -8032,7 +7766,7 @@ mod tests {
             .unwrap();
         assert!(!settings_open(cx, &app), "Alt+Left goes Back");
         assert!(
-            cx.read(|cx| app.read(cx).open.is_none()),
+            cx.read(|cx| app.read(cx).open_script.is_none()),
             "Back returns to the Project Browser when no Project is open"
         );
 
@@ -8049,14 +7783,25 @@ mod tests {
         })
         .unwrap();
         app.update(cx, |app, _| {
-            app.open.as_mut().unwrap().updated_at = 0;
+            app.open_script
+                .as_mut()
+                .unwrap()
+                .test_project_mut()
+                .updated_at = 0;
         });
 
         cx.update_window(window, |_, window, cx| window.press("alt-right", cx))
             .unwrap();
 
         assert_eq!(
-            cx.read(|cx| app.read(cx).open.as_ref().unwrap().updated_at),
+            cx.read(|cx| {
+                app.read(cx)
+                    .open_script
+                    .as_ref()
+                    .unwrap()
+                    .project()
+                    .updated_at
+            }),
             0,
             "Forward with nowhere to go leaves the Project untouched"
         );
@@ -8847,19 +8592,22 @@ mod tests {
         crate::wav::write_wav(&mut wav, &[0.0, 0.5, -0.5, 0.0], 24_000).unwrap();
         let written = wav.clone();
         app.update(cx, |app, cx| {
-            app.rendered_lines = vec![None];
-            app.last_render_failures = vec![None];
-            app.render = Some(RenderBatch {
-                project_id: project.id.clone(),
-                kind: RenderKind::All,
-                lines: vec![RenderedLine {
-                    index: 0,
-                    job: Some(7),
-                    model: Some(0),
-                    state: RenderedState::Queued,
-                }],
-                jobs: vec![7],
-            });
+            app.open_script = Some(OpenScript::open(&app.store, &project));
+            app.open_script.as_mut().unwrap().test_set_state(
+                vec![None],
+                vec![None],
+                Some(RenderBatch {
+                    project_id: project.id.clone(),
+                    kind: RenderKind::All,
+                    lines: vec![RenderedLine {
+                        index: 0,
+                        job: Some(7),
+                        model: Some(0),
+                        state: RenderedState::Queued,
+                    }],
+                    jobs: vec![7],
+                }),
+            );
             app.finish_render(
                 Finished {
                     id: 7,
@@ -8877,11 +8625,12 @@ mod tests {
             "the line's audio lands in the Project's audio folder"
         );
         assert!(
-            cx.read(|cx| app.read(cx).rendered_lines[0].is_some()),
+            cx.read(|cx| app.read(cx).open_script.as_ref().unwrap().is_rendered(0)),
             "the rendered line is tracked in the Project"
         );
         cx.read(|cx| {
-            let render = app.read(cx).render.as_ref().unwrap();
+            let open = app.read(cx).open_script.as_ref().unwrap();
+            let render = open.test_render().unwrap();
             assert_eq!(render.lines[0].state, RenderedState::Done);
             assert!(render.jobs.is_empty(), "the job no longer pends");
         });
@@ -8893,21 +8642,32 @@ mod tests {
         let (window, app, dir, project) = open_bedub_with_project(cx, "render-switch");
         let other = app.update(cx, |app, _| app.store.create("Other", &dir).unwrap());
 
-        cx.update_window(window, |_, window, cx| {
-            app.update(cx, |app, cx| {
-                app.render = Some(RenderBatch {
+        app.update(cx, |app, _| {
+            app.open_script = Some(OpenScript::open(&app.store, &project));
+            app.open_script.as_mut().unwrap().test_set_state(
+                Vec::new(),
+                Vec::new(),
+                Some(RenderBatch {
                     project_id: project.id.clone(),
                     kind: RenderKind::All,
                     lines: Vec::new(),
                     jobs: Vec::new(),
-                });
+                }),
+            );
+        });
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| {
                 app.show_editor(&other, window, cx);
             });
         })
         .unwrap();
 
         assert!(
-            cx.read(|cx| app.read(cx).render.is_none()),
+            cx.read(|cx| app
+                .read(cx)
+                .open_script
+                .as_ref()
+                .is_some_and(|open| open.test_render().is_none())),
             "a batch for another Project never reaches this Editor's dialog"
         );
         let _ = fs::remove_dir_all(&dir);
@@ -9224,7 +8984,11 @@ mod tests {
         })
         .unwrap();
         assert!(
-            cx.read(|cx| app.read(cx).render.is_none()),
+            cx.read(|cx| app
+                .read(cx)
+                .open_script
+                .as_ref()
+                .is_some_and(|open| open.test_render().is_none())),
             "switching projects drops the batch"
         );
 
@@ -9528,8 +9292,8 @@ mod tests {
         .unwrap();
 
         cx.read(|cx| {
-            let app = app.read(cx);
-            let render = app.render.as_ref().expect("the batch stays");
+            let open = app.read(cx).open_script.as_ref().expect("the open Script");
+            let render = open.test_render().expect("the batch stays");
             assert!(render.jobs.is_empty(), "Cancel drops every pending job");
             assert!(
                 render
@@ -9539,7 +9303,7 @@ mod tests {
                 "a stopped batch settles every line as Cancelled"
             );
             assert!(
-                app.rendered_lines.iter().all(Option::is_none),
+                open.test_rendered().iter().all(Option::is_none),
                 "a cancelled batch leaves no line rendered"
             );
         });
@@ -9574,10 +9338,10 @@ mod tests {
         })
         .unwrap();
         cx.wait_for(window, UI_TIMEOUT, |_, cx| {
-            app.read(cx)
-                .render
-                .as_ref()
-                .is_some_and(|render| render.jobs.is_empty())
+            app.read(cx).open_script.as_ref().is_some_and(|open| {
+                open.test_render()
+                    .is_some_and(|render| render.jobs.is_empty())
+            })
         })
         .await;
         cx.update_window(window, |_, window, cx| {
@@ -9594,7 +9358,11 @@ mod tests {
         })
         .unwrap();
         assert!(
-            cx.read(|cx| app.read(cx).render.is_some()),
+            cx.read(|cx| app
+                .read(cx)
+                .open_script
+                .as_ref()
+                .is_some_and(|open| open.test_render().is_some())),
             "navigating to Settings keeps the batch"
         );
 
@@ -9603,16 +9371,23 @@ mod tests {
         cx.wait_for(window, UI_TIMEOUT, |_, cx| !app.read(cx).settings_open)
             .await;
         assert!(
-            cx.read(|cx| app.read(cx).render.is_some() && app.read(cx).rendered_lines[0].is_some()),
+            cx.read(|cx| {
+                let app = app.read(cx);
+                app.open_script
+                    .as_ref()
+                    .is_some_and(|open| open.test_render().is_some() && open.is_rendered(0))
+            }),
             "returning to the Editor still has the batch and rendered audio"
         );
 
         cx.update_window(window, |_, window, cx| window.click("nav-back", cx))
             .unwrap();
-        cx.wait_for(window, UI_TIMEOUT, |_, cx| app.read(cx).open.is_none())
-            .await;
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| {
+            app.read(cx).open_script.is_none()
+        })
+        .await;
         assert!(
-            cx.read(|cx| app.read(cx).render.is_none() && app.read(cx).rendered_lines.is_empty()),
+            cx.read(|cx| app.read(cx).open_script.is_none()),
             "entering the Browser clears the batch and rendered state"
         );
 
@@ -9657,7 +9432,11 @@ mod tests {
         })
         .unwrap();
         assert!(
-            cx.read(|cx| app.read(cx).render.is_some()),
+            cx.read(|cx| app
+                .read(cx)
+                .open_script
+                .as_ref()
+                .is_some_and(|open| open.test_render().is_some())),
             "navigating to Settings keeps the active batch"
         );
 
@@ -9666,7 +9445,14 @@ mod tests {
         })
         .unwrap();
         assert!(
-            cx.read(|cx| !app.read(cx).settings_open && app.read(cx).render.is_some()),
+            cx.read(|cx| {
+                let app = app.read(cx);
+                !app.settings_open
+                    && app
+                        .open_script
+                        .as_ref()
+                        .is_some_and(|open| open.test_render().is_some())
+            }),
             "returning to the Editor keeps the active batch"
         );
 
@@ -9676,12 +9462,8 @@ mod tests {
         .unwrap();
         cx.read(|cx| {
             assert!(
-                app.read(cx).open.is_none(),
-                "history returns to the Browser"
-            );
-            assert!(
-                app.read(cx).render.is_none(),
-                "entering the Browser clears the active batch"
+                app.read(cx).open_script.is_none(),
+                "history returns to the Browser and clears the active batch"
             );
             assert_eq!(
                 app.read(cx).synthesis.snapshots()[0].state,
@@ -9747,7 +9529,8 @@ mod tests {
         app.update(cx, |app, cx| app.delete_download(0, cx));
 
         cx.read(|cx| {
-            let render = app.read(cx).render.as_ref().expect("the batch stays");
+            let open = app.read(cx).open_script.as_ref().expect("the open Script");
+            let render = open.test_render().expect("the batch stays");
             assert!(render.jobs.is_empty(), "a removed Model's jobs are dropped");
             assert!(
                 render
@@ -10379,7 +10162,11 @@ mod tests {
             window.render_frame(cx);
         })
         .unwrap();
-        let edited = cx.read(|cx| app.read(cx).open.as_ref().unwrap().script[0].text.clone());
+        let edited = cx.read(|cx| {
+            app.read(cx).open_script.as_ref().unwrap().project().script[0]
+                .text
+                .clone()
+        });
         assert_ne!(edited, "One");
         assert!(edited.contains('!'));
         assert!(
@@ -10963,7 +10750,7 @@ mod tests {
             app.update(cx, |app, cx| {
                 app.line_player.update(cx, |player, cx| {
                     player.toggle_play_pause(
-                        0,
+                        Some(0),
                         path,
                         Duration::from_secs(5),
                         Duration::from_secs(4),
@@ -11078,7 +10865,11 @@ mod tests {
             drawn(window, "1 line \u{00b7} 1 rendered")
         })
         .await;
-        let stored = cx.read(|cx| app.read(cx).open.as_ref().unwrap().script[0].text.clone());
+        let stored = cx.read(|cx| {
+            app.read(cx).open_script.as_ref().unwrap().project().script[0]
+                .text
+                .clone()
+        });
         assert!(
             stored.contains('!'),
             "Render line commits the edited draft first"
@@ -11274,7 +11065,8 @@ mod tests {
             window.render_frame(cx);
         })
         .unwrap();
-        let stored = cx.read(|cx| app.read(cx).open.as_ref().unwrap().script[0].clone());
+        let stored =
+            cx.read(|cx| app.read(cx).open_script.as_ref().unwrap().project().script[0].clone());
         assert_eq!(stored.end_ms, Some(2_000), "the refused edit is not saved");
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&root);
@@ -11306,7 +11098,8 @@ mod tests {
             drawn(window, "1 line \u{00b7} 1 rendered")
         })
         .await;
-        let stored = cx.read(|cx| app.read(cx).open.as_ref().unwrap().script[0].clone());
+        let stored =
+            cx.read(|cx| app.read(cx).open_script.as_ref().unwrap().project().script[0].clone());
         assert_eq!(
             stored, saved,
             "an untouched legacy line is rendered as saved, not rewritten"
@@ -11354,7 +11147,8 @@ mod tests {
             drawn(window, "1 line \u{00b7} 1 rendered")
         })
         .await;
-        let stored = cx.read(|cx| app.read(cx).open.as_ref().unwrap().script[0].clone());
+        let stored =
+            cx.read(|cx| app.read(cx).open_script.as_ref().unwrap().project().script[0].clone());
         assert_eq!(
             stored.voice.as_deref(),
             Some(models::CATALOGUE[0].voice.name),
@@ -11698,6 +11492,14 @@ mod tests {
             Err("Wait for the render to finish".to_owned()),
             "the model rule refuses a dialog render while another render is active"
         );
+        let edit = app.update(cx, |app, cx| {
+            app.update_line_from_dialog(1, downloaded_line("Changed"), cx)
+        });
+        assert_eq!(
+            edit,
+            Err("Wait for the render to finish before editing.".to_owned()),
+            "the model's render lock refusal reaches the Line dialog edit path"
+        );
         gate.resume();
         cx.wait_for(window, UI_TIMEOUT, |_, cx| !app.read(cx).render_active())
             .await;
@@ -11999,7 +11801,8 @@ mod tests {
             );
         })
         .unwrap();
-        let stored = cx.read(|cx| app.read(cx).open.as_ref().unwrap().script[0].clone());
+        let stored =
+            cx.read(|cx| app.read(cx).open_script.as_ref().unwrap().project().script[0].clone());
         assert_eq!(stored.end_ms, Some(2_000), "the refused edit is not saved");
         let _ = fs::remove_dir_all(&dir);
     }
@@ -12052,7 +11855,8 @@ mod tests {
             window.render_frame(cx);
         })
         .unwrap();
-        let stored = cx.read(|cx| app.read(cx).open.as_ref().unwrap().script[0].clone());
+        let stored =
+            cx.read(|cx| app.read(cx).open_script.as_ref().unwrap().project().script[0].clone());
         assert_eq!(stored.end_ms, Some(2_000), "the refused edit is not saved");
         let _ = fs::remove_dir_all(&dir);
     }
@@ -12107,7 +11911,8 @@ mod tests {
             window.render_frame(cx);
         })
         .unwrap();
-        let stored = cx.read(|cx| app.read(cx).open.as_ref().unwrap().script[0].clone());
+        let stored =
+            cx.read(|cx| app.read(cx).open_script.as_ref().unwrap().project().script[0].clone());
         assert_eq!(stored.end_ms, Some(2_000), "the refused edit is not saved");
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&root);
@@ -12222,7 +12027,8 @@ mod tests {
             assert_eq!(window.find("script-line-0-expand").label(), Some("Expand"));
         })
         .unwrap();
-        let script = cx.read(|cx| app.read(cx).open.as_ref().unwrap().script[0].clone());
+        let script =
+            cx.read(|cx| app.read(cx).open_script.as_ref().unwrap().project().script[0].clone());
         assert_eq!(script.end_ms, Some(5_000));
 
         cx.update_window(window, |_, window, cx| {
@@ -12287,7 +12093,8 @@ mod tests {
             assert_eq!(window.find("script-line-0-expand").label(), Some("Expand"));
         })
         .unwrap();
-        let script = cx.read(|cx| app.read(cx).open.as_ref().unwrap().script[0].clone());
+        let script =
+            cx.read(|cx| app.read(cx).open_script.as_ref().unwrap().project().script[0].clone());
         assert_eq!(script.end_ms, Some(6_000));
         assert!(
             dir.join(&project.id)
@@ -12545,7 +12352,11 @@ mod tests {
         })
         .unwrap();
         assert!(!audio.join("0001.wav").exists());
-        let stored = cx.read(|cx| app.read(cx).open.as_ref().unwrap().script[0].text.clone());
+        let stored = cx.read(|cx| {
+            app.read(cx).open_script.as_ref().unwrap().project().script[0]
+                .text
+                .clone()
+        });
         assert_ne!(stored, "One");
         assert!(stored.contains('!'));
         let _ = fs::remove_dir_all(&dir);
@@ -12592,7 +12403,11 @@ mod tests {
             assert_eq!(window.find("script-line-0-play").disabled(), Some(true));
         })
         .unwrap();
-        let stored = cx.read(|cx| app.read(cx).open.as_ref().unwrap().script[0].voice.clone());
+        let stored = cx.read(|cx| {
+            app.read(cx).open_script.as_ref().unwrap().project().script[0]
+                .voice
+                .clone()
+        });
         assert_eq!(
             stored.as_deref(),
             Some(models::CATALOGUE[1].voice.name),
@@ -12649,7 +12464,15 @@ mod tests {
             !audio.join("0002.wav").exists(),
             "adding a line removes the stale WAV at its position"
         );
-        let lines = cx.read(|cx| app.read(cx).open.as_ref().unwrap().script.len());
+        let lines = cx.read(|cx| {
+            app.read(cx)
+                .open_script
+                .as_ref()
+                .unwrap()
+                .project()
+                .script
+                .len()
+        });
         assert_eq!(lines, 2);
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&root);
@@ -13270,7 +13093,15 @@ mod tests {
         })
         .unwrap();
 
-        let script = cx.read(|cx| app.read(cx).open.as_ref().unwrap().script.clone());
+        let script = cx.read(|cx| {
+            app.read(cx)
+                .open_script
+                .as_ref()
+                .unwrap()
+                .project()
+                .script
+                .clone()
+        });
         assert_eq!(script.len(), 1);
         assert_eq!(
             script[0].text, "First Second",
@@ -13291,7 +13122,15 @@ mod tests {
         })
         .unwrap();
 
-        let script = cx.read(|cx| app.read(cx).open.as_ref().unwrap().script.clone());
+        let script = cx.read(|cx| {
+            app.read(cx)
+                .open_script
+                .as_ref()
+                .unwrap()
+                .project()
+                .script
+                .clone()
+        });
         assert_eq!(script.len(), 1);
         assert_eq!(script[0].text, "By button");
 
@@ -13472,7 +13311,12 @@ mod tests {
         let (script, start, end) = cx.read(|cx| {
             let app = app.read(cx);
             (
-                app.open.as_ref().expect("the Project").script.clone(),
+                app.open_script
+                    .as_ref()
+                    .expect("the Project")
+                    .project()
+                    .script
+                    .clone(),
                 app.composer.start.read(cx).ms(),
                 app.composer.end.read(cx).ms(),
             )
@@ -13499,7 +13343,15 @@ mod tests {
         })
         .unwrap();
 
-        let script = cx.read(|cx| app.read(cx).open.as_ref().unwrap().script.clone());
+        let script = cx.read(|cx| {
+            app.read(cx)
+                .open_script
+                .as_ref()
+                .unwrap()
+                .project()
+                .script
+                .clone()
+        });
         assert_eq!(script.len(), 2);
         assert_eq!(script[1].text, "Second line");
         assert_eq!(script[1].start_ms, Some(2_000));
@@ -13546,7 +13398,15 @@ mod tests {
         })
         .unwrap();
 
-        let script = cx.read(|cx| app.read(cx).open.as_ref().unwrap().script.clone());
+        let script = cx.read(|cx| {
+            app.read(cx)
+                .open_script
+                .as_ref()
+                .unwrap()
+                .project()
+                .script
+                .clone()
+        });
         assert_eq!(script.len(), 1, "updating does not append a second line");
         assert_eq!(script[0].text, "Updated line");
         assert_eq!(
@@ -13580,7 +13440,15 @@ mod tests {
         })
         .unwrap();
 
-        let script = cx.read(|cx| app.read(cx).open.as_ref().unwrap().script.clone());
+        let script = cx.read(|cx| {
+            app.read(cx)
+                .open_script
+                .as_ref()
+                .unwrap()
+                .project()
+                .script
+                .clone()
+        });
         assert_eq!(script.len(), 1, "updating does not append a second line");
         assert_eq!(script[0].text, "Updated line");
 
@@ -13632,7 +13500,15 @@ mod tests {
         })
         .unwrap();
 
-        let script = cx.read(|cx| app.read(cx).open.as_ref().unwrap().script.clone());
+        let script = cx.read(|cx| {
+            app.read(cx)
+                .open_script
+                .as_ref()
+                .unwrap()
+                .project()
+                .script
+                .clone()
+        });
         assert!(script.is_empty(), "an invalid line is not added");
 
         // A time edit clears the refusal: Up on the end's seconds makes the line valid.
@@ -13655,7 +13531,15 @@ mod tests {
         cx.update_window(window, |_, window, cx| window.press("enter", cx))
             .unwrap();
 
-        let script = cx.read(|cx| app.read(cx).open.as_ref().unwrap().script.clone());
+        let script = cx.read(|cx| {
+            app.read(cx)
+                .open_script
+                .as_ref()
+                .unwrap()
+                .project()
+                .script
+                .clone()
+        });
         assert_eq!(script.len(), 1, "the fixed draft is added");
         assert_eq!(script[0].end_ms, Some(1_000));
 
@@ -13787,7 +13671,15 @@ mod tests {
         cx.update_window(window, |_, window, cx| window.press("enter", cx))
             .unwrap();
 
-        let script = cx.read(|cx| app.read(cx).open.as_ref().unwrap().script.clone());
+        let script = cx.read(|cx| {
+            app.read(cx)
+                .open_script
+                .as_ref()
+                .unwrap()
+                .project()
+                .script
+                .clone()
+        });
         assert_eq!(script.len(), 1, "Enter in a time field submits the draft");
         assert_eq!(script[0].start_ms, Some(0));
         assert_eq!(
@@ -13836,7 +13728,8 @@ mod tests {
             );
         })
         .unwrap();
-        let stored = cx.read(|cx| app.read(cx).open.as_ref().unwrap().script[0].clone());
+        let stored =
+            cx.read(|cx| app.read(cx).open_script.as_ref().unwrap().project().script[0].clone());
         assert_eq!(
             stored, malformed,
             "opening the line does not rewrite storage"
@@ -13848,7 +13741,8 @@ mod tests {
             window.render_frame(cx);
         })
         .unwrap();
-        let stored = cx.read(|cx| app.read(cx).open.as_ref().unwrap().script[0].clone());
+        let stored =
+            cx.read(|cx| app.read(cx).open_script.as_ref().unwrap().project().script[0].clone());
         assert_eq!(stored.start_ms, Some(2_000));
         assert_eq!(stored.end_ms, Some(3_000), "committing saves the edit");
         let _ = fs::remove_dir_all(&dir);
@@ -13901,7 +13795,8 @@ mod tests {
             );
         })
         .unwrap();
-        let stored = cx.read(|cx| app.read(cx).open.as_ref().unwrap().script[0].clone());
+        let stored =
+            cx.read(|cx| app.read(cx).open_script.as_ref().unwrap().project().script[0].clone());
         assert_eq!(
             stored, malformed,
             "rendering without edits keeps the saved line"
@@ -14502,7 +14397,7 @@ mod tests {
         let (script, next_voice) = cx.read(|cx| {
             let app = app.read(cx);
             (
-                app.open.as_ref().unwrap().script.clone(),
+                app.open_script.as_ref().unwrap().project().script.clone(),
                 app.composer.voice.clone(),
             )
         });
@@ -15679,7 +15574,7 @@ mod tests {
         })
         .unwrap();
         assert!(
-            cx.read(|cx| app.read(cx).open.is_none()),
+            cx.read(|cx| app.read(cx).open_script.is_none()),
             "Back shows the Project Browser"
         );
 
@@ -15702,8 +15597,10 @@ mod tests {
             window.press("ctrl-w", cx);
         })
         .unwrap();
-        cx.wait_for(window, UI_TIMEOUT, |_, cx| app.read(cx).open.is_none())
-            .await;
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| {
+            app.read(cx).open_script.is_none()
+        })
+        .await;
 
         cx.update_window(window, |_, window, cx| {
             open_menu(window, cx, "Edit");
@@ -16089,8 +15986,8 @@ mod tests {
                 .expect("the dialog is open")
                 .1
                 .clone();
-            view.update(cx, |view, _| {
-                view.test_seed_playing(Duration::from_secs(12), Duration::from_secs(3));
+            view.update(cx, |view, cx| {
+                view.test_seed_playing(Duration::from_secs(12), Duration::from_secs(3), cx);
             });
             window.render_frame(cx);
             assert!(drawn(window, "0:03 / 0:12"));
@@ -16129,8 +16026,8 @@ mod tests {
                 .expect("the dialog is open")
                 .1
                 .clone();
-            view.update(cx, |view, _| {
-                view.test_seed_playing(Duration::from_secs(12), Duration::from_secs(3));
+            view.update(cx, |view, cx| {
+                view.test_seed_playing(Duration::from_secs(12), Duration::from_secs(3), cx);
             });
             window.render_frame(cx);
             assert_eq!(

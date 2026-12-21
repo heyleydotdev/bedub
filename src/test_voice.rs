@@ -3,7 +3,7 @@
 //! The dialog owns only presentation. Synthesis stays on the app's one worker; the app
 //! routes its state and results here, and the dialog asks the app to submit or cancel.
 
-use std::{fs::File, path::PathBuf, time::Duration};
+use std::{path::PathBuf, time::Duration};
 
 use gpui_kit::{
     assets::IconName,
@@ -18,20 +18,17 @@ use gpui_kit::{
     prelude::*,
     *,
 };
-use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player};
 
 use crate::{
     app::{
         dialog_footer, input_mode_button, BedubApp, BODY_WEIGHT, DIALOG_PADDING, SINHALA_FONT,
         STATUS_FONT,
     },
-    player::{self, player_box, PlayerView},
+    player::{self, player_box, ClipPlayer, PlayerView},
     synthesis::{self, JobState},
     wav,
 };
 
-/// How often the player samples its own playhead.
-const PLAYER_TICK: Duration = Duration::from_millis(50);
 /// The status line's leading icon; the same size for progress and success.
 const STATUS_ICON_SIZE: f32 = 14.;
 
@@ -46,19 +43,14 @@ pub struct TestVoice {
     /// The job this dialog submitted; results for any other id are not its Take.
     job: Option<u64>,
     take: Option<Take>,
-    player: Option<Player>,
-    /// The device sink must outlive the player; dropping it stops playback.
-    sink: Option<MixerDeviceSink>,
-    playing: bool,
-    position: Duration,
-    /// A drag is in progress; the playhead must not yank the thumb back.
-    seeking: bool,
-    ticking: bool,
+    /// The dialog's own clip player; Script playback has a separate instance.
+    player: Entity<ClipPlayer>,
     slider: Entity<SliderState>,
     /// Keyboard focus for the player panel's Space and Left/Right shortcuts.
     player_focus: FocusHandle,
     /// Focus for the footer's Open file button, so shortcuts work over it.
     footer_focus: FocusHandle,
+    /// An Open file failure, shown in the player panel.
     audio_error: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
@@ -113,6 +105,7 @@ impl TestVoice {
                 .step(0.1)
                 .default_value(0.0)
         });
+        let player = cx.new(|_| ClipPlayer::new());
 
         let mut subscriptions = Vec::new();
         subscriptions.push(
@@ -156,6 +149,9 @@ impl TestVoice {
         subscriptions.push(cx.subscribe(&slider, |this, _, event: &SliderEvent, cx| {
             this.on_slider(event, cx)
         }));
+        subscriptions.push(cx.observe_in(&player, window, |this, player, window, cx| {
+            this.on_player_changed(&player, window, cx)
+        }));
 
         Self {
             app,
@@ -165,12 +161,7 @@ impl TestVoice {
             phase: Phase::Ready,
             job: None,
             take: None,
-            player: None,
-            sink: None,
-            playing: false,
-            position: Duration::ZERO,
-            seeking: false,
-            ticking: false,
+            player,
             slider,
             player_focus: cx.focus_handle().tab_stop(true),
             footer_focus: cx.focus_handle(),
@@ -223,15 +214,22 @@ impl TestVoice {
 
     /// Seeds a playable Take in a playing state without opening an audio device.
     #[cfg(test)]
-    pub fn test_seed_playing(&mut self, duration: Duration, position: Duration) {
+    pub fn test_seed_playing(
+        &mut self,
+        duration: Duration,
+        position: Duration,
+        cx: &mut Context<Self>,
+    ) {
         self.take = Some(Take {
             path: PathBuf::new(),
             duration,
             peaks: vec![0.5; player::WAVEFORM_POINTS],
         });
         self.phase = Phase::Done;
-        self.playing = true;
-        self.position = position;
+        self.player.update(cx, |player, _| {
+            player.test_seed_clip(None, PathBuf::new(), duration, true, position);
+        });
+        cx.notify();
     }
 
     /// The footer reads this to keep every control in step with the job.
@@ -311,12 +309,15 @@ impl TestVoice {
         self.audio_error = None;
         match wav::analyse(bytes, player::WAVEFORM_POINTS) {
             Some(analysis) => {
+                let duration = analysis.duration;
                 self.take = Some(Take {
-                    path,
-                    duration: analysis.duration,
+                    path: path.clone(),
+                    duration,
                     peaks: analysis.peaks,
                 });
                 self.phase = Phase::Done;
+                self.player
+                    .update(cx, |player, cx| player.prepare(None, path, duration, cx));
             }
             None => {
                 self.phase = Phase::Failed("The generated audio could not be read.".to_owned());
@@ -338,27 +339,36 @@ impl TestVoice {
 
     /// Closes the dialog and drops the app's handle to it.
     pub fn dismiss(&mut self, cx: &mut Context<Self>) {
-        self.stop();
+        self.player.update(cx, |player, cx| player.stop(cx));
         if let Some(app) = self.app.upgrade() {
             app.update(cx, |app, _| app.clear_test_voice());
         }
     }
 
     fn stop_playback(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.stop();
+        self.player.update(cx, |player, cx| player.stop(cx));
         self.slider
             .update(cx, |state, cx| state.set_value(0.0, window, cx));
     }
 
-    /// Stops audio without touching the slider; the dialog is leaving.
-    pub fn stop(&mut self) {
-        if let Some(player) = self.player.take() {
-            player.stop();
-        }
-        self.sink = None;
-        self.playing = false;
-        self.position = Duration::ZERO;
-        self.seeking = false;
+    /// Mirrors the player's playhead and playing state into the slider.
+    fn on_player_changed(
+        &mut self,
+        player: &Entity<ClipPlayer>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let position = player.read(cx).position();
+        let percent = self.take.as_ref().map_or(0.0, |take| {
+            if take.duration.is_zero() {
+                0.0
+            } else {
+                (position.as_secs_f32() / take.duration.as_secs_f32()).clamp(0.0, 1.0) * 100.0
+            }
+        });
+        self.slider
+            .update(cx, |state, cx| state.set_value(percent, window, cx));
+        cx.notify();
     }
 
     pub fn open_file(&mut self, cx: &mut Context<Self>) {
@@ -383,54 +393,24 @@ impl TestVoice {
         }) else {
             return;
         };
-        let Some(take) = &self.take else {
+        if self.take.is_none() {
             return;
-        };
-        let percent = (percent / 100.0).clamp(0.0, 1.0);
-        let duration = take.duration;
-        self.position = Duration::from_secs_f64(duration.as_secs_f64() * percent as f64);
-        match event {
-            SliderEvent::Change(_) => {
-                player::pause_during_seek_drag(
-                    self.player.as_ref(),
-                    self.playing,
-                    &mut self.seeking,
-                );
-            }
-            SliderEvent::Release(_) => {
-                self.seeking = false;
-                let position = self.position;
-                if let Err(error) =
-                    player::seek_player(self.player.as_ref(), position, &mut self.playing)
-                {
-                    self.audio_error = Some(error);
-                }
-            }
         }
+        let fraction = (percent / 100.0).clamp(0.0, 1.0);
+        self.player.update(cx, |player, cx| match event {
+            SliderEvent::Change(_) => player.seek_preview(None, fraction, cx),
+            SliderEvent::Release(_) => player.seek_release(None, fraction, cx),
+        });
         cx.notify();
     }
 
     /// Moves the take `seconds` from its position, clamped and keeping playback state.
-    fn seek_by(&mut self, seconds: f32, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy() || self.seeking {
+    fn seek_by(&mut self, seconds: f32, cx: &mut Context<Self>) {
+        if self.busy() || self.take.is_none() {
             return;
         }
-        let Some(duration) = self.take.as_ref().map(|take| take.duration) else {
-            return;
-        };
-        if duration.is_zero() {
-            return;
-        }
-        let target = Duration::from_secs_f64(
-            (self.position.as_secs_f64() + seconds as f64).clamp(0., duration.as_secs_f64()),
-        );
-        self.position = target;
-        if let Err(error) = player::seek_player(self.player.as_ref(), target, &mut self.playing) {
-            self.audio_error = Some(error);
-        }
-        let percent = target.as_secs_f32() / duration.as_secs_f32() * 100.0;
-        self.slider
-            .update(cx, |state, cx| state.set_value(percent, window, cx));
+        self.player
+            .update(cx, |player, cx| player.seek_by(None, seconds, cx));
         cx.notify();
     }
 
@@ -444,11 +424,12 @@ impl TestVoice {
         }
         let typing = self.text.read(cx).focus_handle(cx).is_focused(window);
         let player_focused = self.player_focus.contains_focused(window, cx);
-        if !player::player_key_active(typing, player_focused, self.playing) {
+        let playing = self.player.read(cx).is_playing();
+        if !player::player_key_active(typing, player_focused, playing) {
             return;
         }
         match player::player_key_seek(key) {
-            Some(seconds) => self.seek_by(seconds, window, cx),
+            Some(seconds) => self.seek_by(seconds, cx),
             None => self.toggle_play(cx),
         }
         player::consume_player_key(window, cx);
@@ -458,130 +439,16 @@ impl TestVoice {
         if self.busy() {
             return;
         }
-        if self.playing {
-            if let Some(player) = &self.player {
-                player.pause();
-                self.position = player.get_pos();
-            }
-            self.playing = false;
-            cx.notify();
-            return;
-        }
-        let Some(duration) = self.take.as_ref().map(|take| take.duration) else {
-            return;
-        };
-        if self.position >= duration || duration.is_zero() {
-            self.position = Duration::ZERO;
-        }
-        self.audio_error = None;
-        if !self.ensure_player(duration) {
-            cx.notify();
-            return;
-        }
-        if let Some(player) = &self.player {
-            player.play();
-            self.playing = true;
-            self.tick(cx);
-        }
-        cx.notify();
-    }
-
-    /// Opens the device and appends the take on first Play, or after a take ended.
-    fn ensure_player(&mut self, duration: Duration) -> bool {
-        if self.player.as_ref().is_some_and(|player| !player.empty()) {
-            return true;
-        }
-        self.player = None;
-        self.sink = None;
         let Some(take) = &self.take else {
-            return false;
-        };
-        let sink = match DeviceSinkBuilder::open_default_sink() {
-            Ok(sink) => sink,
-            Err(error) => {
-                self.audio_error = Some(format!("Could not play audio: {error}"));
-                return false;
-            }
-        };
-        let player = Player::connect_new(sink.mixer());
-        player.pause();
-        let file = match File::open(&take.path) {
-            Ok(file) => file,
-            Err(error) => {
-                self.audio_error = Some(format!("Could not read the audio file: {error}"));
-                return false;
-            }
-        };
-        let source = match Decoder::try_from(file) {
-            Ok(source) => source,
-            Err(error) => {
-                self.audio_error = Some(format!("Could not decode the audio file: {error}"));
-                return false;
-            }
-        };
-        player.append(source);
-        if !self.position.is_zero() {
-            let _ = player.try_seek(self.position.min(duration));
-        }
-        self.sink = Some(sink);
-        self.player = Some(player);
-        true
-    }
-
-    /// Samples the playhead while audio runs; one loop per playing stretch.
-    fn tick(&mut self, cx: &mut Context<Self>) {
-        if self.ticking {
             return;
-        }
-        self.ticking = true;
-        cx.spawn(async move |this, cx| loop {
-            cx.background_executor().timer(PLAYER_TICK).await;
-            let keep = this
-                .update_in(cx, |this, window, cx| {
-                    if !this.playing {
-                        this.ticking = false;
-                        return false;
-                    }
-                    let Some(duration) = this.take.as_ref().map(|take| take.duration) else {
-                        this.playing = false;
-                        this.ticking = false;
-                        return false;
-                    };
-                    let Some(player) = this.player.as_ref() else {
-                        this.playing = false;
-                        this.ticking = false;
-                        return false;
-                    };
-                    let ended = player.empty() || player.get_pos() >= duration;
-                    if !this.seeking {
-                        this.position = player.get_pos();
-                    }
-                    if ended {
-                        this.player = None;
-                        this.sink = None;
-                        this.playing = false;
-                        this.ticking = false;
-                        this.position = Duration::ZERO;
-                        this.slider
-                            .update(cx, |state, cx| state.set_value(0.0, window, cx));
-                    } else if !this.seeking {
-                        let percent = if duration.is_zero() {
-                            0.0
-                        } else {
-                            this.position.as_secs_f32() / duration.as_secs_f32() * 100.0
-                        };
-                        this.slider
-                            .update(cx, |state, cx| state.set_value(percent, window, cx));
-                    }
-                    cx.notify();
-                    !ended
-                })
-                .unwrap_or(false);
-            if !keep {
-                break;
-            }
-        })
-        .detach();
+        };
+        let path = take.path.clone();
+        let duration = take.duration;
+        self.audio_error = None;
+        self.player.update(cx, |player, cx| {
+            player.toggle_play_pause(None, path, duration, Duration::ZERO, cx)
+        });
+        cx.notify();
     }
 
     /// The phase's compact status, for the right of the Text label; `Ready` has none.
@@ -657,11 +524,17 @@ impl TestVoice {
         } else {
             Duration::ZERO
         };
+        let player = self.player.read(cx);
         let position = if active {
-            self.position
+            player.position()
         } else {
             Duration::ZERO
         };
+        let playing = player.is_playing();
+        let error = player
+            .error()
+            .map(str::to_owned)
+            .or_else(|| self.audio_error.clone());
         let peaks = if active {
             take.map_or(&[][..], |take| take.peaks.as_slice())
         } else {
@@ -675,12 +548,12 @@ impl TestVoice {
             "test-voice-play",
             PlayerView {
                 active,
-                playing: self.playing,
+                playing,
                 position,
                 duration,
                 peaks,
                 slider: &self.slider,
-                error: self.audio_error.as_deref(),
+                error: error.as_deref(),
                 focus: &self.player_focus,
                 control: None,
             },
