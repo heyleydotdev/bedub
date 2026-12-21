@@ -79,6 +79,10 @@ App logs live under `%APPDATA%/com.heyleydotdev.bedub/logs/`. Settings and custo
 
 The workflow rejects a tag whose version differs from `Cargo.toml` or has no non-empty Changelog section.
 
+## Credits
+
+- [dialoglk](https://huggingface.co/dialoglk) for the [SinhalaVITS-TTS](https://huggingface.co/dialoglk/SinhalaVITS-TTS-M1) voice models (Sanjaya, Roshan, Nipunika, Sanuki) and the upstream Sinhala romanizer that Bedub's transliteration is ported from.
+
 ## Documentation
 
 - [Project Browser](docs/project-browser.md)
