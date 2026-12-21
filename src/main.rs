@@ -9,6 +9,7 @@ mod logging;
 mod model_config;
 mod models;
 mod onnx;
+mod open_script;
 mod player;
 mod project;
 mod romanizer;
