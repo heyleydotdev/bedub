@@ -60,7 +60,7 @@ pub struct Settings {
     pub auto_save: bool,
     /// Resume partial Model downloads found when the app starts.
     pub resume_downloads: bool,
-    /// Transliterate Latin typed into the Sinhala fields; off types Latin as-is.
+    /// Transliterate Latin typed into the Sinhala text fields; off types Latin as-is.
     pub sinhala_input: bool,
     /// Units moved per pixel when dragging a Start/End time segment.
     pub time_field_drag_speed: f32,

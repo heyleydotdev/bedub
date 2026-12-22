@@ -1,14 +1,14 @@
 //! Playing rendered Script line audio in process, shared by the row button and
 //! the Line dialog.
 
-use std::{fs::File, path::PathBuf, time::Duration};
+use std::{cell::Cell, fs::File, path::PathBuf, rc::Rc, time::Duration};
 
 use gpui_kit::{
     assets::IconName,
     component::{
         chart::LineChart,
         label::Label,
-        slider::{Slider, SliderState},
+        slider::{Slider, SliderEvent, SliderState, SliderValue},
         ActiveTheme as _, Disableable as _, ThemeStyled as _,
     },
     prelude::*,
@@ -196,6 +196,16 @@ impl ClipPlayer {
             }
             _ => 0.,
         }
+    }
+
+    /// The percentage of the loaded clip heard so far, or 0 when none is loaded.
+    pub fn progress(&self) -> f32 {
+        self.clip
+            .as_ref()
+            .filter(|clip| !clip.duration.is_zero())
+            .map_or(0., |clip| {
+                (self.position.as_secs_f32() / clip.duration.as_secs_f32()).clamp(0., 1.)
+            })
     }
 
     /// The playback error the Editor's danger band shows, whichever line failed.
@@ -540,6 +550,282 @@ impl ClipPlayer {
             sink: None,
             error: None,
         };
+    }
+}
+
+/// The audio a dialog wants the Player to play.
+#[derive(Clone)]
+pub struct PanelClip {
+    pub path: PathBuf,
+    pub duration: Duration,
+}
+
+/// What the shell supplies to draw the Player panel.
+pub struct PlayerPanelView<'a> {
+    pub active: bool,
+    pub duration: Duration,
+    pub peaks: &'a [f32],
+    pub error: Option<&'a str>,
+    pub control: Option<AnyElement>,
+}
+
+/// One dialog's Player panel: playhead, slider, focus and shortcut rules.
+pub struct PlayerPanel {
+    player: Entity<ClipPlayer>,
+    slider: Entity<SliderState>,
+    focus: FocusHandle,
+    /// The Script line this panel plays, or `None` for a Test voice Take.
+    line: Option<usize>,
+    /// The shell's current clip length, kept current on each render for pre-play seeks.
+    duration: Rc<Cell<Duration>>,
+    /// The playhead a seek made before playback starts sets.
+    pre_play_start: Duration,
+    /// Whether the shared player was last seen on this panel's line.
+    was_active: bool,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl PlayerPanel {
+    pub fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        player: Entity<ClipPlayer>,
+        line: Option<usize>,
+    ) -> Self {
+        let progress = {
+            let player = player.read(cx);
+            match line {
+                Some(line) => player.progress_for_line(line),
+                None => player.progress(),
+            }
+        };
+        let slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.0)
+                .max(100.0)
+                .step(0.1)
+                .default_value(progress * 100.0)
+        });
+        let was_active = line.is_some_and(|line| player.read(cx).active_line() == Some(line));
+        let mut subscriptions = Vec::new();
+        subscriptions.push(cx.subscribe(&slider, |this, _, event: &SliderEvent, cx| {
+            this.on_slider(event, cx)
+        }));
+        subscriptions.push(cx.observe_in(&player, window, |this, player, window, cx| {
+            this.on_player_changed(&player, window, cx)
+        }));
+        Self {
+            player,
+            slider,
+            focus: cx.focus_handle().tab_stop(true),
+            line,
+            duration: Rc::new(Cell::new(Duration::ZERO)),
+            pre_play_start: Duration::ZERO,
+            was_active,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    /// Updates the clip length the shell is showing, without notifying.
+    pub fn set_duration(&self, duration: Duration) {
+        self.duration.set(duration);
+    }
+
+    /// The Player's playback error for this panel's line or Take.
+    pub fn error(&self, cx: &App) -> Option<String> {
+        let player = self.player.read(cx);
+        match self.line {
+            Some(line) => player.error_for_line(line),
+            None => player.error(),
+        }
+        .map(str::to_owned)
+    }
+
+    /// Loads a Take's clip metadata so the slider can seek before the first Play.
+    pub fn prepare(&mut self, clip: PanelClip, cx: &mut Context<Self>) {
+        let line = self.line;
+        self.player.update(cx, |player, cx| {
+            player.prepare(line, clip.path, clip.duration, cx)
+        });
+        cx.notify();
+    }
+
+    /// Stops playback; the player's change resets the slider and pre-play state.
+    pub fn stop(&mut self, cx: &mut Context<Self>) {
+        self.player.update(cx, |player, cx| player.stop(cx));
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub fn player(&self) -> &Entity<ClipPlayer> {
+        &self.player
+    }
+
+    fn on_slider(&mut self, event: &SliderEvent, cx: &mut Context<Self>) {
+        let SliderValue::Single(percent) = (match event {
+            SliderEvent::Change(value) | SliderEvent::Release(value) => *value,
+        }) else {
+            return;
+        };
+        let fraction = (percent / 100.0).clamp(0.0, 1.0);
+        let active = self.line.is_none() || self.player.read(cx).active_line() == self.line;
+        if active {
+            self.player.update(cx, |player, cx| match event {
+                SliderEvent::Change(_) => player.seek_preview(self.line, fraction, cx),
+                SliderEvent::Release(_) => player.seek_release(self.line, fraction, cx),
+            });
+        } else {
+            self.pre_play_start = self.duration.get().mul_f64(fraction.clamp(0., 1.) as f64);
+        }
+        cx.notify();
+    }
+
+    /// Moves the playhead, or the pre-play playhead when this line is not loaded.
+    fn seek_by(
+        &mut self,
+        clip: &PanelClip,
+        seconds: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let active = self.line.is_none() || self.player.read(cx).active_line() == self.line;
+        if active {
+            let line = self.line;
+            self.player
+                .update(cx, |player, cx| player.seek_by(line, seconds, cx));
+        } else {
+            let duration = clip.duration.as_secs_f64();
+            self.pre_play_start = Duration::from_secs_f64(
+                (self.pre_play_start.as_secs_f64() + seconds as f64).clamp(0., duration),
+            );
+            if duration > 0. {
+                let percent = self.pre_play_start.as_secs_f32() / duration as f32 * 100.0;
+                self.slider
+                    .update(cx, |state, cx| state.set_value(percent, window, cx));
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_play(&mut self, clip: PanelClip, cx: &mut Context<Self>) {
+        let start = if self.line.is_some() {
+            self.pre_play_start
+        } else {
+            Duration::ZERO
+        };
+        let line = self.line;
+        self.player.update(cx, |player, cx| {
+            player.toggle_play_pause(line, clip.path, clip.duration, start, cx);
+        });
+        self.was_active = true;
+        cx.notify();
+    }
+
+    /// Handles Space and Left/Right while the Player is focused or playing.
+    pub fn on_key_down(
+        &mut self,
+        clip: Option<PanelClip>,
+        typing: bool,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(key) = player_key(event) else {
+            return;
+        };
+        let Some(clip) = clip else {
+            return;
+        };
+        let player_focused = self.focus.contains_focused(window, cx);
+        let playing = {
+            let player = self.player.read(cx);
+            match self.line {
+                Some(line) => player.active_line() == Some(line) && player.is_playing(),
+                None => player.is_playing(),
+            }
+        };
+        if !player_key_active(typing, player_focused, playing) {
+            return;
+        }
+        match player_key_seek(key) {
+            Some(seconds) => self.seek_by(&clip, seconds, window, cx),
+            None => self.toggle_play(clip, cx),
+        }
+        consume_player_key(window, cx);
+    }
+
+    fn on_player_changed(
+        &mut self,
+        player: &Entity<ClipPlayer>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let player = player.read(cx);
+        if let Some(line) = self.line {
+            if player.active_line() == Some(line) {
+                self.was_active = true;
+                let progress = player.progress_for_line(line);
+                self.slider.update(cx, |state, cx| {
+                    state.set_value(progress * 100.0, window, cx)
+                });
+            } else if self.was_active {
+                self.was_active = false;
+                self.pre_play_start = Duration::ZERO;
+                self.slider
+                    .update(cx, |state, cx| state.set_value(0.0, window, cx));
+            }
+        } else {
+            let progress = player.progress();
+            self.slider.update(cx, |state, cx| {
+                state.set_value(progress * 100.0, window, cx)
+            });
+        }
+        cx.notify();
+    }
+
+    /// Renders the shared Player box from this panel's slider and focus.
+    pub fn render(
+        &self,
+        play_id: &'static str,
+        view: PlayerPanelView<'_>,
+        on_play: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+        window: &Window,
+        cx: &App,
+    ) -> AnyElement {
+        let player = self.player.read(cx);
+        let active_line = match self.line {
+            Some(line) => player.active_line() == Some(line),
+            None => true,
+        };
+        let playing = view.active && active_line && player.is_playing();
+        let position = if self.line.is_some() {
+            if active_line {
+                player.position()
+            } else {
+                self.pre_play_start
+            }
+        } else if view.active {
+            player.position()
+        } else {
+            Duration::ZERO
+        };
+        player_box(
+            play_id,
+            PlayerView {
+                active: view.active,
+                playing,
+                position,
+                duration: view.duration,
+                peaks: view.peaks,
+                slider: &self.slider,
+                error: view.error,
+                focus: &self.focus,
+                control: view.control,
+            },
+            on_play,
+            window,
+            cx,
+        )
     }
 }
 

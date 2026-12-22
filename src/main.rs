@@ -5,6 +5,7 @@ mod downloads;
 mod export;
 mod line_dialog;
 mod logging;
+mod logs_page;
 #[allow(dead_code)] // The config keeps training-time fields only the tests read.
 mod model_config;
 mod models;
@@ -14,7 +15,9 @@ mod player;
 mod project;
 mod romanizer;
 mod script;
+mod script_line_draft;
 mod settings;
+mod sinhala_field;
 mod synthesis;
 #[cfg(test)]
 mod test_fixtures;
