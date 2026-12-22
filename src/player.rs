@@ -1099,11 +1099,102 @@ fn time_label(duration: Duration) -> String {
 mod tests {
     use std::{path::PathBuf, time::Duration};
 
-    use super::ClipPlayer;
-    use gpui_kit::{AppContext as _, TestAppContext};
+    use super::{
+        ClipPlayer, KeyDownEvent, Keystroke, Modifiers, PanelClip, PlayerPanel, PlayerPanelView,
+        SliderEvent, SliderValue,
+    };
+    use gpui_kit::{
+        prelude::*, test::TestWindowExt as _, AnyWindowHandle, Context, Entity, IntoElement,
+        Render, TestAppContext, Window, WindowOptions,
+    };
 
     fn missing_clip() -> PathBuf {
         std::env::temp_dir().join("bedub-missing-line.wav")
+    }
+
+    struct PanelHarness {
+        panel: Entity<PlayerPanel>,
+        duration: Duration,
+    }
+
+    impl Render for PanelHarness {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let panel = self.panel.read(cx);
+            panel.set_duration(self.duration);
+            panel.render(
+                "test-play",
+                PlayerPanelView {
+                    active: true,
+                    duration: self.duration,
+                    peaks: &[],
+                    error: None,
+                    control: None,
+                },
+                |_, _, _| {},
+                window,
+                cx,
+            )
+        }
+    }
+
+    fn open_panel(
+        cx: &mut TestAppContext,
+        line: Option<usize>,
+        seed: impl FnOnce(&mut ClipPlayer),
+    ) -> (AnyWindowHandle, Entity<ClipPlayer>, Entity<PlayerPanel>) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let mut handles = None;
+        let (window, _root) = cx
+            .update(|cx| {
+                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                    let player = cx.new(|_| ClipPlayer::new());
+                    player.update(cx, |player, _| seed(player));
+                    let panel = cx.new(|cx| PlayerPanel::new(window, cx, player.clone(), line));
+                    let player_handle = player.clone();
+                    let panel_handle = panel.clone();
+                    let harness = cx.new(|_| PanelHarness {
+                        panel,
+                        duration: Duration::from_secs(10),
+                    });
+                    handles = Some((player_handle, panel_handle));
+                    harness
+                })
+            })
+            .expect("open the test window");
+        let (player, panel) = handles.unwrap();
+        (window, player, panel)
+    }
+
+    fn assert_secs(actual: Duration, expected: f32) {
+        assert!(
+            (actual.as_secs_f32() - expected).abs() < 0.001,
+            "{actual:?} is not {expected}s"
+        );
+    }
+
+    fn key(key: &str, modifiers: Modifiers) -> KeyDownEvent {
+        KeyDownEvent {
+            keystroke: Keystroke {
+                modifiers,
+                key: key.to_owned(),
+                key_char: None,
+            },
+            is_held: false,
+            prefer_character_input: false,
+        }
+    }
+
+    fn focus_panel(cx: &mut TestAppContext, window: AnyWindowHandle, panel: &Entity<PlayerPanel>) {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let focus = panel.read(cx).focus.clone();
+            window.focus(&focus, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
     }
 
     #[test]
@@ -1377,5 +1468,388 @@ mod tests {
             player.update(cx, |player, cx| player.stop(cx));
             assert_eq!(player.read(cx).error(), None, "Stop clears the error");
         });
+    }
+
+    #[gpui_kit::test]
+    fn panel_slider_drag_seeks_the_injected_player(cx: &mut TestAppContext) {
+        let (_window, player, panel) = open_panel(cx, Some(0), |player| {
+            player.test_seed(
+                0,
+                missing_clip(),
+                Duration::from_secs(10),
+                true,
+                Duration::from_secs(2),
+            );
+        });
+        assert_eq!(
+            cx.read(|cx| panel.read(cx).slider.read(cx).value()),
+            SliderValue::Single(20.0),
+            "the slider starts at the player's progress"
+        );
+        cx.update(|cx| {
+            panel.update(cx, |panel, cx| {
+                panel.on_slider(&SliderEvent::Change(SliderValue::Single(50.0)), cx)
+            });
+        });
+        assert_secs(cx.read(|cx| player.read(cx).position()), 5.0);
+        assert!(
+            cx.read(|cx| player.read(cx).is_playing()),
+            "dragging keeps the playing state"
+        );
+        cx.update(|cx| {
+            panel.update(cx, |panel, cx| {
+                panel.on_slider(&SliderEvent::Release(SliderValue::Single(80.0)), cx)
+            });
+        });
+        assert_secs(cx.read(|cx| player.read(cx).position()), 8.0);
+        assert!(cx.read(|cx| player.read(cx).is_playing()));
+        assert_eq!(
+            cx.read(|cx| panel.read(cx).slider.read(cx).value()),
+            SliderValue::Single(80.0),
+            "the slider follows the player's new progress"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn pre_play_playhead_comes_from_the_slider_or_shortcuts(cx: &mut TestAppContext) {
+        let (_window, player, panel) = open_panel(cx, Some(1), |player| {
+            player.test_seed(
+                0,
+                missing_clip(),
+                Duration::from_secs(10),
+                false,
+                Duration::ZERO,
+            );
+        });
+        let clip = PanelClip {
+            path: missing_clip(),
+            duration: Duration::from_secs(10),
+        };
+        cx.update(|cx| {
+            panel.update(cx, |panel, cx| {
+                panel.on_slider(&SliderEvent::Change(SliderValue::Single(30.0)), cx)
+            });
+        });
+        cx.update(|cx| {
+            panel.update(cx, |panel, cx| panel.toggle_play(clip.clone(), cx));
+        });
+        assert_eq!(cx.read(|cx| player.read(cx).active_line()), Some(1));
+        assert_secs(cx.read(|cx| player.read(cx).position()), 3.0);
+
+        let (window, player, panel) = open_panel(cx, Some(2), |player| {
+            player.test_seed(
+                0,
+                missing_clip(),
+                Duration::from_secs(10),
+                false,
+                Duration::ZERO,
+            );
+        });
+        focus_panel(cx, window, &panel);
+        cx.update_window(window, |_, window, cx| {
+            for _ in 0..3 {
+                panel.update(cx, |panel, cx| {
+                    panel.on_key_down(
+                        Some(clip.clone()),
+                        false,
+                        &key("right", Modifiers::default()),
+                        window,
+                        cx,
+                    )
+                });
+            }
+            panel.update(cx, |panel, cx| {
+                panel.on_key_down(
+                    Some(clip.clone()),
+                    false,
+                    &key("left", Modifiers::default()),
+                    window,
+                    cx,
+                )
+            });
+        })
+        .unwrap();
+        cx.update(|cx| {
+            panel.update(cx, |panel, cx| panel.toggle_play(clip.clone(), cx));
+        });
+        assert_secs(cx.read(|cx| player.read(cx).position()), 5.0);
+    }
+
+    #[gpui_kit::test]
+    fn panel_shortcut_rules(cx: &mut TestAppContext) {
+        let (window, player, panel) = open_panel(cx, Some(0), |player| {
+            player.test_seed(
+                0,
+                missing_clip(),
+                Duration::from_secs(10),
+                true,
+                Duration::from_secs(4),
+            );
+        });
+        let clip = PanelClip {
+            path: missing_clip(),
+            duration: Duration::from_secs(10),
+        };
+        cx.update_window(window, |_, window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.on_key_down(
+                    Some(clip.clone()),
+                    false,
+                    &key("space", Modifiers::default()),
+                    window,
+                    cx,
+                )
+            });
+        })
+        .unwrap();
+        assert!(
+            !cx.read(|cx| player.read(cx).is_playing()),
+            "Space pauses a playing clip even when the panel is not focused"
+        );
+
+        cx.update(|cx| {
+            player.update(cx, |player, _| {
+                player.test_seed(
+                    0,
+                    missing_clip(),
+                    Duration::from_secs(10),
+                    false,
+                    Duration::from_secs(4),
+                );
+            });
+        });
+        cx.update_window(window, |_, window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.on_key_down(
+                    Some(clip.clone()),
+                    false,
+                    &key("right", Modifiers::default()),
+                    window,
+                    cx,
+                )
+            });
+        })
+        .unwrap();
+        assert_secs(cx.read(|cx| player.read(cx).position()), 4.0);
+
+        cx.update(|cx| {
+            player.update(cx, |player, _| {
+                player.test_seed(
+                    0,
+                    missing_clip(),
+                    Duration::from_secs(10),
+                    true,
+                    Duration::from_secs(4),
+                );
+            });
+        });
+        focus_panel(cx, window, &panel);
+        cx.update_window(window, |_, window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.on_key_down(
+                    Some(clip.clone()),
+                    true,
+                    &key("right", Modifiers::default()),
+                    window,
+                    cx,
+                )
+            });
+            panel.update(cx, |panel, cx| {
+                panel.on_key_down(
+                    Some(clip.clone()),
+                    true,
+                    &key("space", Modifiers::default()),
+                    window,
+                    cx,
+                )
+            });
+        })
+        .unwrap();
+        assert_secs(cx.read(|cx| player.read(cx).position()), 4.0);
+        assert!(cx.read(|cx| player.read(cx).is_playing()));
+
+        cx.update(|cx| {
+            player.update(cx, |player, _| {
+                player.test_seed(
+                    0,
+                    missing_clip(),
+                    Duration::from_secs(10),
+                    false,
+                    Duration::from_secs(4),
+                );
+            });
+        });
+        let mut modified = Modifiers::default();
+        modified.control = true;
+        cx.update_window(window, |_, window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.on_key_down(
+                    Some(clip.clone()),
+                    false,
+                    &key("right", modified),
+                    window,
+                    cx,
+                )
+            });
+            for _ in 0..2 {
+                panel.update(cx, |panel, cx| {
+                    panel.on_key_down(
+                        Some(clip.clone()),
+                        false,
+                        &key("right", Modifiers::default()),
+                        window,
+                        cx,
+                    )
+                });
+            }
+            for _ in 0..2 {
+                panel.update(cx, |panel, cx| {
+                    panel.on_key_down(
+                        Some(clip.clone()),
+                        false,
+                        &key("left", Modifiers::default()),
+                        window,
+                        cx,
+                    )
+                });
+            }
+        })
+        .unwrap();
+        assert_secs(cx.read(|cx| player.read(cx).position()), 0.0);
+        assert!(!cx.read(|cx| player.read(cx).is_playing()));
+    }
+
+    #[gpui_kit::test]
+    fn panel_errors_follow_the_line_or_take_and_prepare_keeps_take_metadata(
+        cx: &mut TestAppContext,
+    ) {
+        let (_window, player, panel) = open_panel(cx, Some(0), |_| {});
+        cx.update(|cx| {
+            player.update(cx, |player, _| {
+                player.set_error(Some(1), "Line 1 failed".to_owned())
+            });
+        });
+        assert_eq!(
+            cx.read(|cx| panel.read(cx).error(cx)),
+            None,
+            "another line's error does not show on this line's panel"
+        );
+        cx.update(|cx| {
+            player.update(cx, |player, _| {
+                player.set_error(Some(0), "Line 0 failed".to_owned())
+            });
+        });
+        assert_eq!(
+            cx.read(|cx| panel.read(cx).error(cx)),
+            Some("Line 0 failed".to_owned())
+        );
+
+        let (_window, take_player, take_panel) = open_panel(cx, None, |_| {});
+        cx.update(|cx| {
+            take_player.update(cx, |player, _| {
+                player.set_error(None, "Take failed".to_owned())
+            });
+        });
+        assert_eq!(
+            cx.read(|cx| take_panel.read(cx).error(cx)),
+            Some("Take failed".to_owned())
+        );
+        assert_eq!(
+            cx.read(|cx| panel.read(cx).error(cx)),
+            Some("Line 0 failed".to_owned()),
+            "a Take error does not attach to a Script line"
+        );
+
+        let duration = Duration::from_secs(10);
+        let clip = PanelClip {
+            path: missing_clip(),
+            duration,
+        };
+        cx.update(|cx| {
+            take_panel.update(cx, |panel, cx| panel.prepare(clip.clone(), cx));
+        });
+        assert_eq!(
+            cx.read(|cx| take_player.read(cx).error().map(str::to_owned)),
+            None,
+            "prepare clears the previous error"
+        );
+        assert_eq!(
+            cx.read(|cx| take_player.read(cx).active_line()),
+            None,
+            "a Take panel prepares metadata without a Script line identity"
+        );
+        cx.update(|cx| {
+            take_panel.update(cx, |panel, cx| {
+                panel.on_slider(&SliderEvent::Release(SliderValue::Single(50.0)), cx)
+            });
+        });
+        assert_secs(cx.read(|cx| take_player.read(cx).position()), 5.0);
+        cx.update(|cx| {
+            take_player.update(cx, |player, _| player.end_playback());
+        });
+        cx.update(|cx| {
+            take_panel.update(cx, |panel, cx| {
+                panel.on_slider(&SliderEvent::Release(SliderValue::Single(40.0)), cx)
+            });
+        });
+        assert_secs(cx.read(|cx| take_player.read(cx).position()), 4.0);
+
+        let clip = PanelClip {
+            path: missing_clip(),
+            duration: Duration::from_secs(10),
+        };
+        let (_window, reset_player, reset_panel) = open_panel(cx, Some(0), |player| {
+            player.test_seed(
+                0,
+                missing_clip(),
+                Duration::from_secs(10),
+                true,
+                Duration::from_secs(5),
+            );
+        });
+        assert_eq!(
+            cx.read(|cx| reset_panel.read(cx).slider.read(cx).value()),
+            SliderValue::Single(50.0)
+        );
+        cx.update(|cx| {
+            reset_player.update(cx, |player, cx| {
+                player.prepare(Some(1), missing_clip(), Duration::from_secs(10), cx);
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.read(|cx| reset_panel.read(cx).slider.read(cx).value()),
+            SliderValue::Single(0.0),
+            "another line taking over resets the slider"
+        );
+        focus_panel(cx, _window, &reset_panel);
+        cx.update_window(_window, |_, window, cx| {
+            reset_panel.update(cx, |panel, cx| {
+                panel.on_key_down(
+                    Some(clip.clone()),
+                    false,
+                    &key("right", Modifiers::default()),
+                    window,
+                    cx,
+                )
+            });
+        })
+        .unwrap();
+        cx.update(|cx| {
+            reset_player.update(cx, |player, cx| {
+                player.prepare(Some(0), missing_clip(), Duration::from_secs(10), cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            reset_player.update(cx, |player, cx| {
+                player.prepare(Some(1), missing_clip(), Duration::from_secs(10), cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            reset_panel.update(cx, |panel, cx| panel.toggle_play(clip, cx));
+        });
+        assert_secs(cx.read(|cx| reset_player.read(cx).position()), 0.0);
     }
 }

@@ -391,3 +391,364 @@ pub fn controls(draft: &Entity<ScriptLineDraft>, options: ControlsOptions<'_>, c
             sinhala_input,
         ))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::RefCell, rc::Rc, time::Duration};
+
+    use gpui_kit::{
+        div, prelude::*, px, test::TestWindowExt as _, Anchor, AnyWindowHandle, Context, Entity,
+        IntoElement, Render, TestAppContext, Window, WindowOptions,
+    };
+
+    use super::{controls, ControlsOptions, ScriptLineDraft, ScriptLineDraftEvent};
+    use crate::{
+        app::BedubApp,
+        script::{self, ScriptLine},
+    };
+
+    struct DraftHarness {
+        app: Entity<BedubApp>,
+        draft: Entity<ScriptLineDraft>,
+    }
+
+    impl Render for DraftHarness {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let sinhala = self.app.read(cx).sinhala_input();
+            let controls = controls(
+                &self.draft,
+                ControlsOptions {
+                    start_id: "draft-start",
+                    end_id: "draft-end",
+                    voice_id: "draft-voice",
+                    voice_dot_id: "draft-voice-dot",
+                    input_mode_id: "draft-input-mode",
+                    disabled: false,
+                    voice_anchor: Anchor::TopLeft,
+                    fill_voice: true,
+                    sinhala_input: sinhala,
+                    downloaded: &[],
+                },
+                cx,
+            );
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(self.draft.read(cx).textarea(cx).h(px(96.)))
+                .child(controls)
+        }
+    }
+
+    fn open_draft(
+        cx: &mut TestAppContext,
+    ) -> (
+        AnyWindowHandle,
+        Entity<BedubApp>,
+        Entity<ScriptLineDraft>,
+        Entity<DraftHarness>,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::app::bind_keys(cx);
+            crate::theme::init(cx);
+        });
+        let mut handles = None;
+        let (window, _root) = cx
+            .update(|cx| {
+                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                    let app = cx.new(|cx| BedubApp::new(window, cx));
+                    let settings = std::env::temp_dir().join(format!(
+                        "bedub-draft-{}-{}.json",
+                        std::process::id(),
+                        crate::project::now_millis()
+                    ));
+                    app.update(cx, |app, cx| {
+                        app.test_set_settings_path(settings);
+                        app.set_sinhala_input(true, cx);
+                    });
+                    let draft = cx.new(|cx| ScriptLineDraft::new(window, cx, app.downgrade(), 1.0));
+                    let app_handle = app.clone();
+                    let draft_handle = draft.clone();
+                    let harness = cx.new(|_| DraftHarness { app, draft });
+                    let harness_handle = harness.clone();
+                    handles = Some((app_handle, draft_handle, harness_handle));
+                    harness
+                })
+            })
+            .expect("open the test window");
+        let (app, draft, harness) = handles.unwrap();
+        (window, app, draft, harness)
+    }
+
+    #[gpui_kit::test]
+    fn fields_validation_timeframe_and_dirty_state(cx: &mut TestAppContext) {
+        let (window, _app, draft, _harness) = open_draft(cx);
+        cx.update_window(window, |_, window, cx| {
+            draft.update(cx, |draft, cx| {
+                draft.set_fields(
+                    1_000,
+                    3_000,
+                    "  Hello \n world  ",
+                    Some("Sanjaya".into()),
+                    window,
+                    cx,
+                )
+            });
+        })
+        .unwrap();
+        cx.read(|cx| {
+            let draft = draft.read(cx);
+            assert_eq!(draft.text(cx), "  Hello \n world  ");
+            assert_eq!(draft.start_ms(cx), 1_000);
+            assert_eq!(draft.end_ms(cx), 3_000);
+            assert_eq!(draft.voice(), Some("Sanjaya"));
+            assert!(!draft.edited(cx));
+            assert_eq!(draft.timeframe(cx), Some(Duration::from_millis(2_000)));
+            let line = draft.line(cx).expect("a valid draft describes a line");
+            assert_eq!(line.text, "Hello world");
+            assert_eq!(line.start_ms, Some(1_000));
+            assert_eq!(line.end_ms, Some(3_000));
+            assert_eq!(line.voice.as_deref(), Some("Sanjaya"));
+            assert_eq!(
+                draft.text(cx),
+                "  Hello \n world  ",
+                "validation does not rewrite the draft text"
+            );
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            draft.update(cx, |draft, cx| {
+                draft.set_fields(1_000, 1_000, "Hello", None, window, cx);
+            });
+        })
+        .unwrap();
+        cx.read(|cx| {
+            assert_eq!(
+                draft.read(cx).line(cx),
+                Err(script::END_AFTER_START_ERROR.to_owned())
+            );
+        });
+        cx.update_window(window, |_, window, cx| {
+            draft.update(cx, |draft, cx| {
+                draft.set_fields(1_000, 2_000, "   ", None, window, cx);
+            });
+        })
+        .unwrap();
+        cx.read(|cx| {
+            assert_eq!(
+                draft.read(cx).line(cx),
+                Err("Type the line's text.".to_owned())
+            );
+        });
+
+        let saved = ScriptLine {
+            text: "Saved".to_owned(),
+            start_ms: Some(1_000),
+            end_ms: Some(3_000),
+            voice: Some("Sanjaya".to_owned()),
+        };
+        cx.update_window(window, |_, window, cx| {
+            draft.update(cx, |draft, cx| draft.load_line(&saved, window, cx));
+        })
+        .unwrap();
+        cx.read(|cx| {
+            assert!(!draft.read(cx).edited(cx));
+            assert_eq!(
+                draft.read(cx).timeframe(cx),
+                Some(Duration::from_millis(2_000))
+            );
+        });
+        cx.update_window(window, |_, window, cx| {
+            draft.update(cx, |draft, cx| draft.set_text("Changed", window, cx));
+        })
+        .unwrap();
+        cx.read(|cx| {
+            assert!(
+                draft.read(cx).edited(cx),
+                "changing text marks the draft dirty"
+            )
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            draft.update(cx, |draft, cx| draft.load_line(&saved, window, cx));
+            draft.update(cx, |draft, cx| draft.set_voice(Some("Other".into()), cx));
+        })
+        .unwrap();
+        cx.read(|cx| {
+            assert!(
+                draft.read(cx).edited(cx),
+                "changing Voice marks the draft dirty"
+            )
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            draft.update(cx, |draft, cx| draft.load_line(&saved, window, cx));
+            draft.update(cx, |draft, cx| draft.set_end_ms(4_000, cx));
+        })
+        .unwrap();
+        cx.read(|cx| {
+            assert!(
+                draft.read(cx).edited(cx),
+                "changing a time marks the draft dirty"
+            );
+            assert_eq!(
+                draft.read(cx).timeframe(cx),
+                Some(Duration::from_millis(3_000))
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn malformed_and_untimed_lines_open_clean_and_stay_untimed(cx: &mut TestAppContext) {
+        let (window, _app, draft, _harness) = open_draft(cx);
+        let malformed = ScriptLine {
+            text: "Backwards".to_owned(),
+            start_ms: Some(5_000),
+            end_ms: Some(1_000),
+            voice: None,
+        };
+        cx.update_window(window, |_, window, cx| {
+            draft.update(cx, |draft, cx| draft.load_line(&malformed, window, cx));
+        })
+        .unwrap();
+        cx.read(|cx| {
+            let draft = draft.read(cx);
+            assert_eq!(draft.start_ms(cx), 5_000);
+            assert_eq!(draft.end_ms(cx), 5_000, "End clamps to Start");
+            assert!(
+                !draft.edited(cx),
+                "a clamped malformed line is not dirty on open"
+            );
+            assert_eq!(draft.timeframe(cx), None);
+        });
+
+        let untimed = ScriptLine {
+            text: "Legacy".to_owned(),
+            start_ms: None,
+            end_ms: None,
+            voice: None,
+        };
+        cx.update_window(window, |_, window, cx| {
+            draft.update(cx, |draft, cx| draft.load_line(&untimed, window, cx));
+        })
+        .unwrap();
+        cx.read(|cx| {
+            let draft = draft.read(cx);
+            assert_eq!(draft.start_ms(cx), 0);
+            assert_eq!(draft.end_ms(cx), script::DEFAULT_LINE_MS);
+            assert!(!draft.edited(cx));
+            assert_eq!(
+                draft.timeframe(cx),
+                None,
+                "an untouched untimed line stays untimed"
+            );
+        });
+        cx.update_window(window, |_, _, cx| {
+            draft.update(cx, |draft, cx| draft.set_end_ms(5_000, cx));
+        })
+        .unwrap();
+        cx.read(|cx| {
+            let draft = draft.read(cx);
+            assert!(draft.edited(cx), "editing the times marks the draft dirty");
+            assert_eq!(draft.timeframe(cx), Some(Duration::from_millis(5_000)));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn start_minimum_moves_end_and_emits_time_change(cx: &mut TestAppContext) {
+        let (window, _app, draft, _harness) = open_draft(cx);
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let sink = Rc::clone(&events);
+        let _subscription = cx.update(|cx| {
+            cx.subscribe(&draft, move |_, event: &ScriptLineDraftEvent, _| {
+                sink.borrow_mut().push(*event);
+            })
+        });
+        cx.update_window(window, |_, window, cx| {
+            draft.update(cx, |draft, cx| {
+                draft.set_fields(0, 2_000, "Hello", None, window, cx);
+            });
+            window.render_frame(cx);
+            window.click("draft-start-seconds", cx);
+            for _ in 0..3 {
+                window.press("up", cx);
+            }
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.read(|cx| {
+            let draft = draft.read(cx);
+            assert_eq!(draft.start_ms(cx), 3_000);
+            assert_eq!(
+                draft.end_ms(cx),
+                3_000,
+                "raising Start past End moves End up"
+            );
+        });
+        assert!(
+            events
+                .borrow()
+                .iter()
+                .any(|event| *event == ScriptLineDraftEvent::TimeChanged),
+            "editing Start emits TimeChanged"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn voice_and_submit_events(cx: &mut TestAppContext) {
+        let (window, _app, draft, _harness) = open_draft(cx);
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let sink = Rc::clone(&events);
+        let _subscription = cx.update(|cx| {
+            cx.subscribe(&draft, move |_, event: &ScriptLineDraftEvent, _| {
+                sink.borrow_mut().push(*event);
+            })
+        });
+        cx.update_window(window, |_, window, cx| {
+            draft.update(cx, |draft, cx| {
+                draft.set_fields(0, 2_000, "", None, window, cx);
+            });
+            window.render_frame(cx);
+            window.focus(&draft.read(cx).focus_handle(cx), cx);
+            window.render_frame(cx);
+            window.input("a", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(
+            events
+                .borrow()
+                .iter()
+                .any(|event| *event == ScriptLineDraftEvent::TextChanged),
+            "typing emits TextChanged"
+        );
+
+        cx.update_window(window, |_, window, cx| window.press("enter", cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(
+            events
+                .borrow()
+                .iter()
+                .any(|event| *event == ScriptLineDraftEvent::Submitted),
+            "Enter in the draft text field emits Submitted"
+        );
+
+        events.borrow_mut().clear();
+        cx.update(|cx| {
+            draft.update(cx, |draft, cx| draft.set_voice(Some("Sanjaya".into()), cx));
+            draft.update(cx, |draft, cx| draft.set_voice(Some("Sanjaya".into()), cx));
+            draft.update(cx, |draft, cx| draft.set_voice(None, cx));
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            *events.borrow(),
+            vec![
+                ScriptLineDraftEvent::VoiceChanged,
+                ScriptLineDraftEvent::VoiceChanged
+            ],
+            "VoiceChanged fires only when the Voice changes"
+        );
+    }
+}

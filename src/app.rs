@@ -5377,6 +5377,50 @@ fn ago(timestamp: u64) -> String {
 }
 
 #[cfg(test)]
+impl BedubApp {
+    /// Keeps direct owner tests off the user's real settings file.
+    pub(crate) fn test_set_settings_path(&mut self, path: PathBuf) {
+        self.settings_path = path;
+    }
+
+    /// Gives the app an active Render batch, so a field can observe the render lock.
+    pub(crate) fn test_set_render_active(&mut self, active: bool) {
+        if !active {
+            self.open_script = None;
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "bedub-render-lock-{}-{}",
+            std::process::id(),
+            crate::project::now_millis()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let store = crate::project::Store::at(dir.clone());
+        let project = store
+            .create("Render lock", &dir)
+            .expect("create test project");
+        let mut open = crate::open_script::OpenScript::open(&store, &project);
+        open.test_set_state(
+            Vec::new(),
+            Vec::new(),
+            Some(crate::open_script::RenderBatch {
+                project_id: project.id.clone(),
+                kind: crate::open_script::RenderKind::All,
+                lines: vec![crate::open_script::RenderedLine {
+                    index: 0,
+                    job: Some(1),
+                    model: None,
+                    state: crate::open_script::RenderedState::Queued,
+                }],
+                jobs: vec![1],
+            }),
+        );
+        self.open_script = Some(open);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::{
         app_menus, bind_keys, can_test_voice, grid_cols, has_unfinished_downloads, queue_actions,

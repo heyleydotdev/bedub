@@ -208,3 +208,330 @@ pub fn input_mode_button(
             field.update(cx, |field, cx| field.toggle_input_mode(window, cx));
         })
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::RefCell, rc::Rc};
+
+    use gpui_kit::{
+        div, prelude::*, test::TestWindowExt as _, AnyWindowHandle, Context, Entity, IntoElement,
+        Render, TestAppContext, Window, WindowOptions,
+    };
+
+    use super::{input_mode_button, input_mode_toggle, SinhalaField, SinhalaFieldEvent};
+    use crate::app::BedubApp;
+
+    struct FieldHarness {
+        app: Entity<BedubApp>,
+        field: Entity<SinhalaField>,
+        disabled: bool,
+    }
+
+    impl Render for FieldHarness {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let sinhala = self.app.read(cx).sinhala_input();
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(self.field.read(cx).textarea().disabled(self.disabled))
+                .child(input_mode_button(
+                    &self.field,
+                    "test-input-mode",
+                    self.disabled,
+                    sinhala,
+                ))
+        }
+    }
+
+    fn open_field(
+        cx: &mut TestAppContext,
+    ) -> (
+        AnyWindowHandle,
+        Entity<BedubApp>,
+        Entity<SinhalaField>,
+        Entity<FieldHarness>,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::app::bind_keys(cx);
+            crate::theme::init(cx);
+        });
+        let mut handles = None;
+        let (window, _root) = cx
+            .update(|cx| {
+                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                    let app = cx.new(|cx| BedubApp::new(window, cx));
+                    let settings = std::env::temp_dir()
+                        .join(format!("bedub-field-{}.json", crate::project::now_millis()));
+                    app.update(cx, |app, cx| {
+                        app.test_set_settings_path(settings);
+                        app.set_sinhala_input(true, cx);
+                    });
+                    let field = cx.new(|cx| {
+                        SinhalaField::new(
+                            window,
+                            cx,
+                            app.downgrade(),
+                            "Type the line",
+                            Some(3),
+                            true,
+                        )
+                    });
+                    let app_handle = app.clone();
+                    let field_handle = field.clone();
+                    let harness = cx.new(|_| FieldHarness {
+                        app,
+                        field,
+                        disabled: false,
+                    });
+                    let harness_handle = harness.clone();
+                    handles = Some((app_handle, field_handle, harness_handle));
+                    harness
+                })
+            })
+            .expect("open the test window");
+        let (app, field, harness) = handles.unwrap();
+        (window, app, field, harness)
+    }
+
+    #[gpui_kit::test]
+    fn value_set_value_and_events(cx: &mut TestAppContext) {
+        let (window, _app, field, _harness) = open_field(cx);
+        cx.update_window(window, |_, window, cx| {
+            field.update(cx, |field, cx| field.set_value("සිංහල hello", window, cx));
+        })
+        .unwrap();
+        assert_eq!(
+            cx.read(|cx| field.read(cx).value(cx)),
+            "සිංහල hello",
+            "programmatic set preserves text without transliterating it"
+        );
+
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let sink = Rc::clone(&events);
+        let _subscription = cx.update(|cx| {
+            cx.subscribe(&field, move |_, event: &SinhalaFieldEvent, _| {
+                sink.borrow_mut().push(*event);
+            })
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            field.update(cx, |field, cx| {
+                field.set_value("", window, cx);
+                field.replace_text_in_range(None, "a", window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            cx.read(|cx| field.read(cx).value(cx)),
+            "අ",
+            "typing Latin in Sinhala mode transliterates"
+        );
+        assert!(
+            events.borrow().contains(&SinhalaFieldEvent::Changed),
+            "typing emits Changed"
+        );
+
+        cx.update_window(window, |_, window, cx| {
+            window.focus(&field.read(cx).focus_handle(cx), cx);
+            window.render_frame(cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(
+            events.borrow().contains(&SinhalaFieldEvent::Submitted),
+            "Enter emits Submitted"
+        );
+
+        events.borrow_mut().clear();
+        cx.update_window(window, |_, window, cx| window.press("shift-enter", cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(
+            cx.read(|cx| field.read(cx).value(cx)).contains('\n'),
+            "Shift+Enter inserts a newline"
+        );
+        assert!(
+            !events.borrow().contains(&SinhalaFieldEvent::Submitted),
+            "Shift+Enter does not submit"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn input_mode_toggle_switches_mode_and_returns_focus(cx: &mut TestAppContext) {
+        let (window, app, field, _harness) = open_field(cx);
+        cx.update_window(window, |_, window, cx| {
+            window.focus(&field.read(cx).focus_handle(cx), cx);
+            window.render_frame(cx);
+            let button = window.find("test-input-mode");
+            assert_eq!(button.label(), Some("Input mode"));
+            assert_eq!(button.description(), Some("Typing Sinhala from Singlish"));
+            assert_eq!(
+                input_mode_toggle(true),
+                ("සිං", "Typing Sinhala from Singlish", "Input mode"),
+                "the toggle's label, tooltip and accessible name follow Sinhala mode"
+            );
+            window.input("a", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(cx.read(|cx| field.read(cx).value(cx)), "අ");
+
+        cx.update_window(window, |_, window, cx| {
+            window.click("test-input-mode", cx);
+            window.render_frame(cx);
+            assert!(
+                !app.read(cx).sinhala_input(),
+                "the toggle switches to English"
+            );
+            assert!(
+                field.read(cx).is_focused(window, cx),
+                "the click returns focus to the field"
+            );
+            let button = window.find("test-input-mode");
+            assert_eq!(button.description(), Some("Typing English"));
+            assert_eq!(
+                input_mode_toggle(false),
+                ("EN", "Typing English", "Input mode"),
+                "the toggle's label, tooltip and accessible name follow EN mode"
+            );
+            window.input("b", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            cx.read(|cx| field.read(cx).value(cx)),
+            "අb",
+            "EN mode inserts Latin as typed"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn disabled_field_and_toggle(cx: &mut TestAppContext) {
+        let (window, app, field, harness) = open_field(cx);
+        cx.update_window(window, |_, window, cx| {
+            harness.update(cx, |harness, cx| {
+                harness.disabled = true;
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(field.read(cx).is_disabled(cx));
+            assert_eq!(window.find("test-input-mode").disabled(), Some(true));
+            let before = app.read(cx).sinhala_input();
+            window.click("test-input-mode", cx);
+            assert_eq!(
+                app.read(cx).sinhala_input(),
+                before,
+                "a disabled toggle does not change Input mode"
+            );
+
+            harness.update(cx, |harness, cx| {
+                harness.disabled = false;
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(!field.read(cx).is_disabled(cx));
+            assert_ne!(window.find("test-input-mode").disabled(), Some(true));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn stale_deferred_rewrite_is_ignored_after_reset_or_set_value(cx: &mut TestAppContext) {
+        let (window, _app, field, _harness) = open_field(cx);
+        cx.update_window(window, |_, window, cx| {
+            field.update(cx, |field, cx| {
+                field.replace_text_in_range(None, "m", window, cx);
+            });
+            let weak = field.downgrade();
+            cx.defer(move |cx| {
+                let _ = weak.update(cx, |field, cx| field.reset_typing(cx));
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            cx.read(|cx| field.read(cx).value(cx)),
+            "m",
+            "a rewrite queued before reset is ignored"
+        );
+
+        cx.update_window(window, |_, window, cx| {
+            field.update(cx, |field, cx| {
+                field.replace_text_in_range(None, "a", window, cx);
+            });
+            let weak = field.downgrade();
+            window.defer(cx, move |window, cx| {
+                let _ = weak.update(cx, |field, cx| field.set_value("Saved text", window, cx));
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            cx.read(|cx| field.read(cx).value(cx)),
+            "Saved text",
+            "set_value cancels a pending rewrite"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn blur_resets_the_in_progress_latin_word(cx: &mut TestAppContext) {
+        let (window, _app, field, _harness) = open_field(cx);
+        cx.update_window(window, |_, window, cx| {
+            window.focus(&field.read(cx).focus_handle(cx), cx);
+            window.render_frame(cx);
+            window.input("m", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(cx.read(|cx| field.read(cx).value(cx)), "ම්");
+
+        cx.update_window(window, |_, _, cx| {
+            let text = field.read(cx).text.clone();
+            text.update(cx, |_, cx| {
+                cx.emit(gpui_kit::component::input::InputEvent::Blur);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(window, |_, window, cx| window.input("a", cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            cx.read(|cx| field.read(cx).value(cx)),
+            "ම්අ",
+            "blur keeps the Sinhala and starts the next letter as a new word"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn active_render_blocks_transliteration(cx: &mut TestAppContext) {
+        let (window, app, field, _harness) = open_field(cx);
+        app.update(cx, |app, _| app.test_set_render_active(true));
+        cx.update_window(window, |_, window, cx| {
+            window.focus(&field.read(cx).focus_handle(cx), cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        for letter in ["m", "a"] {
+            cx.update_window(window, |_, window, cx| window.input(letter, cx))
+                .unwrap();
+            cx.run_until_parked();
+        }
+        assert_eq!(
+            cx.read(|cx| field.read(cx).value(cx)),
+            "ma",
+            "typing stays Latin while a Render is active"
+        );
+
+        app.update(cx, |app, _| app.test_set_render_active(false));
+        cx.update_window(window, |_, window, cx| window.input("b", cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(cx.read(|cx| field.read(cx).value(cx)), "maබ්");
+    }
+}

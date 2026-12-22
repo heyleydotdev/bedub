@@ -563,3 +563,448 @@ impl Render for LogsPage {
             .into_any_element()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, path::PathBuf, time::Duration};
+
+    use gpui_kit::{
+        point, px, test::TestWindowExt as _, AnyWindowHandle, AppContext as _, Entity,
+        TestAppContext, WindowOptions,
+    };
+
+    use super::{LogsPage, LOG_SOURCES};
+    use crate::logging::{Entry as LogEntry, Level as LogLevel, Source as LogSource, RECENT_LIMIT};
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "bedub-logs-owner-{label}-{}-{}",
+            std::process::id(),
+            crate::project::now_millis()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_log(dir: &PathBuf, lines: &[&str]) {
+        fs::write(dir.join("bedub.2026-12-18.jsonl"), lines.join("\n") + "\n").unwrap();
+    }
+
+    fn open_page(cx: &mut TestAppContext, dir: PathBuf) -> (AnyWindowHandle, Entity<LogsPage>) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::app::bind_keys(cx);
+            crate::theme::init(cx);
+        });
+        cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| LogsPage::new(window, cx, dir))
+            })
+        })
+        .expect("open the test window")
+    }
+
+    fn drawn_text(window: &gpui_kit::Window, text: &str) -> bool {
+        gpui_kit::base::test_support::texts(window)
+            .iter()
+            .any(|snapshot| snapshot.text() == text)
+    }
+
+    fn sample_entries() -> Vec<LogEntry> {
+        vec![
+            LogEntry::new(LogLevel::Info, LogSource::App, "Bedub started"),
+            LogEntry::new(LogLevel::Warn, LogSource::Project, "Opened project").project("42"),
+            LogEntry::new(LogLevel::Error, LogSource::Download, "Download failed").model("repo"),
+            LogEntry::new(LogLevel::Info, LogSource::Synthesis, "Synthesis done"),
+        ]
+    }
+
+    #[gpui_kit::test]
+    fn open_loads_newest_first_then_tail_appends_bounded_and_close_stops_it(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = temp_dir("open-tail");
+        write_log(
+            &dir,
+            &[
+                r#"{"timestamp":"2026-12-18T10:00:00.000Z","level":"INFO","message":"Bedub started","source":"app","target":"bedub"}"#,
+                r#"{"timestamp":"2026-12-18T10:00:01.000Z","level":"INFO","message":"Opened project","source":"project","project":"42","target":"bedub"}"#,
+                r#"{"timestamp":"2026-12-18T10:00:02.000Z","level":"ERROR","message":"Download failed","source":"download","model":"repo","target":"bedub"}"#,
+            ],
+        );
+        let (window, page) = open_page(cx, dir.clone());
+        cx.update_window(window, |_, window, cx| {
+            page.update(cx, |page, cx| page.open(window, cx));
+            let page = page.read(cx);
+            assert!(page.is_open());
+            assert!(page.is_loading(), "opening shows the loading state");
+            window.render_frame(cx);
+            assert!(
+                drawn_text(window, "Loading log\u{2026}"),
+                "the loading state is distinct"
+            );
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let page = page.read(cx);
+            assert!(page.is_open());
+            assert!(!page.is_loading());
+            assert_eq!(page.entries.len(), 3);
+            assert_eq!(page.visible, vec![2, 1, 0], "entries show newest first");
+            assert!(
+                page.focus.is_focused(window),
+                "opening gives the Logs page focus"
+            );
+        })
+        .unwrap();
+
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
+        cx.update(|cx| {
+            page.update(cx, |page, _| page.sub = Some(rx));
+        });
+        tx.send(LogEntry::new(
+            LogLevel::Warn,
+            LogSource::Project,
+            "Live entry",
+        ))
+        .unwrap();
+        cx.executor().advance_clock(Duration::from_millis(250));
+        cx.run_until_parked();
+        cx.read(|cx| {
+            let page = page.read(cx);
+            assert_eq!(page.entries.len(), 4);
+            assert_eq!(page.entries.last().unwrap().message, "Live entry");
+            assert_eq!(page.visible[0], 3, "a live entry appears newest first");
+        });
+
+        cx.update(|cx| {
+            page.update(cx, |page, cx| {
+                page.set_entries(
+                    (0..RECENT_LIMIT)
+                        .map(|index| {
+                            LogEntry::new(LogLevel::Info, LogSource::App, format!("line {index}"))
+                        })
+                        .collect(),
+                    cx,
+                );
+            });
+        });
+        tx.send(LogEntry::new(LogLevel::Info, LogSource::App, "Newest live"))
+            .unwrap();
+        cx.executor().advance_clock(Duration::from_millis(250));
+        cx.run_until_parked();
+        cx.read(|cx| {
+            let page = page.read(cx);
+            assert_eq!(
+                page.entries.len(),
+                RECENT_LIMIT,
+                "the live feed keeps the in-memory window bounded"
+            );
+            assert_eq!(page.entries.last().unwrap().message, "Newest live");
+            assert_eq!(page.entries[0].message, "line 1");
+        });
+
+        cx.update(|cx| page.update(cx, |page, cx| page.close(cx)));
+        cx.read(|cx| {
+            let page = page.read(cx);
+            assert!(!page.is_open());
+            assert!(!page.is_loading());
+            assert!(page.entries.is_empty());
+            assert!(page.visible.is_empty());
+            assert!(page.sub.is_none());
+        });
+        let _ = tx.send(LogEntry::new(LogLevel::Info, LogSource::App, "After close"));
+        cx.executor().advance_clock(Duration::from_millis(250));
+        cx.run_until_parked();
+        cx.read(|cx| {
+            let page = page.read(cx);
+            assert!(page.entries.is_empty(), "closing stops the live tail");
+        });
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn late_load_results_after_close_or_reopen_are_ignored(cx: &mut TestAppContext) {
+        let dir_a = temp_dir("late-a");
+        write_log(
+            &dir_a,
+            &[
+                r#"{"timestamp":"2026-12-18T10:00:00.000Z","level":"INFO","message":"A entry","source":"app","target":"bedub"}"#,
+            ],
+        );
+        let dir_b = temp_dir("late-b");
+        write_log(
+            &dir_b,
+            &[
+                r#"{"timestamp":"2026-12-18T10:00:00.000Z","level":"INFO","message":"B entry","source":"app","target":"bedub"}"#,
+            ],
+        );
+        let (window, page) = open_page(cx, dir_a.clone());
+        cx.update_window(window, |_, window, cx| {
+            page.update(cx, |page, cx| page.open(window, cx));
+            page.update(cx, |page, _| page.set_dir(dir_b.clone()));
+            page.update(cx, |page, cx| page.open(window, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.read(|cx| {
+            let page = page.read(cx);
+            assert!(page.is_open());
+            assert!(!page.is_loading());
+            assert_eq!(page.entries.len(), 1);
+            assert_eq!(
+                page.entries[0].message, "B entry",
+                "a late result from the previous open cannot overwrite the new one"
+            );
+            assert_eq!(page.visible, vec![0]);
+        });
+        cx.update(|cx| page.update(cx, |page, cx| page.close(cx)));
+
+        let dir_c = temp_dir("late-c");
+        write_log(
+            &dir_c,
+            &[
+                r#"{"timestamp":"2026-12-18T10:00:00.000Z","level":"INFO","message":"C entry","source":"app","target":"bedub"}"#,
+            ],
+        );
+        cx.update(|cx| page.update(cx, |page, _| page.set_dir(dir_c.clone())));
+        cx.update_window(window, |_, window, cx| {
+            page.update(cx, |page, cx| page.open(window, cx));
+            page.update(cx, |page, cx| page.close(cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.read(|cx| {
+            let page = page.read(cx);
+            assert!(!page.is_open());
+            assert!(
+                page.entries.is_empty(),
+                "a late load after close is ignored"
+            );
+            assert!(page.visible.is_empty());
+        });
+        let _ = fs::remove_dir_all(&dir_a);
+        let _ = fs::remove_dir_all(&dir_b);
+        let _ = fs::remove_dir_all(&dir_c);
+    }
+
+    #[gpui_kit::test]
+    fn filters_combine_levels_sources_search_and_all_source_selection(cx: &mut TestAppContext) {
+        let dir = temp_dir("filters");
+        let (window, page) = open_page(cx, dir.clone());
+        cx.update(|cx| {
+            page.update(cx, |page, cx| page.set_entries(sample_entries(), cx));
+        });
+        cx.read(|cx| assert_eq!(page.read(cx).visible, vec![3, 2, 1, 0]));
+
+        cx.update(|cx| {
+            page.update(cx, |page, cx| {
+                page.levels[0] = false;
+                page.refilter();
+                cx.notify();
+            });
+        });
+        cx.read(|cx| assert_eq!(page.read(cx).visible, vec![3, 1, 0]));
+        cx.update(|cx| {
+            page.update(cx, |page, cx| {
+                page.levels[1] = false;
+                page.refilter();
+                cx.notify();
+            });
+        });
+        cx.read(|cx| assert_eq!(page.read(cx).visible, vec![3, 0]));
+
+        cx.update(|cx| {
+            page.update(cx, |page, cx| {
+                page.levels = [true; 3];
+                page.query = "FAILED".to_owned();
+                page.refilter();
+                cx.notify();
+            });
+        });
+        cx.read(|cx| assert_eq!(page.read(cx).visible, vec![2]));
+        cx.update(|cx| {
+            page.update(cx, |page, cx| {
+                page.query = "42".to_owned();
+                page.refilter();
+                cx.notify();
+            });
+        });
+        cx.read(|cx| assert_eq!(page.read(cx).visible, vec![1]));
+        cx.update(|cx| {
+            page.update(cx, |page, cx| {
+                page.query = "repo".to_owned();
+                page.refilter();
+                cx.notify();
+            });
+        });
+        cx.read(|cx| assert_eq!(page.read(cx).visible, vec![2]));
+
+        cx.update(|cx| {
+            page.update(cx, |page, cx| {
+                page.query.clear();
+                page.sources = vec![LogSource::Download];
+                page.refilter();
+                cx.notify();
+            });
+        });
+        cx.read(|cx| {
+            let page = page.read(cx);
+            assert!(page.source_filter_active());
+            assert_eq!(page.visible, vec![2]);
+        });
+        cx.update(|cx| {
+            page.update(cx, |page, cx| {
+                page.sources = LOG_SOURCES.to_vec();
+                page.refilter();
+                cx.notify();
+            });
+        });
+        cx.read(|cx| {
+            let page = page.read(cx);
+            assert!(
+                !page.source_filter_active(),
+                "selecting all sources is not a narrowing filter"
+            );
+            assert_eq!(page.visible, vec![3, 2, 1, 0]);
+        });
+        cx.update_window(window, |_, window, cx| {
+            page.update(cx, |page, cx| {
+                page.sources.clear();
+                page.levels[0] = false;
+                page.sources = vec![LogSource::Download];
+                page.query = "failed".to_owned();
+                page.refilter();
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert_eq!(window.find("logs-filters").label(), Some("Filters (2)"));
+        })
+        .unwrap();
+        cx.read(|cx| assert!(page.read(cx).visible.is_empty()));
+        cx.update_window(window, |_, window, cx| {
+            page.update(cx, |page, cx| {
+                page.levels[0] = true;
+                page.refilter();
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert_eq!(window.find("logs-filters").label(), Some("Filters (1)"));
+        })
+        .unwrap();
+        cx.read(|cx| assert_eq!(page.read(cx).visible, vec![2]));
+
+        cx.update_window(window, |_, window, cx| {
+            page.update(cx, |page, cx| page.reset_filters(window, cx));
+        })
+        .unwrap();
+        cx.read(|cx| {
+            let page = page.read(cx);
+            assert_eq!(page.levels, [true; 3]);
+            assert!(page.sources.is_empty());
+            assert_eq!(page.query, "failed", "Reset leaves the search text alone");
+            assert_eq!(page.visible, vec![2]);
+        });
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn error_loading_empty_and_no_match_states(cx: &mut TestAppContext) {
+        let dir = temp_dir("states");
+        let (window, page) = open_page(cx, dir.clone());
+        cx.update_window(window, |_, window, cx| {
+            page.update(cx, |page, cx| {
+                page.set_error(Some("Could not read the log.".to_owned()), cx)
+            });
+            window.render_frame(cx);
+            assert!(drawn_text(window, "Could not read the log."));
+
+            page.update(cx, |page, cx| page.open(window, cx));
+            assert!(
+                page.read(cx).error.is_none(),
+                "opening clears the old error"
+            );
+            window.render_frame(cx);
+            assert!(drawn_text(window, "Loading log\u{2026}"));
+            assert!(!drawn_text(window, "Could not read the log."));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                drawn_text(window, "No log entries yet."),
+                "an empty Log has its own empty state"
+            );
+            page.update(cx, |page, cx| page.set_entries(sample_entries(), cx));
+            page.update(cx, |page, cx| {
+                page.query = "zzz".to_owned();
+                page.refilter();
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(
+                drawn_text(window, "No entries match these filters."),
+                "a filtered-empty Log has its own empty state"
+            );
+        })
+        .unwrap();
+        cx.update(|cx| page.update(cx, |page, cx| page.close(cx)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn scroll_handle_keeps_its_position_on_redraw_and_resets_on_open(cx: &mut TestAppContext) {
+        let dir = temp_dir("scroll");
+        let (window, page) = open_page(cx, dir.clone());
+        cx.update(|cx| {
+            page.update(cx, |page, cx| {
+                page.set_entries(
+                    (0..200)
+                        .map(|index| {
+                            LogEntry::new(LogLevel::Info, LogSource::App, format!("line {index}"))
+                        })
+                        .collect(),
+                    cx,
+                );
+            });
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let handle = cx.read(|cx| page.read(cx).scroll_handle());
+        assert!(
+            handle.max_offset().y > px(0.),
+            "the list drives the scroll handle"
+        );
+        cx.update(|cx| {
+            page.read(cx)
+                .scroll_handle()
+                .set_offset(point(px(0.), px(-112.)));
+        });
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        assert_eq!(
+            cx.read(|cx| page.read(cx).scroll_handle().offset().y),
+            px(-112.),
+            "a redraw keeps the scrolled position"
+        );
+        cx.update_window(window, |_, window, cx| {
+            page.update(cx, |page, cx| page.open(window, cx));
+            assert_eq!(
+                page.read(cx).scroll_handle().offset().y,
+                px(0.),
+                "opening resets the scroll position"
+            );
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| page.update(cx, |page, cx| page.close(cx)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
