@@ -3,13 +3,11 @@ use std::{
     rc::Rc,
     sync::{
         atomic::{AtomicU64, Ordering},
-        mpsc::Receiver,
         Arc,
     },
     time::Duration,
 };
 
-use chrono::TimeZone as _;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{
     input::{InputBaseState, InputContextMenuCapabilities, InputModeKind},
@@ -21,20 +19,17 @@ use gpui_kit::component::{
         Button, ButtonCustomVariant, ButtonGroup, ButtonRounded, ButtonVariants as _,
         DropdownButton,
     },
-    combobox::{Combobox, ComboboxEvent, ComboboxState},
     dialog::{DialogEntrance, DialogFooter},
     form::{Field, Form},
     input::{
-        AnyInputState, Copy as CopyAction, Cut as CutAction, Input, InputEditsEvent, InputEvent,
-        InputState, Paste as PasteAction, Redo as RedoAction, SelectAll as SelectAllAction,
-        Textarea, TextareaState, Undo as UndoAction,
+        AnyInputState, Copy as CopyAction, Cut as CutAction, Input, InputEvent, InputState,
+        Paste as PasteAction, Redo as RedoAction, SelectAll as SelectAllAction, Undo as UndoAction,
     },
     label::Label,
     menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
     popover::Popover,
     progress::{Progress, ProgressCircle},
     scroll::Scrollbar,
-    searchable_list::SearchableVec,
     separator::Separator,
     sidebar::{Sidebar, SidebarMenu, SidebarMenuItem},
     slider::{Slider, SliderEvent, SliderState, SliderValue},
@@ -53,17 +48,17 @@ use crate::{
     downloads::{Download, DownloadState, Downloads},
     export::{self, Format},
     line_dialog,
-    logging::{self, Entry as LogEntry, Level as LogLevel, Source as LogSource},
+    logging::{self},
+    logs_page::LogsPage,
     models,
     open_script::{self, OpenScript},
     player::{ClipPlayer, LineAudio},
     project::{app_data_dir, now_millis, untitled_name, visible_projects, Project, Sort, Store},
     script::{self, ScriptLine},
+    script_line_draft::{self, ControlsOptions, ScriptLineDraft, ScriptLineDraftEvent},
     settings,
     synthesis::{self, JobState, Synthesis},
-    test_voice,
-    time_input::{self, TimeEdited, TimeInput, TimeInputState},
-    update,
+    test_voice, time_input, update,
 };
 
 /// Narrowest a Project card may get; the grid only adds a column once it fits.
@@ -84,24 +79,8 @@ const HEADER_HEIGHT: f32 = 48.;
 const HEADER_SIDE_WIDTH: f32 = 360.;
 /// The Page header's search field; the middle zone centres it and never exceeds this.
 const SEARCH_WIDTH: f32 = 480.;
-/// The Page header's filters popover.
-const FILTERS_WIDTH: f32 = 300.;
-/// The popover surface's inner padding; the footer band bleeds by this much.
-// shortcut: the kit fixes the popover surface padding at 12px, upgrade if it becomes theme-driven
-const POPOVER_PADDING: f32 = 12.;
-/// One Logs page row; uniform so the list can virtualize without measuring.
-const LOG_ROW_HEIGHT: f32 = 28.;
-/// The Log sources the Logs page filter offers.
-const LOG_SOURCES: [LogSource; 4] = [
-    LogSource::App,
-    LogSource::Project,
-    LogSource::Download,
-    LogSource::Synthesis,
-];
 /// The Settings page's section sidebar; the content column takes the rest.
 const SETTINGS_SIDEBAR_WIDTH: f32 = 240.;
-/// The Editor composer's Voice button.
-pub(crate) const VOICE_COLUMN_WIDTH: f32 = 160.;
 /// Compact Script line row height: 28px controls over py_2, fixed for the virtual list.
 const SCRIPT_ROW_HEIGHT: f32 = 44.;
 /// The extra danger line a failed Script line adds under its row.
@@ -124,8 +103,6 @@ const ROW_CONTROL_ICON: f32 = 14.;
 const ROW_RING_SIZE: f32 = 24.;
 /// The row progress ring's stroke width.
 const ROW_RING_STROKE: f32 = 2.;
-/// Fixed width the compact `සිං`/`EN` Input mode toggle keeps between labels.
-const INPUT_MODE_WIDTH: f32 = 41.;
 const DIALOG_WIDTH: f32 = 500.;
 /// The dialog surface's inner padding; the footer band bleeds by this much to reach its edges.
 pub(crate) const DIALOG_PADDING: f32 = 16.;
@@ -135,7 +112,7 @@ const REMOVING_LABEL: &str = "Removing…";
 /// The title bar's dropdown panels; the kit's default fits the short labels too tightly.
 const MENU_WIDTH: f32 = 200.;
 /// Width of the compact action menus (More actions, model actions, row and Render menus).
-const ACTION_MENU_WIDTH: f32 = 180.;
+pub(crate) const ACTION_MENU_WIDTH: f32 = 180.;
 /// The download status readout mixes numbers with labels, so its digits must be tabular;
 /// Geist Mono also keeps the player's times and cause boxes aligned. Loaded in `main.rs`.
 pub(crate) const STATUS_FONT: &str = "Geist Mono";
@@ -153,25 +130,6 @@ fn script_row_height(failed: bool) -> Pixels {
     } else {
         SCRIPT_ROW_HEIGHT
     })
-}
-
-/// The `සිං`/`EN` Input mode toggle's label, tooltip and accessible name.
-pub(crate) fn input_mode_toggle(sinhala_input: bool) -> (&'static str, &'static str, &'static str) {
-    let (label, tooltip) = if sinhala_input {
-        ("සිං", "Typing Sinhala from Singlish")
-    } else {
-        ("EN", "Typing English")
-    };
-    (label, tooltip, "Input mode")
-}
-
-/// The shared compact `සිං`/`EN` Input mode toggle. Its fixed width keeps
-/// switching labels from shifting the controls beside it.
-pub(crate) fn input_mode_button(id: impl Into<ElementId>) -> Button {
-    Button::new(id)
-        .compact()
-        .w(px(INPUT_MODE_WIDTH))
-        .font_family(SINHALA_FONT)
 }
 
 /// The Script line's shared row control: a 28px circular ghost button.
@@ -968,7 +926,7 @@ fn fill_menu(mut menu: PopupMenu, items: &[OwnedMenuItem]) -> PopupMenu {
 }
 
 /// The Page header band shared by every screen: title row over the content.
-fn page_header(cx: &App) -> Div {
+pub(crate) fn page_header(cx: &App) -> Div {
     div()
         .flex()
         .items_center()
@@ -981,7 +939,11 @@ fn page_header(cx: &App) -> Div {
 }
 
 /// The Page header's identity: the page title and an optional muted count.
-fn page_identity(cx: &App, title: impl Into<SharedString>, detail: Option<String>) -> AnyElement {
+pub(crate) fn page_identity(
+    cx: &App,
+    title: impl Into<SharedString>,
+    detail: Option<String>,
+) -> AnyElement {
     div()
         .flex()
         .items_center()
@@ -1010,7 +972,7 @@ fn page_identity(cx: &App, title: impl Into<SharedString>, detail: Option<String
 
 /// The Page header's controls, flush to the end edge in the same fixed width as the
 /// identity zone so the search stays centred.
-fn page_controls(children: impl IntoIterator<Item = AnyElement>) -> Div {
+pub(crate) fn page_controls(children: impl IntoIterator<Item = AnyElement>) -> Div {
     div()
         .flex()
         .items_center()
@@ -1022,7 +984,7 @@ fn page_controls(children: impl IntoIterator<Item = AnyElement>) -> Div {
 }
 
 /// The Page header's middle: the search field, centred and capped so the bar keeps shape.
-fn page_search(field: impl IntoElement) -> Div {
+pub(crate) fn page_search(field: impl IntoElement) -> Div {
     div()
         .flex_1()
         .min_w(px(0.))
@@ -1033,7 +995,7 @@ fn page_search(field: impl IntoElement) -> Div {
 }
 
 /// A Page header's error, shown below the controls instead of inside them.
-fn page_error(cx: &App, error: String) -> AnyElement {
+pub(crate) fn page_error(cx: &App, error: String) -> AnyElement {
     div()
         .px_4()
         .py_2()
@@ -1085,13 +1047,7 @@ fn setting_row(title: &'static str, description: &'static str, control: AnyEleme
 
 /// The Editor's top form: the four fields of the Script line being added or updated.
 struct Composer {
-    start: Entity<TimeInputState>,
-    end: Entity<TimeInputState>,
-    text: Entity<TextareaState>,
-    /// The Latin word being typed into `text`, transliterated as it grows.
-    typing: crate::transliterate::LatinTyping,
-    /// The Voice's name, or `None` when no Voice is chosen.
-    voice: Option<String>,
+    draft: Entity<ScriptLineDraft>,
     /// The Script line being updated, or `None` while the form adds to the bottom.
     editing: Option<usize>,
     /// Why the last submit was refused; shown under the form until the next
@@ -1114,34 +1070,11 @@ pub struct BedubApp {
     settings_drag_speed: Entity<SliderState>,
     /// The Settings page root; Escape needs focus inside the page to reach it.
     settings_focus: FocusHandle,
-    logs_open: bool,
-    /// The Logs page root; Escape needs focus inside the page to reach it.
-    logs_focus: FocusHandle,
+    logs_page: Entity<LogsPage>,
     /// The bundled Changelog page, opened from Help.
     changelog_open: bool,
     /// The Changelog page root; Escape needs focus inside the page to reach it.
     changelog_focus: FocusHandle,
-    logs_search: Entity<InputState>,
-    logs_query: String,
-    /// The folder the page reads; `logging::dir()` in the app, a temp folder in tests.
-    logs_dir: PathBuf,
-    /// Error, Warn, Info — the levels the page shows.
-    logs_levels: [bool; 3],
-    /// The Log source multi-select; no selection is every source.
-    logs_source_picker: Entity<ComboboxState<SearchableVec<&'static str>>>,
-    /// The sources the page shows; empty is every source.
-    logs_sources: Vec<LogSource>,
-    /// The newest entries loaded from disk, capped at `RECENT_LIMIT`.
-    logs_entries: Vec<LogEntry>,
-    /// The page is waiting for the initial read of the Log files.
-    logs_loading: bool,
-    /// Indices into `logs_entries` that pass the filters, newest first.
-    logs_visible: Vec<usize>,
-    /// Kept across renders; a fresh handle per frame resets the list to the top.
-    logs_scroll: VirtualListScrollHandle,
-    logs_sub: Option<Receiver<LogEntry>>,
-    /// Bumped when the page closes, so its tail task stops.
-    logs_generation: u64,
     history: History,
     /// The newer Release the update checker found; shows the title-bar trigger.
     update_available: Option<update::Release>,
@@ -1193,8 +1126,6 @@ pub struct BedubApp {
     _search_sub: Subscription,
     _composer_subs: Vec<Subscription>,
     _line_player_sub: Subscription,
-    _logs_search_sub: Subscription,
-    _logs_source_picker_sub: Subscription,
     _settings_drag_speed_sub: Subscription,
 }
 
@@ -1203,6 +1134,7 @@ impl BedubApp {
         let store = Store::new();
         let settings_path = settings::path();
         let settings = settings::load(&settings_path);
+        let this = cx.entity().downgrade();
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search\u{2026}"));
         let search_sub = cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
@@ -1231,110 +1163,28 @@ impl BedubApp {
                     as usize;
                 this.set_time_field_drag_speed(settings::drag_speed_at(index), cx);
             });
-        let start = cx.new(|cx| TimeInputState::new(window, cx).with_drag_speed(drag_speed));
-        let end = cx.new(|cx| TimeInputState::new(window, cx).with_drag_speed(drag_speed));
-        let text = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .placeholder("Type the line")
-                .rows(3)
-                .submit_on_enter(true)
-        });
+        let draft = cx.new(|cx| ScriptLineDraft::new(window, cx, this.clone(), drag_speed));
         let mut composer_subs = Vec::new();
-        for field in [&start, &end] {
-            composer_subs.push(
-                cx.subscribe_in(field, window, |this, _, _: &TimeEdited, _, cx| {
+        composer_subs.push(cx.subscribe_in(
+            &draft,
+            window,
+            |this, _, event: &ScriptLineDraftEvent, window, cx| match event {
+                ScriptLineDraftEvent::TextChanged | ScriptLineDraftEvent::VoiceChanged => {
+                    cx.notify();
+                }
+                ScriptLineDraftEvent::TimeChanged => {
                     this.composer.error = None;
                     cx.notify();
-                }),
-            );
-        }
-        composer_subs.push(
-            cx.subscribe_in(&start, window, |this, _, _: &TimeEdited, _, cx| {
-                let start_ms = this.composer.start.read(cx).ms();
-                this.composer
-                    .end
-                    .update(cx, |state, cx| state.set_min_ms(start_ms, cx));
-                cx.notify();
-            }),
-        );
-        composer_subs.push(cx.subscribe_in(
-            &text,
-            window,
-            |this, _, event: &InputEvent, window, cx| match event {
-                // The submit button follows whether the draft has text.
-                InputEvent::Change => cx.notify(),
-                // Shift+Enter inserts a newline and still reports PressEnter; only
-                // the plain Enter submits.
-                InputEvent::PressEnter { shift: false, .. } => this.submit_composer(window, cx),
-                InputEvent::Blur => this.composer.typing.reset(),
-                _ => {}
-            },
-        ));
-        composer_subs.push(cx.subscribe_in(
-            &text,
-            window,
-            |this, text, event: &InputEditsEvent, window, cx| {
-                if !this.settings.sinhala_input {
-                    this.composer.typing.reset();
-                    return;
                 }
-                let Some(replacement) = this.composer.typing.on_edits(event.edits()) else {
-                    return;
-                };
-                let epoch = this.composer.typing.epoch();
-                let text = text.clone();
-                cx.defer_in(window, move |this, window, cx| {
-                    // A reset (submit, Escape, another field) makes this rewrite stale.
-                    if this.composer.typing.epoch() != epoch {
-                        return;
-                    }
-                    this.composer.typing.applied();
-                    text.update(cx, |state, cx| {
-                        state.set_selected_range(replacement.range, cx);
-                        state.replace(replacement.text, window, cx);
-                    });
-                });
+                ScriptLineDraftEvent::Submitted => this.submit_composer(window, cx),
             },
         ));
 
-        let logs_search =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search logs\u{2026}"));
-        let logs_search_sub = cx.subscribe(&logs_search, |this, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                this.logs_query = this.logs_search.read(cx).value().to_string();
-                this.refilter_logs();
-                cx.notify();
-            }
-        });
-
-        let logs_source_picker = cx.new(|cx| {
-            ComboboxState::new(
-                SearchableVec::new(LOG_SOURCES.map(LogSource::label).to_vec()),
-                vec![],
-                window,
-                cx,
-            )
-            .multiple(true)
-            .searchable(false)
-        });
-        let logs_source_picker_sub = cx.subscribe(
-            &logs_source_picker,
-            |this, _, event: &ComboboxEvent<SearchableVec<&'static str>>, cx| {
-                if let ComboboxEvent::Change(labels) = event {
-                    this.logs_sources = LOG_SOURCES
-                        .into_iter()
-                        .filter(|source| labels.contains(&source.label()))
-                        .collect();
-                    this.refilter_logs();
-                    cx.notify();
-                }
-            },
-        );
+        let logs_page = cx.new(|cx| LogsPage::new(window, cx, logging::dir()));
 
         let line_player = cx.new(|_| ClipPlayer::new());
         let line_player_sub = cx.observe(&line_player, |_, _, cx| cx.notify());
 
-        let this = cx.entity().downgrade();
         let window_close = this.clone();
         window.on_window_should_close(cx, move |_, cx| {
             let saved = window_close
@@ -1377,22 +1227,9 @@ impl BedubApp {
             settings_path,
             settings_drag_speed,
             settings_focus: cx.focus_handle(),
-            logs_open: false,
-            logs_focus: cx.focus_handle(),
+            logs_page,
             changelog_open: false,
             changelog_focus: cx.focus_handle(),
-            logs_search,
-            logs_query: String::new(),
-            logs_dir: logging::dir(),
-            logs_levels: [true; 3],
-            logs_source_picker,
-            logs_sources: Vec::new(),
-            logs_entries: Vec::new(),
-            logs_loading: false,
-            logs_visible: Vec::new(),
-            logs_scroll: VirtualListScrollHandle::new(),
-            logs_sub: None,
-            logs_generation: 0,
             history: History::new(),
             update_available: None,
             update_phase: update::Phase::Ready,
@@ -1413,11 +1250,7 @@ impl BedubApp {
             synthesis_dir: app_data_dir().join("synthesis"),
             open_test_voice: logging::open_file,
             composer: Composer {
-                start,
-                end,
-                text,
-                typing: crate::transliterate::LatinTyping::default(),
-                voice: None,
+                draft,
                 editing: None,
                 error: None,
             },
@@ -1430,8 +1263,6 @@ impl BedubApp {
             _search_sub: search_sub,
             _composer_subs: composer_subs,
             _line_player_sub: line_player_sub,
-            _logs_search_sub: logs_search_sub,
-            _logs_source_picker_sub: logs_source_picker_sub,
             _settings_drag_speed_sub: settings_drag_speed_sub,
         }
     }
@@ -1515,15 +1346,14 @@ impl BedubApp {
         self.persist_settings(cx);
     }
 
-    /// Whether the Sinhala fields transliterate typed Latin.
+    /// Whether the Sinhala text fields transliterate typed Latin.
     pub(crate) fn sinhala_input(&self) -> bool {
         self.settings.sinhala_input
     }
 
-    /// Switches both Sinhala fields between transliteration and plain Latin.
+    /// Switches every Sinhala text field between transliteration and plain Latin.
     pub(crate) fn set_sinhala_input(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.settings.sinhala_input = enabled;
-        self.composer.typing.reset();
         self.persist_settings(cx);
     }
 
@@ -1535,11 +1365,8 @@ impl BedubApp {
         }
         self.settings.time_field_drag_speed = speed;
         self.composer
-            .start
-            .update(cx, |state, cx| state.set_drag_speed(speed, cx));
-        self.composer
-            .end
-            .update(cx, |state, cx| state.set_drag_speed(speed, cx));
+            .draft
+            .update(cx, |draft, cx| draft.set_drag_speed(speed, cx));
         self.persist_settings(cx);
     }
 
@@ -1693,9 +1520,9 @@ impl BedubApp {
         }
         self.rebuild_script_row_sizes();
         self.reset_composer(window, cx);
-        window.focus(&self.composer.text.read(cx).focus_handle(cx), cx);
+        window.focus(&self.composer.draft.read(cx).focus_handle(cx), cx);
         self.settings_open = false;
-        self.close_logs();
+        self.close_logs(cx);
         self.error = None;
     }
 
@@ -1723,8 +1550,8 @@ impl BedubApp {
     }
 
     /// The screen the app is showing, in the shape history records.
-    fn current_location(&self) -> Location {
-        if self.logs_open {
+    fn current_location(&self, cx: &App) -> Location {
+        if self.logs_page.read(cx).is_open() {
             Location::Logs
         } else if self.changelog_open {
             Location::Changelog
@@ -1762,7 +1589,7 @@ impl BedubApp {
     ) -> bool {
         let leaving_editor = self.open_script.is_some()
             && !self.settings_open
-            && !self.logs_open
+            && !self.logs_page.read(cx).is_open()
             && !self.changelog_open
             && !matches!(location, Location::Editor(id)
                 if self.open_script.as_ref().is_some_and(|open| &open.project().id == id));
@@ -1770,7 +1597,7 @@ impl BedubApp {
             self.stop_line_playback(cx);
         }
         if !matches!(location, Location::Logs) {
-            self.close_logs();
+            self.close_logs(cx);
         }
         if !matches!(location, Location::Changelog) {
             self.changelog_open = false;
@@ -1832,7 +1659,7 @@ impl BedubApp {
 
     /// Navigates to a location, saving the Script first and clearing the Forward trail.
     fn navigate_to(&mut self, location: Location, window: &mut Window, cx: &mut Context<Self>) {
-        if self.current_location() == location {
+        if self.current_location(cx) == location {
             return;
         }
         if !self.save_script() {
@@ -1884,136 +1711,21 @@ impl BedubApp {
     fn show_changelog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.changelog_open = true;
         self.settings_open = false;
-        self.close_logs();
+        self.close_logs(cx);
         self.error = None;
         window.focus(&self.changelog_focus, cx);
         cx.notify();
     }
 
-    /// Starts loading the newest entries off the UI thread and focuses the page; the
-    /// live feed starts once that snapshot lands.
     fn show_logs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_open = false;
-        self.logs_open = true;
         self.error = None;
-        // Subscribe before reading, so an entry written during the read still reaches the page.
-        self.logs_sub = Some(logging::subscribe());
-        self.logs_entries.clear();
-        self.logs_visible.clear();
-        self.logs_scroll.set_offset(point(px(0.), px(0.)));
-        self.logs_loading = true;
-        self.logs_generation += 1;
-        let generation = self.logs_generation;
-        let dir = self.logs_dir.clone();
-        cx.spawn(async move |this, cx| {
-            // Reading every kept file can be megabytes, so it never blocks the UI thread.
-            let entries = cx
-                .background_executor()
-                .spawn(async move { logging::read_recent(&dir, logging::RECENT_LIMIT) })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                if this.logs_generation != generation {
-                    return;
-                }
-                // shortcut: an entry written while the read scanned its file can show in
-                // both this snapshot and the feed; the two only overlap during a load.
-                this.logs_entries = entries;
-                this.logs_loading = false;
-                this.refilter_logs();
-                // Start the feed after the snapshot lands, so it appends behind it.
-                this.start_logs_tail(cx);
-                cx.notify();
-            });
-        })
-        .detach();
-        window.focus(&self.logs_focus, cx);
+        self.logs_page.update(cx, |page, cx| page.open(window, cx));
         cx.notify();
     }
 
-    fn close_logs(&mut self) {
-        if self.logs_open {
-            self.logs_open = false;
-            // The running load or tail task sees the new generation and stops.
-            self.logs_generation += 1;
-            self.logs_sub = None;
-            self.logs_loading = false;
-            self.logs_entries.clear();
-            self.logs_visible.clear();
-        }
-    }
-
-    /// Appends entries written while the page is open, keeping the in-memory window bounded.
-    fn start_logs_tail(&mut self, cx: &mut Context<Self>) {
-        self.logs_generation += 1;
-        let generation = self.logs_generation;
-        cx.spawn(async move |this, cx| loop {
-            cx.background_executor()
-                .timer(Duration::from_millis(250))
-                .await;
-            let keep = this
-                .update(cx, |this, cx| {
-                    if this.logs_generation != generation {
-                        return false;
-                    }
-                    let Some(sub) = &this.logs_sub else {
-                        return false;
-                    };
-                    let mut changed = false;
-                    while let Ok(entry) = sub.try_recv() {
-                        this.logs_entries.push(entry);
-                        changed = true;
-                    }
-                    if changed {
-                        let excess = this
-                            .logs_entries
-                            .len()
-                            .saturating_sub(logging::RECENT_LIMIT);
-                        if excess > 0 {
-                            this.logs_entries.drain(..excess);
-                        }
-                        this.refilter_logs();
-                        cx.notify();
-                    }
-                    true
-                })
-                .unwrap_or(false);
-            if !keep {
-                break;
-            }
-        })
-        .detach();
-    }
-
-    /// Whether the Source selection narrows the Log: some but not all Log sources.
-    fn log_source_filter_active(&self) -> bool {
-        !self.logs_sources.is_empty() && self.logs_sources.len() < LOG_SOURCES.len()
-    }
-
-    fn refilter_logs(&mut self) {
-        let query = self.logs_query.to_lowercase();
-        let levels = self.logs_levels;
-        let source_filter = self.log_source_filter_active();
-        let sources = self.logs_sources.clone();
-        self.logs_visible = self
-            .logs_entries
-            .iter()
-            .enumerate()
-            .rev()
-            .filter(|(_, entry)| levels[entry.level.index()])
-            .filter(|(_, entry)| !source_filter || sources.contains(&entry.source))
-            .filter(|(_, entry)| query.is_empty() || entry.matches(&query))
-            .map(|(index, _)| index)
-            .collect();
-    }
-
-    fn reset_log_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.logs_levels = [true; 3];
-        self.logs_sources.clear();
-        self.logs_source_picker.update(cx, |picker, cx| {
-            picker.set_selected_values(&[], window, cx);
-        });
-        self.refilter_logs();
-        cx.notify();
+    fn close_logs(&mut self, cx: &mut Context<Self>) {
+        self.logs_page.update(cx, |page, cx| page.close(cx));
     }
 
     fn history_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2808,31 +2520,17 @@ impl BedubApp {
         let defaults =
             script::line_defaults(&script, self.downloaded_voice_names().first().copied());
         self.composer.editing = None;
-        self.composer.voice = defaults.voice;
-        self.set_composer_fields(defaults.start_ms, defaults.end_ms, "", window, cx);
-    }
-
-    fn set_composer_fields(
-        &mut self,
-        start: u64,
-        end: u64,
-        text: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.composer.typing.reset();
         self.composer.error = None;
-        self.composer
-            .start
-            .update(cx, |state, cx| state.set_ms(start, cx));
-        let start_ms = self.composer.start.read(cx).ms();
-        self.composer.end.update(cx, |state, cx| {
-            state.set_min_ms(start_ms, cx);
-            state.set_ms(end, cx);
+        self.composer.draft.update(cx, |draft, cx| {
+            draft.set_fields(
+                defaults.start_ms,
+                defaults.end_ms,
+                "",
+                defaults.voice,
+                window,
+                cx,
+            )
         });
-        self.composer
-            .text
-            .update(cx, |state, cx| state.set_value(text, window, cx));
     }
 
     /// Loads a Script line into the composer so Enter updates it in place.
@@ -2849,11 +2547,11 @@ impl BedubApp {
             return;
         };
         self.composer.editing = Some(index);
-        self.composer.voice = line.voice.clone();
-        // An untimed line from an older build opens with a new line's two seconds.
-        let (start, end) = script::editable_times(&line);
-        self.set_composer_fields(start, end, &line.text, window, cx);
-        window.focus(&self.composer.text.read(cx).focus_handle(cx), cx);
+        self.composer.error = None;
+        self.composer
+            .draft
+            .update(cx, |draft, cx| draft.load_line(&line, window, cx));
+        window.focus(&self.composer.draft.read(cx).focus_handle(cx), cx);
         cx.notify();
     }
 
@@ -2862,7 +2560,7 @@ impl BedubApp {
             return;
         }
         self.reset_composer(window, cx);
-        window.focus(&self.composer.text.read(cx).focus_handle(cx), cx);
+        window.focus(&self.composer.draft.read(cx).focus_handle(cx), cx);
         cx.notify();
     }
 
@@ -2871,10 +2569,7 @@ impl BedubApp {
         if self.open_script.is_none() || self.render_active() {
             return;
         }
-        let start = self.composer.start.read(cx).ms();
-        let end = self.composer.end.read(cx).ms();
-        let text = self.composer.text.read(cx).value().to_string();
-        let line = match script::line_from_fields(start, end, &text, self.composer.voice.clone()) {
+        let line = match self.composer.draft.read(cx).line(cx) {
             Ok(line) => line,
             Err(message) => {
                 self.composer.error = Some(message);
@@ -2915,7 +2610,7 @@ impl BedubApp {
         self.rebuild_script_row_sizes();
         self.save_after_change();
         self.reset_composer(window, cx);
-        window.focus(&self.composer.text.read(cx).focus_handle(cx), cx);
+        window.focus(&self.composer.draft.read(cx).focus_handle(cx), cx);
         cx.notify();
     }
 
@@ -2949,7 +2644,7 @@ impl BedubApp {
         match self.composer.editing {
             Some(editing) if editing == index => {
                 self.reset_composer(window, cx);
-                window.focus(&self.composer.text.read(cx).focus_handle(cx), cx);
+                window.focus(&self.composer.draft.read(cx).focus_handle(cx), cx);
             }
             Some(editing) if editing > index => self.composer.editing = Some(editing - 1),
             _ => {}
@@ -3069,7 +2764,7 @@ impl BedubApp {
         if event.keystroke.key != "escape" {
             return;
         }
-        if self.settings_open || self.logs_open || self.changelog_open {
+        if self.settings_open || self.logs_page.read(cx).is_open() || self.changelog_open {
             self.history_back(window, cx);
         } else if self.open_script.is_some() {
             self.clear_composer(window, cx);
@@ -3595,303 +3290,6 @@ impl BedubApp {
             .child(header)
             .child(body)
             .into_any_element()
-    }
-
-    /// The Logs page: filters over a virtualized list of the newest entries.
-    fn logs_page(&self, cx: &mut Context<Self>) -> AnyElement {
-        let count = if self.logs_visible.len() == self.logs_entries.len() {
-            format!("{} entries", self.logs_entries.len())
-        } else {
-            format!(
-                "{} of {} entries",
-                self.logs_visible.len(),
-                self.logs_entries.len()
-            )
-        };
-
-        let header = page_header(cx)
-            .id("logs-header")
-            .child(page_identity(cx, "Logs", Some(count)))
-            .child(page_search(
-                Input::new(&self.logs_search)
-                    .id("logs-search")
-                    .bg(cx.theme().muted)
-                    .prefix(Icon::new(IconName::Search).text_color(cx.theme().muted_foreground)),
-            ))
-            .child(page_controls([
-                self.logs_filters(cx),
-                self.logs_more_actions(cx),
-            ]));
-
-        let body = if self.logs_loading {
-            Self::logs_empty_state(cx, "Loading log\u{2026}")
-        } else if self.logs_visible.is_empty() {
-            let empty = if self.logs_entries.is_empty() {
-                "No log entries yet."
-            } else {
-                "No entries match these filters."
-            };
-            Self::logs_empty_state(cx, empty)
-        } else {
-            let sizes: Rc<Vec<Size<Pixels>>> = Rc::new(
-                (0..self.logs_visible.len())
-                    .map(|_| size(px(0.), px(LOG_ROW_HEIGHT)))
-                    .collect(),
-            );
-            let list = v_virtual_list(
-                cx.entity(),
-                "logs-list",
-                sizes,
-                move |this, range, _, cx| range.filter_map(|ix| this.log_row(ix, cx)).collect(),
-            )
-            .track_scroll(&self.logs_scroll);
-            div()
-                .relative()
-                .flex_1()
-                .min_h(px(0.))
-                .child(list)
-                .child(
-                    Scrollbar::vertical(&self.logs_scroll)
-                        .id("logs-scrollbar")
-                        .viewport_from_layout(),
-                )
-                .into_any_element()
-        };
-
-        div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .font_weight(BODY_WEIGHT)
-            .overflow_hidden()
-            .track_focus(&self.logs_focus)
-            .child(header)
-            .when_some(self.error.clone(), |this, error| {
-                this.child(page_error(cx, error))
-            })
-            .child(body)
-            .into_any_element()
-    }
-
-    fn logs_empty_state(cx: &App, text: &str) -> AnyElement {
-        div()
-            .flex_1()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                Label::new(text)
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground),
-            )
-            .into_any_element()
-    }
-
-    /// The Logs page's filters, in a popover because level and source are two families.
-    fn logs_filters(&self, cx: &mut Context<Self>) -> AnyElement {
-        let source_active = self.log_source_filter_active();
-        let active = self.logs_levels.iter().filter(|enabled| !**enabled).count()
-            + usize::from(source_active);
-        let label = if active == 0 {
-            "Filters".to_owned()
-        } else {
-            format!("Filters ({active})")
-        };
-
-        let trigger = Button::new("logs-filters")
-            .ghost()
-            .icon(IconName::Funnel)
-            .label(label)
-            .selected(active > 0)
-            .tooltip("Filters");
-
-        let footer = div()
-            .id("logs-filters-footer")
-            .test_support()
-            .flex()
-            .items_center()
-            .justify_end()
-            .mx(px(-POPOVER_PADDING))
-            .mb(px(-POPOVER_PADDING))
-            .rounded_b(cx.theme().radius)
-            .bg(cx.theme().secondary)
-            .border_t_1()
-            .border_color(cx.theme().border)
-            .px_4()
-            .py_3()
-            .child(
-                Button::new("logs-filters-reset")
-                    .outline()
-                    .label("Reset")
-                    .disabled(active == 0)
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.reset_log_filters(window, cx)),
-                    ),
-            );
-
-        let panel = div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .w_full()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        Label::new("Level".to_owned())
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground),
-                    )
-                    .child(self.level_toggles(cx)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        Label::new("Source".to_owned())
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground),
-                    )
-                    .child(self.source_picker()),
-            )
-            .child(footer);
-
-        Popover::new("logs-filters-popover")
-            .anchor(Anchor::TopRight)
-            .w(px(FILTERS_WIDTH))
-            .trigger(trigger)
-            .child(panel)
-            .into_any_element()
-    }
-
-    /// The Logs page's secondary actions, in the Page header's overflow menu.
-    fn logs_more_actions(&self, cx: &mut Context<Self>) -> AnyElement {
-        let app = cx.entity();
-        Button::new("logs-more-actions")
-            .ghost()
-            .icon(IconName::Ellipsis)
-            .tooltip("More actions")
-            .accessibility_label("More actions")
-            // The trigger is the last control on the bar, so the menu grows leftwards.
-            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
-                let open = app.clone();
-                menu.min_w(px(ACTION_MENU_WIDTH))
-                    .item(PopupMenuItem::new("Open folder").on_click(move |_, _, cx| {
-                        open.update(cx, |this, _| this.open_log_folder());
-                    }))
-            })
-            .into_any_element()
-    }
-
-    fn level_toggles(&self, cx: &mut Context<Self>) -> ButtonGroup {
-        let app = cx.entity();
-        let mut group = ButtonGroup::new("log-levels")
-            .multiple(true)
-            .w_full()
-            .bg(cx.theme().muted)
-            .rounded(cx.theme().radius);
-        for level in [LogLevel::Error, LogLevel::Warn, LogLevel::Info] {
-            let index = level.index();
-            let app = app.clone();
-            group = group.child(
-                Button::new(format!("log-level-{index}"))
-                    .label(level.label())
-                    .ghost()
-                    .flex_1()
-                    // Equal shares are narrower than a default button; trim the sides, not the text.
-                    .min_w_0()
-                    .px_0p5()
-                    .selected(self.logs_levels[index])
-                    .on_click(move |_, _, cx| {
-                        app.update(cx, |this, cx| {
-                            this.logs_levels[index] = !this.logs_levels[index];
-                            this.refilter_logs();
-                            cx.notify();
-                        });
-                    }),
-            );
-        }
-        group
-    }
-
-    fn source_picker(&self) -> impl IntoElement {
-        div().id("log-sources").test_support().w_full().h_8().child(
-            Combobox::new(&self.logs_source_picker)
-                .placeholder("All sources")
-                .cleanable(true)
-                .w_full(),
-        )
-    }
-
-    fn log_row(&self, index: usize, cx: &App) -> Option<AnyElement> {
-        let entry = self.logs_entries.get(*self.logs_visible.get(index)?)?;
-        let level_color = match entry.level {
-            LogLevel::Error => cx.theme().danger,
-            LogLevel::Warn => cx.theme().warning,
-            LogLevel::Info => cx.theme().muted_foreground,
-        };
-        let time = chrono::Local
-            .timestamp_millis_opt(entry.time)
-            .single()
-            .map(|time| time.format("%m-%d %H:%M:%S").to_string())
-            .unwrap_or_else(|| entry.time.to_string());
-
-        let mut message = entry.message.clone();
-        if let Some(project) = &entry.project {
-            message.push_str(&format!("  \u{00b7}  project {project}"));
-        }
-        if let Some(model) = &entry.model {
-            message.push_str(&format!("  \u{00b7}  {model}"));
-        }
-
-        Some(
-            div()
-                .flex()
-                .items_center()
-                .gap_3()
-                .w_full()
-                .h(px(LOG_ROW_HEIGHT))
-                .px_4()
-                .border_b_1()
-                .border_color(cx.theme().border)
-                .text_sm()
-                .child(
-                    Label::new(time)
-                        .w(px(120.))
-                        .font_family(STATUS_FONT)
-                        .text_color(cx.theme().muted_foreground)
-                        .whitespace_nowrap(),
-                )
-                .child(
-                    Label::new(entry.level.label())
-                        .w(px(44.))
-                        .text_color(level_color),
-                )
-                .child(
-                    Label::new(entry.source.label())
-                        .w(px(72.))
-                        .text_color(cx.theme().muted_foreground)
-                        .whitespace_nowrap(),
-                )
-                .child(
-                    Label::new(message)
-                        .flex_1()
-                        .min_w(px(0.))
-                        .whitespace_nowrap()
-                        .overflow_hidden(),
-                )
-                .into_any_element(),
-        )
-    }
-
-    fn open_log_folder(&mut self) {
-        if let Err(error) = logging::open_folder(&self.logs_dir) {
-            tracing::error!(source = "app", "Could not open the log folder: {}", error);
-        }
     }
 
     fn open_model_info_dialog(
@@ -4864,23 +4262,45 @@ impl BedubApp {
     fn composer_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let locked = self.render_active();
         let downloaded = self.downloaded_voice_names();
-        let voice = voice_select_label(
-            "composer-voice-dot",
-            self.composer.voice.as_deref(),
-            &downloaded,
-        );
-        let app = cx.entity();
         let danger = cx.theme().danger;
-        let text = self.composer.text.read(cx);
-        let empty = text.value().trim().is_empty();
+        let empty = self.composer.draft.read(cx).text(cx).trim().is_empty();
         let message = self.composer.error.clone();
         let submit_label = if self.composer.editing.is_some() {
             "Save Changes"
         } else {
             "Add line"
         };
-        let (mode_label, mode_tooltip, mode_accessibility) =
-            input_mode_toggle(self.settings.sinhala_input);
+        let controls = script_line_draft::controls(
+            &self.composer.draft,
+            ControlsOptions {
+                start_id: "composer-start",
+                end_id: "composer-end",
+                voice_id: "composer-voice",
+                voice_dot_id: "composer-voice-dot",
+                input_mode_id: "composer-input-mode",
+                disabled: locked,
+                // The composer sits on the bottom edge, so the menu grows upwards.
+                voice_anchor: Anchor::BottomLeft,
+                fill_voice: false,
+                sinhala_input: self.settings.sinhala_input,
+                downloaded: &downloaded,
+            },
+            cx,
+        )
+        .gap_1()
+        .px_2()
+        .pb_2()
+        .child(div().flex_1())
+        .child(
+            Button::new("composer-submit")
+                .primary()
+                .icon(IconName::ArrowUp)
+                .rounded_full_style(cx)
+                .disabled(empty || locked)
+                .tooltip(submit_label)
+                .accessibility_label(submit_label)
+                .on_click(cx.listener(|this, _, window, cx| this.submit_composer(window, cx))),
+        );
 
         div()
             .px_4()
@@ -4898,107 +4318,15 @@ impl BedubApp {
                     .border_color(cx.theme().border)
                     .rounded(cx.theme().radius)
                     .child(
-                        Textarea::new(&self.composer.text)
-                            .aria_label("Text")
+                        self.composer
+                            .draft
+                            .read(cx)
+                            .textarea(cx)
                             .appearance(false)
                             .bordered(false)
-                            .w_full()
-                            .font_family(SINHALA_FONT)
                             .disabled(locked),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .px_2()
-                            .pb_2()
-                            .child(Self::composer_time_input(
-                                &self.composer.start,
-                                "composer-start",
-                                "Start",
-                                locked,
-                            ))
-                            .child(Self::composer_time_input(
-                                &self.composer.end,
-                                "composer-end",
-                                "End",
-                                locked,
-                            ))
-                            .child(
-                                div().w(px(VOICE_COLUMN_WIDTH)).flex_none().child(
-                                    Button::new("composer-voice")
-                                        .child(voice)
-                                        .w_full()
-                                        .justify_start()
-                                        .dropdown_caret(true)
-                                        .tooltip("Voice")
-                                        .accessibility_label("Voice")
-                                        .disabled(locked)
-                                        // The composer sits on the bottom edge, so the
-                                        // menu grows upwards from the button.
-                                        .dropdown_menu_with_anchor(
-                                            Anchor::BottomLeft,
-                                            move |menu, _, cx| {
-                                                let names = app.read_with(cx, |app, _| {
-                                                    app.downloaded_voice_names()
-                                                });
-                                                let mut menu = menu.min_w(px(VOICE_COLUMN_WIDTH));
-                                                if names.is_empty() {
-                                                    return menu.item(
-                                                        PopupMenuItem::new("No downloaded voices")
-                                                            .disabled(true),
-                                                    );
-                                                }
-                                                for name in names {
-                                                    let app = app.clone();
-                                                    let chosen = name.to_owned();
-                                                    menu =
-                                                        menu.item(voice_menu_item(name).on_click(
-                                                            move |_, _, cx| {
-                                                                app.update(cx, |this, cx| {
-                                                                    this.composer.voice =
-                                                                        Some(chosen.clone());
-                                                                    cx.notify();
-                                                                });
-                                                            },
-                                                        ));
-                                                }
-                                                menu
-                                            },
-                                        ),
-                                ),
-                            )
-                            .child(
-                                input_mode_button("composer-input-mode")
-                                    .label(mode_label)
-                                    .tooltip(mode_tooltip)
-                                    .accessibility_label(mode_accessibility)
-                                    .disabled(locked)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        let enabled = !this.settings.sinhala_input;
-                                        this.set_sinhala_input(enabled, cx);
-                                        // The click moved focus off the field; keep typing.
-                                        window.focus(
-                                            &this.composer.text.read(cx).focus_handle(cx),
-                                            cx,
-                                        );
-                                    })),
-                            )
-                            .child(div().flex_1())
-                            .child(
-                                Button::new("composer-submit")
-                                    .primary()
-                                    .icon(IconName::ArrowUp)
-                                    .rounded_full_style(cx)
-                                    .disabled(empty || locked)
-                                    .tooltip(submit_label)
-                                    .accessibility_label(submit_label)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.submit_composer(window, cx)
-                                    })),
-                            ),
-                    )
+                    .child(controls)
                     .when_some(message, |this, message| {
                         this.child(
                             div()
@@ -5010,18 +4338,6 @@ impl BedubApp {
                         )
                     }),
             )
-            .into_any_element()
-    }
-
-    fn composer_time_input(
-        state: &Entity<TimeInputState>,
-        id: &'static str,
-        label: &'static str,
-        disabled: bool,
-    ) -> AnyElement {
-        div()
-            .flex_none()
-            .child(TimeInput::new(state, id, label).disabled(disabled))
             .into_any_element()
     }
 
@@ -5520,8 +4836,11 @@ fn update_primary_button(app: Entity<BedubApp>, phase: &update::Phase) -> AnyEle
 
 impl Render for BedubApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let content = if self.logs_open {
-            self.logs_page(cx)
+        let content = if self.logs_page.read(cx).is_open() {
+            div()
+                .size_full()
+                .child(self.logs_page.clone())
+                .into_any_element()
         } else if self.changelog_open {
             self.changelog_page(cx)
         } else if self.settings_open {
@@ -6058,6 +5377,50 @@ fn ago(timestamp: u64) -> String {
 }
 
 #[cfg(test)]
+impl BedubApp {
+    /// Keeps direct owner tests off the user's real settings file.
+    pub(crate) fn test_set_settings_path(&mut self, path: PathBuf) {
+        self.settings_path = path;
+    }
+
+    /// Gives the app an active Render batch, so a field can observe the render lock.
+    pub(crate) fn test_set_render_active(&mut self, active: bool) {
+        if !active {
+            self.open_script = None;
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "bedub-render-lock-{}-{}",
+            std::process::id(),
+            crate::project::now_millis()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let store = crate::project::Store::at(dir.clone());
+        let project = store
+            .create("Render lock", &dir)
+            .expect("create test project");
+        let mut open = crate::open_script::OpenScript::open(&store, &project);
+        open.test_set_state(
+            Vec::new(),
+            Vec::new(),
+            Some(crate::open_script::RenderBatch {
+                project_id: project.id.clone(),
+                kind: crate::open_script::RenderKind::All,
+                lines: vec![crate::open_script::RenderedLine {
+                    index: 0,
+                    job: Some(1),
+                    model: None,
+                    state: crate::open_script::RenderedState::Queued,
+                }],
+                jobs: vec![1],
+            }),
+        );
+        self.open_script = Some(open);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::{
         app_menus, bind_keys, can_test_voice, grid_cols, has_unfinished_downloads, queue_actions,
@@ -6086,9 +5449,9 @@ mod tests {
             ClickOptions, ElementSnapshot, TestAppContextExt as _, TestEventExt as _,
             TestQueryExt as _, TestWindowExt as _,
         },
-        AnyWindowHandle, AppContext as _, ElementId, Entity, Focusable as _, InputEvent as _,
-        MouseButton, MouseDownEvent, MouseUpEvent, NavigationDirection, ScrollDelta,
-        TestAppContext, WindowOptions,
+        AnyWindowHandle, AppContext as _, ElementId, Entity, InputEvent as _, MouseButton,
+        MouseDownEvent, MouseUpEvent, NavigationDirection, ScrollDelta, TestAppContext,
+        WindowOptions,
     };
     use std::{
         fs,
@@ -6586,17 +5949,24 @@ mod tests {
         fs::write(dir.join("bedub.2026-12-18.jsonl"), lines).unwrap();
 
         let (window, app) = open_bedub(cx);
-        app.update(cx, |app, _| app.logs_dir = dir.clone());
+        app.update(cx, |app, cx| {
+            app.logs_page
+                .update(cx, |page, _| page.set_dir(dir.clone()));
+        });
 
         cx.update_window(window, |_, window, cx| {
             open_menu(window, cx, "Help");
             window.within("popup-menu").click(1usize, cx); // Changelog, Logs
         })
         .unwrap();
-        cx.wait_for(window, UI_TIMEOUT, |_, cx| app.read(cx).logs_open)
-            .await;
-        cx.wait_for(window, UI_TIMEOUT, |_, cx| !app.read(cx).logs_loading)
-            .await;
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| {
+            app.read(cx).logs_page.read(cx).is_open()
+        })
+        .await;
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| {
+            !app.read(cx).logs_page.read(cx).is_loading()
+        })
+        .await;
         (window, app, dir)
     }
 
@@ -11919,6 +11289,63 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    async fn rechoosing_the_current_voice_clears_the_end_refusal(cx: &mut TestAppContext) {
+        let (window, app, dir, project) =
+            open_bedub_with_project(cx, "line-dialog-same-voice-clears-end");
+        let root =
+            std::env::temp_dir().join(format!("bedub-dialog-same-voice-end-{}", now_millis()));
+        store_test_voice_model(&app, &root, cx);
+        open_editor_with_script(
+            cx,
+            window,
+            &app,
+            &project,
+            &[ScriptLine {
+                text: "Hello".to_owned(),
+                start_ms: Some(0),
+                end_ms: Some(2_000),
+                voice: Some("Sanjaya".to_owned()),
+            }],
+        );
+        open_line_dialog(cx, window, 0);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("line-dialog-end-seconds", cx);
+            window.press("down", cx);
+            window.press("down", cx);
+            window.click("line-dialog-update", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("line-dialog-end-error").description(),
+                Some("The end time must come after the start time.")
+            );
+            window.click("line-dialog-voice", cx);
+            window.render_frame(cx);
+            window.within("popup-menu").click(0usize, cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            window.try_find("popup-menu").is_none()
+        })
+        .await;
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("line-dialog-end-error").is_none(),
+                "re-choosing the current Voice clears the End refusal"
+            );
+            window.press("escape", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let stored =
+            cx.read(|cx| app.read(cx).open_script.as_ref().unwrap().project().script[0].clone());
+        assert_eq!(stored.end_ms, Some(2_000), "the refused edit is not saved");
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[gpui_kit::test]
     fn a_line_dialog_save_failure_stays_inline_under_the_fields(cx: &mut TestAppContext) {
         let (window, app, dir, project) = open_bedub_with_project(cx, "line-dialog-save-failure");
         open_editor_with_script(cx, window, &app, &project, &[downloaded_line("Hello")]);
@@ -13302,8 +12729,8 @@ mod tests {
             app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
             // Programmatic text skips transliteration; typing Latin is covered by
             // `typing_singlish_into_the_composer_writes_sinhala`.
-            let text = app.read(cx).composer.text.clone();
-            text.update(cx, |state, cx| state.set_value("First line", window, cx));
+            let text = app.read(cx).composer.draft.clone();
+            text.update(cx, |draft, cx| draft.set_text("First line", window, cx));
             window.press("enter", cx);
         })
         .unwrap();
@@ -13317,8 +12744,8 @@ mod tests {
                     .project()
                     .script
                     .clone(),
-                app.composer.start.read(cx).ms(),
-                app.composer.end.read(cx).ms(),
+                app.composer.draft.read(cx).start_ms(cx),
+                app.composer.draft.read(cx).end_ms(cx),
             )
         });
         assert_eq!(script.len(), 1);
@@ -13337,8 +12764,8 @@ mod tests {
                 drawn(window, "First line"),
                 "the new line appears in the Script list"
             );
-            let text = app.read(cx).composer.text.clone();
-            text.update(cx, |state, cx| state.set_value("Second line", window, cx));
+            let text = app.read(cx).composer.draft.clone();
+            text.update(cx, |draft, cx| draft.set_text("Second line", window, cx));
             window.press("enter", cx);
         })
         .unwrap();
@@ -13391,8 +12818,8 @@ mod tests {
             );
             app.update(cx, |app, cx| {
                 app.composer
-                    .text
-                    .update(cx, |state, cx| state.set_value("Updated line", window, cx));
+                    .draft
+                    .update(cx, |draft, cx| draft.set_text("Updated line", window, cx));
             });
             window.press("enter", cx);
         })
@@ -13433,8 +12860,8 @@ mod tests {
             window.click("script-line-0", cx);
             app.update(cx, |app, cx| {
                 app.composer
-                    .text
-                    .update(cx, |state, cx| state.set_value("Updated line", window, cx));
+                    .draft
+                    .update(cx, |draft, cx| draft.set_text("Updated line", window, cx));
             });
             window.click("composer-submit", cx);
         })
@@ -13485,7 +12912,9 @@ mod tests {
             app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
             window.input("Too early", cx);
             app.update(cx, |app, cx| {
-                app.composer.end.update(cx, |state, cx| state.set_ms(0, cx));
+                app.composer
+                    .draft
+                    .update(cx, |draft, cx| draft.set_end_ms(0, cx));
             });
             window.press("enter", cx);
         })
@@ -13647,12 +13076,12 @@ mod tests {
         cx.update_window(window, |_, window, cx| window.press("up", cx))
             .unwrap();
 
-        let start = cx.read(|cx| app.read(cx).composer.start.read(cx).ms());
+        let start = cx.read(|cx| app.read(cx).composer.draft.read(cx).start_ms(cx));
         assert_eq!(start, 1_000, "Up steps the selected seconds segment");
 
         cx.update_window(window, |_, window, cx| window.input("30", cx))
             .unwrap();
-        let start = cx.read(|cx| app.read(cx).composer.start.read(cx).ms());
+        let start = cx.read(|cx| app.read(cx).composer.draft.read(cx).start_ms(cx));
         assert_eq!(start, 30_000, "typing fills the selected segment");
 
         // The typed value completed the segment, so the selection advanced to millis.
@@ -13660,12 +13089,12 @@ mod tests {
             .unwrap();
         cx.update_window(window, |_, window, cx| window.press("backspace", cx))
             .unwrap();
-        let start = cx.read(|cx| app.read(cx).composer.start.read(cx).ms());
+        let start = cx.read(|cx| app.read(cx).composer.draft.read(cx).start_ms(cx));
         assert_eq!(start, 0, "Backspace resets one segment, not the field");
 
         cx.update_window(window, |_, window, cx| {
-            let text = app.read(cx).composer.text.clone();
-            text.update(cx, |state, cx| state.set_value("Timed line", window, cx));
+            let text = app.read(cx).composer.draft.clone();
+            text.update(cx, |draft, cx| draft.set_text("Timed line", window, cx));
         })
         .unwrap();
         cx.update_window(window, |_, window, cx| window.press("enter", cx))
@@ -13823,7 +13252,7 @@ mod tests {
         cx.update_window(window, |_, window, cx| window.drag(from, to, cx))
             .unwrap();
 
-        let start = cx.read(|cx| app.read(cx).composer.start.read(cx).ms());
+        let start = cx.read(|cx| app.read(cx).composer.draft.read(cx).start_ms(cx));
         assert_eq!(start, 30_000, "a 30px drag adds 30 seconds");
 
         let _ = fs::remove_dir_all(&dir);
@@ -13836,8 +13265,8 @@ mod tests {
         app.update(cx, |app, cx| {
             app.set_time_field_drag_speed(0.5, cx);
             app.composer
-                .start
-                .update(cx, |state, cx| state.set_ms(0, cx));
+                .draft
+                .update(cx, |draft, cx| draft.set_start_ms(0, cx));
         });
 
         let drag_composer_start = |cx: &mut TestAppContext| {
@@ -13850,7 +13279,7 @@ mod tests {
             let to = point(from.x + px(30.), from.y);
             cx.update_window(window, |_, window, cx| window.drag(from, to, cx))
                 .unwrap();
-            cx.read(|cx| app.read(cx).composer.start.read(cx).ms())
+            cx.read(|cx| app.read(cx).composer.draft.read(cx).start_ms(cx))
         };
 
         assert_eq!(
@@ -13861,8 +13290,8 @@ mod tests {
         app.update(cx, |app, cx| {
             app.set_time_field_drag_speed(2.0, cx);
             app.composer
-                .start
-                .update(cx, |state, cx| state.set_ms(0, cx));
+                .draft
+                .update(cx, |draft, cx| draft.set_start_ms(0, cx));
         });
         assert_eq!(
             drag_composer_start(cx),
@@ -13956,7 +13385,9 @@ mod tests {
             window.press("escape", cx);
             window.render_frame(cx);
             app.update(cx, |app, cx| {
-                app.composer.voice = None;
+                app.composer
+                    .draft
+                    .update(cx, |draft, cx| draft.set_voice(None, cx));
                 cx.notify();
             });
             window.render_frame(cx);
@@ -13966,7 +13397,9 @@ mod tests {
             );
             assert!(drawn_under(window, "composer-voice", "None"));
             app.update(cx, |app, cx| {
-                app.composer.voice = Some("Ghost".to_owned());
+                app.composer.draft.update(cx, |draft, cx| {
+                    draft.set_voice(Some("Ghost".to_owned()), cx)
+                });
                 cx.notify();
             });
             window.render_frame(cx);
@@ -13990,8 +13423,8 @@ mod tests {
         let (window, app, dir, project) = open_bedub_with_project(cx, "composer-clear");
         cx.update_window(window, |_, window, cx| {
             app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
-            let text = app.read(cx).composer.text.clone();
-            text.update(cx, |state, cx| state.set_value("Draft text", window, cx));
+            let text = app.read(cx).composer.draft.clone();
+            text.update(cx, |draft, cx| draft.set_text("Draft text", window, cx));
             window.press("escape", cx);
         })
         .unwrap();
@@ -13999,11 +13432,11 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             assert!(
-                app.read(cx).composer.text.read(cx).value().is_empty(),
+                app.read(cx).composer.draft.read(cx).text(cx).is_empty(),
                 "Escape clears the draft"
             );
-            let text = app.read(cx).composer.text.clone();
-            text.update(cx, |state, cx| state.set_value("Kept line", window, cx));
+            let text = app.read(cx).composer.draft.clone();
+            text.update(cx, |draft, cx| draft.set_text("Kept line", window, cx));
             window.press("enter", cx);
         })
         .unwrap();
@@ -14042,7 +13475,7 @@ mod tests {
         let (window, app, dir, project) = open_bedub_with_project(cx, "composer-transliteration");
         cx.update_window(window, |_, window, cx| {
             app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
-            let text = app.read(cx).composer.text.clone();
+            let text = app.read(cx).composer.draft.clone();
             window.focus(&text.read(cx).focus_handle(cx), cx);
         })
         .unwrap();
@@ -14054,7 +13487,7 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             assert_eq!(
-                app.read(cx).composer.text.read(cx).value().to_string(),
+                app.read(cx).composer.draft.read(cx).text(cx),
                 "අම්මා",
                 "typing Latin turns the word into Sinhala as it grows"
             );
@@ -14067,7 +13500,7 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             assert_eq!(
-                app.read(cx).composer.text.read(cx).value().to_string(),
+                app.read(cx).composer.draft.read(cx).text(cx),
                 "අම්ම",
                 "backspace rewinds the Latin word, not a Sinhala cluster"
             );
@@ -14080,7 +13513,7 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             assert_eq!(
-                app.read(cx).composer.text.read(cx).value().to_string(),
+                app.read(cx).composer.draft.read(cx).text(cx),
                 "අම්මx",
                 "English mode leaves Latin as typed"
             );
@@ -14102,7 +13535,7 @@ mod tests {
         let mut mode_width = None;
         cx.update_window(window, |_, window, cx| {
             app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
-            let text = app.read(cx).composer.text.clone();
+            let text = app.read(cx).composer.draft.clone();
             window.focus(&text.read(cx).focus_handle(cx), cx);
             window.render_frame(cx);
             mode_width = Some(window.find("composer-input-mode").bounds().size.width);
@@ -14127,7 +13560,7 @@ mod tests {
                 mode_width.unwrap(),
                 "switching labels does not change the Input mode toggle's width"
             );
-            let text = app.read(cx).composer.text.clone();
+            let text = app.read(cx).composer.draft.clone();
             assert!(
                 text.read(cx).focus_handle(cx).is_focused(window),
                 "the click leaves the caret in the text field"
@@ -14140,7 +13573,7 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             assert_eq!(
-                app.read(cx).composer.text.read(cx).value().to_string(),
+                app.read(cx).composer.draft.read(cx).text(cx),
                 "x",
                 "typing stays Latin in English mode"
             );
@@ -14307,7 +13740,6 @@ mod tests {
 
     #[gpui_kit::test]
     fn undo_and_redo_leave_the_composer_uncorrupted(cx: &mut TestAppContext) {
-        use gpui_kit::EntityInputHandler as _;
         let (window, app, dir, project) = open_bedub_with_project(cx, "composer-undo");
         cx.update_window(window, |_, window, cx| {
             app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
@@ -14315,17 +13747,16 @@ mod tests {
         .unwrap();
         for letter in ["a", "m", "m", "a", "a"] {
             cx.update_window(window, |_, window, cx| {
-                let text = app.read(cx).composer.text.clone();
-                text.update(cx, |state, cx| {
-                    state.replace_text_in_range(None, letter, window, cx);
+                let text = app.read(cx).composer.draft.clone();
+                text.update(cx, |draft, cx| {
+                    draft.replace_text_in_range(None, letter, window, cx);
                 });
             })
             .unwrap();
             cx.run_until_parked();
         }
-        let value = |cx: &mut TestAppContext| {
-            cx.read(|cx| app.read(cx).composer.text.read(cx).value().to_string())
-        };
+        let value =
+            |cx: &mut TestAppContext| cx.read(|cx| app.read(cx).composer.draft.read(cx).text(cx));
         assert_eq!(value(cx), "අම්මා");
 
         // The kit records each programmatic rewrite as its own atomic undo entry,
@@ -14355,9 +13786,9 @@ mod tests {
             .unwrap();
         cx.run_until_parked();
         cx.update_window(window, |_, window, cx| {
-            let text = app.read(cx).composer.text.clone();
-            text.update(cx, |state, cx| {
-                state.replace_text_in_range(None, "b", window, cx);
+            let text = app.read(cx).composer.draft.clone();
+            text.update(cx, |draft, cx| {
+                draft.replace_text_in_range(None, "b", window, cx);
             });
         })
         .unwrap();
@@ -14382,7 +13813,10 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            cx.read(|cx| app.read(cx).composer.voice.clone()),
+            cx.read(|cx| {
+                let app = app.read(cx);
+                app.composer.draft.read(cx).voice().map(str::to_owned)
+            }),
             Some(models::CATALOGUE[0].voice.name.to_owned()),
             "the first downloaded Voice is offered"
         );
@@ -14398,7 +13832,7 @@ mod tests {
             let app = app.read(cx);
             (
                 app.open_script.as_ref().unwrap().project().script.clone(),
-                app.composer.voice.clone(),
+                app.composer.draft.read(cx).voice().map(str::to_owned),
             )
         });
         assert_eq!(
@@ -15362,8 +14796,10 @@ mod tests {
     #[gpui_kit::test]
     async fn logs_error_sits_below_the_page_header(cx: &mut TestAppContext) {
         let (window, app, dir) = open_logs_page(cx, "error").await;
-        app.update(cx, |app, _| {
-            app.error = Some("Could not read the log.".to_owned());
+        app.update(cx, |app, cx| {
+            app.logs_page.update(cx, |page, cx| {
+                page.set_error(Some("Could not read the log.".to_owned()), cx)
+            });
         });
 
         cx.update_window(window, |_, window, cx| {
@@ -15413,11 +14849,15 @@ mod tests {
     async fn logs_list_keeps_its_scroll_on_redraw(cx: &mut TestAppContext) {
         let (window, app, dir) = open_logs_page(cx, "scroll").await;
         cx.simulate_window_resize(window, size(px(1024.), px(700.)));
-        app.update(cx, |app, _| {
-            app.logs_entries = (0..200)
-                .map(|n| LogEntry::new(LogLevel::Info, LogSource::App, format!("line {n}")))
-                .collect();
-            app.refilter_logs();
+        app.update(cx, |app, cx| {
+            app.logs_page.update(cx, |page, cx| {
+                page.set_entries(
+                    (0..200)
+                        .map(|n| LogEntry::new(LogLevel::Info, LogSource::App, format!("line {n}")))
+                        .collect(),
+                    cx,
+                )
+            });
         });
 
         cx.update_window(window, |_, window, cx| {
@@ -15426,19 +14866,22 @@ mod tests {
         })
         .unwrap();
 
-        let handle = cx.read(|cx| app.read(cx).logs_scroll.clone());
+        let handle = cx.read(|cx| app.read(cx).logs_page.read(cx).scroll_handle());
         assert!(
             handle.max_offset().y > px(0.),
             "the list drives the page's scroll handle"
         );
 
-        app.update(cx, |app, _| {
-            app.logs_scroll.set_offset(point(px(0.), px(-112.)));
+        app.update(cx, |app, cx| {
+            app.logs_page
+                .read(cx)
+                .scroll_handle()
+                .set_offset(point(px(0.), px(-112.)));
         });
         cx.update_window(window, |_, window, cx| window.render_frame(cx))
             .unwrap();
         assert_eq!(
-            cx.read(|cx| app.read(cx).logs_scroll.offset().y),
+            cx.read(|cx| app.read(cx).logs_page.read(cx).scroll_handle().offset().y),
             px(-112.),
             "a redraw keeps the scrolled position"
         );
@@ -16312,6 +15755,18 @@ mod tests {
             assert!(
                 view.read(cx).text_disabled(cx),
                 "the text field is disabled while a job runs"
+            );
+            assert_eq!(
+                window.find("test-voice-input-mode").disabled(),
+                Some(true),
+                "the Input mode toggle is disabled while a job runs"
+            );
+            let sinhala = app.read(cx).sinhala_input();
+            window.click("test-voice-input-mode", cx);
+            assert_eq!(
+                app.read(cx).sinhala_input(),
+                sinhala,
+                "clicking the disabled Input mode toggle does not change Input mode"
             );
             assert_eq!(
                 window

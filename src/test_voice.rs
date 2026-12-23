@@ -9,10 +9,8 @@ use gpui_kit::{
     assets::IconName,
     component::{
         button::{Button, ButtonVariants as _},
-        input::{InputEditsEvent, InputEvent, Textarea, TextareaState},
         label::Label,
         progress::ProgressCircle,
-        slider::{SliderEvent, SliderState, SliderValue},
         ActiveTheme as _, Disableable as _, Icon,
     },
     prelude::*,
@@ -20,11 +18,9 @@ use gpui_kit::{
 };
 
 use crate::{
-    app::{
-        dialog_footer, input_mode_button, BedubApp, BODY_WEIGHT, DIALOG_PADDING, SINHALA_FONT,
-        STATUS_FONT,
-    },
-    player::{self, player_box, ClipPlayer, PlayerView},
+    app::{dialog_footer, BedubApp, BODY_WEIGHT, DIALOG_PADDING, STATUS_FONT},
+    player::{self, ClipPlayer, PanelClip, PlayerPanel, PlayerPanelView},
+    sinhala_field::{self, SinhalaField, SinhalaFieldEvent},
     synthesis::{self, JobState},
     wav,
 };
@@ -36,18 +32,13 @@ const STATUS_ICON_SIZE: f32 = 14.;
 pub struct TestVoice {
     app: WeakEntity<BedubApp>,
     model: usize,
-    text: Entity<TextareaState>,
-    /// The Latin word being typed into `text`, transliterated as it grows.
-    typing: crate::transliterate::LatinTyping,
+    text: Entity<SinhalaField>,
     phase: Phase,
     /// The job this dialog submitted; results for any other id are not its Take.
     job: Option<u64>,
     take: Option<Take>,
-    /// The dialog's own clip player; Script playback has a separate instance.
-    player: Entity<ClipPlayer>,
-    slider: Entity<SliderState>,
-    /// Keyboard focus for the player panel's Space and Left/Right shortcuts.
-    player_focus: FocusHandle,
+    /// The dialog's own Player panel; Script playback has a separate instance.
+    panel: Entity<PlayerPanel>,
     /// Focus for the footer's Open file button, so shortcuts work over it.
     footer_focus: FocusHandle,
     /// An Open file failure, shown in the player panel.
@@ -93,77 +84,37 @@ impl TestVoice {
         cx: &mut Context<Self>,
     ) -> Self {
         let text = cx.new(|cx| {
-            TextareaState::new(window, cx).placeholder("Type the text to hear this voice say")
+            SinhalaField::new(
+                window,
+                cx,
+                app.clone(),
+                "Type the text to hear this voice say",
+                None,
+                false,
+            )
         });
-        text.update(cx, |state, cx| {
-            state.set_value(synthesis::SHARED_SENTENCE, window, cx)
-        });
-        let slider = cx.new(|_| {
-            SliderState::new()
-                .min(0.0)
-                .max(100.0)
-                .step(0.1)
-                .default_value(0.0)
+        text.update(cx, |field, cx| {
+            field.set_value(synthesis::SHARED_SENTENCE, window, cx)
         });
         let player = cx.new(|_| ClipPlayer::new());
+        let panel = cx.new(|cx| PlayerPanel::new(window, cx, player, None));
 
         let mut subscriptions = Vec::new();
-        subscriptions.push(
-            cx.subscribe(&text, |this, _, event: &InputEvent, cx| match event {
-                InputEvent::Change => cx.notify(),
-                // A finished word must not keep offsets into a field it no longer owns.
-                InputEvent::Blur => this.typing.reset(),
-                _ => {}
-            }),
-        );
-        subscriptions.push(cx.subscribe_in(
-            &text,
-            window,
-            |this, text, event: &InputEditsEvent, window, cx| {
-                let enabled = this
-                    .app
-                    .read_with(cx, |app, _| app.sinhala_input())
-                    .unwrap_or(true);
-                if !enabled {
-                    this.typing.reset();
-                    return;
-                }
-                let Some(replacement) = this.typing.on_edits(event.edits()) else {
-                    return;
-                };
-                let epoch = this.typing.epoch();
-                let text = text.clone();
-                cx.defer_in(window, move |this, window, cx| {
-                    // A reset (new text, blur) makes this rewrite stale.
-                    if this.typing.epoch() != epoch {
-                        return;
-                    }
-                    this.typing.applied();
-                    text.update(cx, |state, cx| {
-                        state.set_selected_range(replacement.range, cx);
-                        state.replace(replacement.text, window, cx);
-                    });
-                });
-            },
-        ));
-        subscriptions.push(cx.subscribe(&slider, |this, _, event: &SliderEvent, cx| {
-            this.on_slider(event, cx)
+        subscriptions.push(cx.subscribe(&text, |_, _, event: &SinhalaFieldEvent, cx| {
+            if matches!(event, SinhalaFieldEvent::Changed) {
+                cx.notify();
+            }
         }));
-        subscriptions.push(cx.observe_in(&player, window, |this, player, window, cx| {
-            this.on_player_changed(&player, window, cx)
-        }));
+        subscriptions.push(cx.observe_in(&panel, window, |_, _, _, cx| cx.notify()));
 
         Self {
             app,
             model,
             text,
-            typing: crate::transliterate::LatinTyping::default(),
             phase: Phase::Ready,
             job: None,
             take: None,
-            player,
-            slider,
-            player_focus: cx.focus_handle().tab_stop(true),
+            panel,
             footer_focus: cx.focus_handle(),
             audio_error: None,
             _subscriptions: subscriptions,
@@ -180,36 +131,24 @@ impl TestVoice {
         self.footer_focus.clone()
     }
 
-    fn toggle_input_mode(&mut self, cx: &mut Context<Self>) {
-        let app = self.app.clone();
-        app.update(cx, |app, cx| {
-            let enabled = !app.sinhala_input();
-            app.set_sinhala_input(enabled, cx);
-        })
-        .ok();
-        self.typing.reset();
-        cx.notify();
-    }
-
     /// The text field's current contents, for the app's window tests.
     #[cfg(test)]
     pub fn text_value(&self, cx: &App) -> String {
-        self.text.read(cx).value().to_string()
+        self.text.read(cx).value(cx)
     }
 
     /// Replaces the text field's contents, for the app's window tests.
     #[cfg(test)]
     pub fn set_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.typing.reset();
         self.text
-            .update(cx, |state, cx| state.set_value(text, window, cx));
+            .update(cx, |field, cx| field.set_value(text, window, cx));
         cx.notify();
     }
 
     /// Whether the rendered text field is disabled, for the app's window tests.
     #[cfg(test)]
     pub fn text_disabled(&self, cx: &App) -> bool {
-        self.text.read(cx).presentation().is_disabled()
+        self.text.read(cx).is_disabled(cx)
     }
 
     /// Seeds a playable Take in a playing state without opening an audio device.
@@ -226,7 +165,8 @@ impl TestVoice {
             peaks: vec![0.5; player::WAVEFORM_POINTS],
         });
         self.phase = Phase::Done;
-        self.player.update(cx, |player, _| {
+        let player = self.panel.read(cx).player().clone();
+        player.update(cx, |player, _| {
             player.test_seed_clip(None, PathBuf::new(), duration, true, position);
         });
         cx.notify();
@@ -247,16 +187,16 @@ impl TestVoice {
     }
 
     pub fn can_generate(&self, cx: &App) -> bool {
-        !self.busy() && !self.text.read(cx).value().trim().is_empty()
+        !self.busy() && !self.text.read(cx).value(cx).trim().is_empty()
     }
 
     /// Submits the current text, replacing the take on screen when it arrives.
-    pub fn generate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn generate(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if !self.can_generate(cx) {
             return;
         }
-        let text = self.text.read(cx).value().trim().to_owned();
-        self.stop_playback(window, cx);
+        let text = self.text.read(cx).value(cx).trim().to_owned();
+        self.stop_playback(cx);
         self.phase = Phase::Queued;
         self.audio_error = None;
         match self.app.upgrade() {
@@ -302,10 +242,10 @@ impl TestVoice {
         &mut self,
         path: PathBuf,
         bytes: &[u8],
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.stop_playback(window, cx);
+        self.stop_playback(cx);
         self.audio_error = None;
         match wav::analyse(bytes, player::WAVEFORM_POINTS) {
             Some(analysis) => {
@@ -316,8 +256,9 @@ impl TestVoice {
                     peaks: analysis.peaks,
                 });
                 self.phase = Phase::Done;
-                self.player
-                    .update(cx, |player, cx| player.prepare(None, path, duration, cx));
+                self.panel.update(cx, |panel, cx| {
+                    panel.prepare(PanelClip { path, duration }, cx)
+                });
             }
             None => {
                 self.phase = Phase::Failed("The generated audio could not be read.".to_owned());
@@ -339,36 +280,14 @@ impl TestVoice {
 
     /// Closes the dialog and drops the app's handle to it.
     pub fn dismiss(&mut self, cx: &mut Context<Self>) {
-        self.player.update(cx, |player, cx| player.stop(cx));
+        self.panel.update(cx, |panel, cx| panel.stop(cx));
         if let Some(app) = self.app.upgrade() {
             app.update(cx, |app, _| app.clear_test_voice());
         }
     }
 
-    fn stop_playback(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.player.update(cx, |player, cx| player.stop(cx));
-        self.slider
-            .update(cx, |state, cx| state.set_value(0.0, window, cx));
-    }
-
-    /// Mirrors the player's playhead and playing state into the slider.
-    fn on_player_changed(
-        &mut self,
-        player: &Entity<ClipPlayer>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let position = player.read(cx).position();
-        let percent = self.take.as_ref().map_or(0.0, |take| {
-            if take.duration.is_zero() {
-                0.0
-            } else {
-                (position.as_secs_f32() / take.duration.as_secs_f32()).clamp(0.0, 1.0) * 100.0
-            }
-        });
-        self.slider
-            .update(cx, |state, cx| state.set_value(percent, window, cx));
-        cx.notify();
+    fn stop_playback(&mut self, cx: &mut Context<Self>) {
+        self.panel.update(cx, |panel, cx| panel.stop(cx));
     }
 
     pub fn open_file(&mut self, cx: &mut Context<Self>) {
@@ -387,67 +306,35 @@ impl TestVoice {
         cx.notify();
     }
 
-    fn on_slider(&mut self, event: &SliderEvent, cx: &mut Context<Self>) {
-        let SliderValue::Single(percent) = (match event {
-            SliderEvent::Change(value) | SliderEvent::Release(value) => *value,
-        }) else {
-            return;
-        };
-        if self.take.is_none() {
-            return;
+    fn panel_clip(&self) -> Option<PanelClip> {
+        if self.busy() {
+            return None;
         }
-        let fraction = (percent / 100.0).clamp(0.0, 1.0);
-        self.player.update(cx, |player, cx| match event {
-            SliderEvent::Change(_) => player.seek_preview(None, fraction, cx),
-            SliderEvent::Release(_) => player.seek_release(None, fraction, cx),
-        });
-        cx.notify();
-    }
-
-    /// Moves the take `seconds` from its position, clamped and keeping playback state.
-    fn seek_by(&mut self, seconds: f32, cx: &mut Context<Self>) {
-        if self.busy() || self.take.is_none() {
-            return;
-        }
-        self.player
-            .update(cx, |player, cx| player.seek_by(None, seconds, cx));
-        cx.notify();
+        let take = self.take.as_ref()?;
+        Some(PanelClip {
+            path: take.path.clone(),
+            duration: take.duration,
+        })
     }
 
     /// Space and Left/Right while the player is focused or playing, unless typing.
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(key) = player::player_key(event) else {
+        let Some(clip) = self.panel_clip() else {
             return;
         };
-        if self.busy() || self.take.is_none() {
-            return;
-        }
-        let typing = self.text.read(cx).focus_handle(cx).is_focused(window);
-        let player_focused = self.player_focus.contains_focused(window, cx);
-        let playing = self.player.read(cx).is_playing();
-        if !player::player_key_active(typing, player_focused, playing) {
-            return;
-        }
-        match player::player_key_seek(key) {
-            Some(seconds) => self.seek_by(seconds, cx),
-            None => self.toggle_play(cx),
-        }
-        player::consume_player_key(window, cx);
+        let typing = self.text.read(cx).is_focused(window, cx);
+        self.panel.update(cx, |panel, cx| {
+            panel.on_key_down(Some(clip), typing, event, window, cx)
+        });
     }
 
     fn toggle_play(&mut self, cx: &mut Context<Self>) {
-        if self.busy() {
-            return;
-        }
-        let Some(take) = &self.take else {
+        let Some(clip) = self.panel_clip() else {
             return;
         };
-        let path = take.path.clone();
-        let duration = take.duration;
         self.audio_error = None;
-        self.player.update(cx, |player, cx| {
-            player.toggle_play_pause(None, path, duration, Duration::ZERO, cx)
-        });
+        self.panel
+            .update(cx, |panel, cx| panel.toggle_play(clip, cx));
         cx.notify();
     }
 
@@ -524,16 +411,10 @@ impl TestVoice {
         } else {
             Duration::ZERO
         };
-        let player = self.player.read(cx);
-        let position = if active {
-            player.position()
-        } else {
-            Duration::ZERO
-        };
-        let playing = player.is_playing();
-        let error = player
-            .error()
-            .map(str::to_owned)
+        let error = self
+            .panel
+            .read(cx)
+            .error(cx)
             .or_else(|| self.audio_error.clone());
         let peaks = if active {
             take.map_or(&[][..], |take| take.peaks.as_slice())
@@ -544,17 +425,14 @@ impl TestVoice {
         let on_play = move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
             view.update(cx, |view, cx| view.toggle_play(cx));
         };
-        player_box(
+        self.panel.read(cx).set_duration(duration);
+        self.panel.read(cx).render(
             "test-voice-play",
-            PlayerView {
+            PlayerPanelView {
                 active,
-                playing,
-                position,
                 duration,
                 peaks,
-                slider: &self.slider,
                 error: error.as_deref(),
-                focus: &self.player_focus,
                 control: None,
             },
             on_play,
@@ -571,11 +449,12 @@ impl Render for TestVoice {
             .app
             .read_with(cx, |app, _| app.sinhala_input())
             .unwrap_or(true);
-        let (mode_label, mode_tooltip, mode_accessibility) = crate::app::input_mode_toggle(sinhala);
-        let text = Textarea::new(&self.text)
+        let text = self
+            .text
+            .read(cx)
+            .textarea()
             .h(px(76.))
             .disabled(busy)
-            .font_family(SINHALA_FONT)
             .bg(cx.theme().muted);
 
         div()
@@ -602,16 +481,12 @@ impl Render for TestVoice {
                                     .text_sm()
                                     .text_color(cx.theme().muted_foreground),
                             )
-                            .child(
-                                input_mode_button("test-voice-input-mode")
-                                    .label(mode_label)
-                                    .tooltip(mode_tooltip)
-                                    .accessibility_label(mode_accessibility)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.toggle_input_mode(cx);
-                                        window.focus(&this.text.read(cx).focus_handle(cx), cx);
-                                    })),
-                            ),
+                            .child(sinhala_field::input_mode_button(
+                                &self.text,
+                                "test-voice-input-mode",
+                                busy,
+                                sinhala,
+                            )),
                     )
                     .when_some(self.status(cx), |this, status| this.child(status)),
             )

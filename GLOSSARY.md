@@ -77,14 +77,25 @@ with its Start, End and Voice below. It adds a line at the bottom, or updates th
 loaded from.
 _Avoid_: Input, form, chat box, editor box
 
+**Script line draft**:
+The unsaved text, Start, End and Voice of one Script line being written or edited. The
+Composer holds one for the next line or a Loaded line; the Line dialog holds one for the line
+it edits.
+_Avoid_: Edit buffer, form state, draft line
+
 **Transliteration**:
 Writing Sinhala by typing the Latin letters its sounds suggest ("Singlish"), which Bedub turns
 into Unicode Sinhala as the user types. Follows the Sipon phonetic convention.
 _Avoid_: Phonetic font, conversion, IME, Singlish input
 
+**Sinhala text field**:
+A text field holding Sinhala speech text: the Composer, the Line dialog's text field and the
+Test voice dialog's text field. Each shows a `සිං`/`EN` Input mode toggle.
+_Avoid_: Input, textarea, text box
+
 **Input mode**:
 Whether a Sinhala text field transliterates typed Latin into Sinhala or inserts the Latin as
-typed. Each field shows a `සිං`/`EN` toggle, and both fields share one remembered Input mode.
+typed. Every Sinhala text field shows a `සිං`/`EN` toggle, and all share one remembered Input mode.
 _Avoid_: Keyboard, layout, language
 
 **Player**:

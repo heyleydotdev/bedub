@@ -1,14 +1,14 @@
 //! Playing rendered Script line audio in process, shared by the row button and
 //! the Line dialog.
 
-use std::{fs::File, path::PathBuf, time::Duration};
+use std::{cell::Cell, fs::File, path::PathBuf, rc::Rc, time::Duration};
 
 use gpui_kit::{
     assets::IconName,
     component::{
         chart::LineChart,
         label::Label,
-        slider::{Slider, SliderState},
+        slider::{Slider, SliderEvent, SliderState, SliderValue},
         ActiveTheme as _, Disableable as _, ThemeStyled as _,
     },
     prelude::*,
@@ -32,8 +32,11 @@ pub(crate) const SEEK_SECONDS: f32 = 5.;
 /// The shared player's keyboard shortcuts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PlayerKey {
+    /// Space toggles Play/Pause.
     Toggle,
+    /// Left seeks back.
     Back,
+    /// Right seeks forward.
     Forward,
 }
 
@@ -196,6 +199,16 @@ impl ClipPlayer {
             }
             _ => 0.,
         }
+    }
+
+    /// The percentage of the loaded clip heard so far, or 0 when none is loaded.
+    pub fn progress(&self) -> f32 {
+        self.clip
+            .as_ref()
+            .filter(|clip| !clip.duration.is_zero())
+            .map_or(0., |clip| {
+                (self.position.as_secs_f32() / clip.duration.as_secs_f32()).clamp(0., 1.)
+            })
     }
 
     /// The playback error the Editor's danger band shows, whichever line failed.
@@ -543,6 +556,318 @@ impl ClipPlayer {
     }
 }
 
+/// The audio a dialog wants the Player to play.
+#[derive(Clone)]
+pub struct PanelClip {
+    /// The audio file to play.
+    pub path: PathBuf,
+    /// The clip's playback length.
+    pub duration: Duration,
+}
+
+/// What the shell supplies to draw the Player panel.
+pub struct PlayerPanelView<'a> {
+    /// Whether there is playable audio to show and control.
+    pub active: bool,
+    /// The clip's playback length.
+    pub duration: Duration,
+    /// Waveform peaks for the clip.
+    pub peaks: &'a [f32],
+    /// An inline playback error to show under the player.
+    pub error: Option<&'a str>,
+    /// An optional leading icon control before Play/Pause.
+    pub control: Option<AnyElement>,
+}
+
+/// One dialog's Player panel: playhead, slider, focus and shortcut rules.
+pub struct PlayerPanel {
+    player: Entity<ClipPlayer>,
+    slider: Entity<SliderState>,
+    focus: FocusHandle,
+    /// The Script line this panel plays, or `None` for a Test voice Take.
+    line: Option<usize>,
+    /// The shell's current clip length, kept current on each render for pre-play seeks.
+    duration: Rc<Cell<Duration>>,
+    /// The playhead a seek made before playback starts sets.
+    pre_play_start: Duration,
+    /// Whether the shared player was last seen on this panel's line.
+    was_active: bool,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl PlayerPanel {
+    /// A panel driving `player` for Script line `line`, or `None` for a Test voice Take.
+    pub fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        player: Entity<ClipPlayer>,
+        line: Option<usize>,
+    ) -> Self {
+        let progress = {
+            let player = player.read(cx);
+            match line {
+                Some(line) => player.progress_for_line(line),
+                None => player.progress(),
+            }
+        };
+        let slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.0)
+                .max(100.0)
+                .step(0.1)
+                .default_value(progress * 100.0)
+        });
+        let was_active = line.is_some_and(|line| player.read(cx).active_line() == Some(line));
+        let mut subscriptions = Vec::new();
+        subscriptions.push(cx.subscribe(&slider, |this, _, event: &SliderEvent, cx| {
+            this.on_slider(event, cx)
+        }));
+        subscriptions.push(cx.observe_in(&player, window, |this, player, window, cx| {
+            this.on_player_changed(&player, window, cx)
+        }));
+        Self {
+            player,
+            slider,
+            focus: cx.focus_handle().tab_stop(true),
+            line,
+            duration: Rc::new(Cell::new(Duration::ZERO)),
+            pre_play_start: Duration::ZERO,
+            was_active,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    /// Updates the clip length the shell is showing, without notifying.
+    pub fn set_duration(&self, duration: Duration) {
+        self.duration.set(duration);
+    }
+
+    /// The Player's playback error for this panel's line or Take.
+    pub fn error(&self, cx: &App) -> Option<String> {
+        let player = self.player.read(cx);
+        match self.line {
+            Some(line) => player.error_for_line(line),
+            None => player.error(),
+        }
+        .map(str::to_owned)
+    }
+
+    /// Loads a Take's clip metadata so the slider can seek before the first Play.
+    pub fn prepare(&mut self, clip: PanelClip, cx: &mut Context<Self>) {
+        let line = self.line;
+        self.player.update(cx, |player, cx| {
+            player.prepare(line, clip.path, clip.duration, cx)
+        });
+        cx.notify();
+    }
+
+    /// Stops playback; the player's change resets the slider and pre-play state.
+    pub fn stop(&mut self, cx: &mut Context<Self>) {
+        self.player.update(cx, |player, cx| player.stop(cx));
+        cx.notify();
+    }
+
+    /// The injected clip player this panel drives, for tests.
+    #[cfg(test)]
+    pub fn player(&self) -> &Entity<ClipPlayer> {
+        &self.player
+    }
+
+    /// The panel's focus handle, for tests.
+    #[cfg(test)]
+    pub fn focus_handle(&self) -> FocusHandle {
+        self.focus.clone()
+    }
+
+    /// The Player slider's current value, for tests.
+    #[cfg(test)]
+    pub fn slider_value(&self, cx: &App) -> f32 {
+        match self.slider.read(cx).value() {
+            SliderValue::Single(value) => value,
+            _ => 0.0,
+        }
+    }
+
+    /// Applies a Player slider drag to `percent`, for tests.
+    #[cfg(test)]
+    pub fn drag_slider(&mut self, percent: f32, cx: &mut Context<Self>) {
+        self.on_slider(&SliderEvent::Change(SliderValue::Single(percent)), cx);
+    }
+
+    /// Applies a Player slider release at `percent`, for tests.
+    #[cfg(test)]
+    pub fn release_slider(&mut self, percent: f32, cx: &mut Context<Self>) {
+        self.on_slider(&SliderEvent::Release(SliderValue::Single(percent)), cx);
+    }
+
+    /// Whether `player` owns this panel's Script line, or always for a Take.
+    fn is_active_on(&self, player: &ClipPlayer) -> bool {
+        self.line
+            .is_none_or(|line| player.active_line() == Some(line))
+    }
+
+    fn on_slider(&mut self, event: &SliderEvent, cx: &mut Context<Self>) {
+        let SliderValue::Single(percent) = (match event {
+            SliderEvent::Change(value) | SliderEvent::Release(value) => *value,
+        }) else {
+            return;
+        };
+        let fraction = (percent / 100.0).clamp(0.0, 1.0);
+        let active = self.is_active_on(self.player.read(cx));
+        if active {
+            self.player.update(cx, |player, cx| match event {
+                SliderEvent::Change(_) => player.seek_preview(self.line, fraction, cx),
+                SliderEvent::Release(_) => player.seek_release(self.line, fraction, cx),
+            });
+        } else {
+            self.pre_play_start = self.duration.get().mul_f64(fraction.clamp(0., 1.) as f64);
+        }
+        cx.notify();
+    }
+
+    /// Moves the playhead, or the pre-play playhead when this line is not loaded.
+    fn seek_by(
+        &mut self,
+        clip: &PanelClip,
+        seconds: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let active = self.is_active_on(self.player.read(cx));
+        if active {
+            let line = self.line;
+            self.player
+                .update(cx, |player, cx| player.seek_by(line, seconds, cx));
+        } else {
+            let duration = clip.duration.as_secs_f64();
+            self.pre_play_start = Duration::from_secs_f64(
+                (self.pre_play_start.as_secs_f64() + seconds as f64).clamp(0., duration),
+            );
+            if duration > 0. {
+                let percent = self.pre_play_start.as_secs_f32() / duration as f32 * 100.0;
+                self.slider
+                    .update(cx, |state, cx| state.set_value(percent, window, cx));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Toggles Play/Pause on `clip`, starting at the line's pre-play playhead.
+    pub fn toggle_play(&mut self, clip: PanelClip, cx: &mut Context<Self>) {
+        let start = if self.line.is_some() {
+            self.pre_play_start
+        } else {
+            Duration::ZERO
+        };
+        let line = self.line;
+        self.player.update(cx, |player, cx| {
+            player.toggle_play_pause(line, clip.path, clip.duration, start, cx);
+        });
+        self.was_active = true;
+        cx.notify();
+    }
+
+    /// Handles Space and Left/Right while the Player is focused or playing.
+    pub fn on_key_down(
+        &mut self,
+        clip: Option<PanelClip>,
+        typing: bool,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(key) = player_key(event) else {
+            return;
+        };
+        let Some(clip) = clip else {
+            return;
+        };
+        let player_focused = self.focus.contains_focused(window, cx);
+        let playing = {
+            let player = self.player.read(cx);
+            self.is_active_on(player) && player.is_playing()
+        };
+        if !player_key_active(typing, player_focused, playing) {
+            return;
+        }
+        match player_key_seek(key) {
+            Some(seconds) => self.seek_by(&clip, seconds, window, cx),
+            None => self.toggle_play(clip, cx),
+        }
+        consume_player_key(window, cx);
+    }
+
+    fn on_player_changed(
+        &mut self,
+        player: &Entity<ClipPlayer>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let player = player.read(cx);
+        let progress = match self.line {
+            Some(line) if self.is_active_on(player) => {
+                self.was_active = true;
+                Some(player.progress_for_line(line))
+            }
+            Some(_) if self.was_active => {
+                self.was_active = false;
+                self.pre_play_start = Duration::ZERO;
+                Some(0.0)
+            }
+            Some(_) => None,
+            None => Some(player.progress()),
+        };
+        if let Some(progress) = progress {
+            self.slider.update(cx, |state, cx| {
+                state.set_value(progress * 100.0, window, cx)
+            });
+        }
+        cx.notify();
+    }
+
+    /// Renders the shared Player box from this panel's slider and focus.
+    pub fn render(
+        &self,
+        play_id: &'static str,
+        view: PlayerPanelView<'_>,
+        on_play: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+        window: &Window,
+        cx: &App,
+    ) -> AnyElement {
+        let player = self.player.read(cx);
+        let active_line = self.is_active_on(player);
+        let playing = view.active && active_line && player.is_playing();
+        let position = if self.line.is_some() {
+            if active_line {
+                player.position()
+            } else {
+                self.pre_play_start
+            }
+        } else if view.active {
+            player.position()
+        } else {
+            Duration::ZERO
+        };
+        player_box(
+            play_id,
+            PlayerView {
+                active: view.active,
+                playing,
+                position,
+                duration: view.duration,
+                peaks: view.peaks,
+                slider: &self.slider,
+                error: view.error,
+                focus: &self.focus,
+                control: view.control,
+            },
+            on_play,
+            window,
+            cx,
+        )
+    }
+}
+
 /// The state the shared player panel renders.
 pub(crate) struct PlayerView<'a> {
     pub active: bool,
@@ -813,11 +1138,101 @@ fn time_label(duration: Duration) -> String {
 mod tests {
     use std::{path::PathBuf, time::Duration};
 
-    use super::ClipPlayer;
-    use gpui_kit::{AppContext as _, TestAppContext};
+    use super::{
+        ClipPlayer, KeyDownEvent, Keystroke, Modifiers, PanelClip, PlayerPanel, PlayerPanelView,
+    };
+    use gpui_kit::{
+        prelude::*, test::TestWindowExt as _, AnyWindowHandle, Context, Entity, IntoElement,
+        Render, TestAppContext, Window, WindowOptions,
+    };
 
     fn missing_clip() -> PathBuf {
         std::env::temp_dir().join("bedub-missing-line.wav")
+    }
+
+    struct PanelHarness {
+        panel: Entity<PlayerPanel>,
+        duration: Duration,
+    }
+
+    impl Render for PanelHarness {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let panel = self.panel.read(cx);
+            panel.set_duration(self.duration);
+            panel.render(
+                "test-play",
+                PlayerPanelView {
+                    active: true,
+                    duration: self.duration,
+                    peaks: &[],
+                    error: None,
+                    control: None,
+                },
+                |_, _, _| {},
+                window,
+                cx,
+            )
+        }
+    }
+
+    fn open_panel(
+        cx: &mut TestAppContext,
+        line: Option<usize>,
+        seed: impl FnOnce(&mut ClipPlayer),
+    ) -> (AnyWindowHandle, Entity<ClipPlayer>, Entity<PlayerPanel>) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let mut handles = None;
+        let (window, _root) = cx
+            .update(|cx| {
+                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                    let player = cx.new(|_| ClipPlayer::new());
+                    player.update(cx, |player, _| seed(player));
+                    let panel = cx.new(|cx| PlayerPanel::new(window, cx, player.clone(), line));
+                    let player_handle = player.clone();
+                    let panel_handle = panel.clone();
+                    let harness = cx.new(|_| PanelHarness {
+                        panel,
+                        duration: Duration::from_secs(10),
+                    });
+                    handles = Some((player_handle, panel_handle));
+                    harness
+                })
+            })
+            .expect("open the test window");
+        let (player, panel) = handles.unwrap();
+        (window, player, panel)
+    }
+
+    fn assert_secs(actual: Duration, expected: f32) {
+        assert!(
+            (actual.as_secs_f32() - expected).abs() < 0.001,
+            "{actual:?} is not {expected}s"
+        );
+    }
+
+    fn key(key: &str, modifiers: Modifiers) -> KeyDownEvent {
+        KeyDownEvent {
+            keystroke: Keystroke {
+                modifiers,
+                key: key.to_owned(),
+                key_char: None,
+            },
+            is_held: false,
+            prefer_character_input: false,
+        }
+    }
+
+    fn focus_panel(cx: &mut TestAppContext, window: AnyWindowHandle, panel: &Entity<PlayerPanel>) {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let focus = panel.read(cx).focus_handle();
+            window.focus(&focus, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
     }
 
     #[test]
@@ -1091,5 +1506,379 @@ mod tests {
             player.update(cx, |player, cx| player.stop(cx));
             assert_eq!(player.read(cx).error(), None, "Stop clears the error");
         });
+    }
+
+    #[gpui_kit::test]
+    fn panel_slider_drag_seeks_the_injected_player(cx: &mut TestAppContext) {
+        let (_window, player, panel) = open_panel(cx, Some(0), |player| {
+            player.test_seed(
+                0,
+                missing_clip(),
+                Duration::from_secs(10),
+                true,
+                Duration::from_secs(2),
+            );
+        });
+        assert_eq!(
+            cx.read(|cx| panel.read(cx).slider_value(cx)),
+            20.0,
+            "the slider starts at the player's progress"
+        );
+        cx.update(|cx| {
+            panel.update(cx, |panel, cx| panel.drag_slider(50.0, cx));
+        });
+        assert_secs(cx.read(|cx| player.read(cx).position()), 5.0);
+        assert!(
+            cx.read(|cx| player.read(cx).is_playing()),
+            "dragging keeps the playing state"
+        );
+        cx.update(|cx| {
+            panel.update(cx, |panel, cx| panel.release_slider(80.0, cx));
+        });
+        assert_secs(cx.read(|cx| player.read(cx).position()), 8.0);
+        assert!(cx.read(|cx| player.read(cx).is_playing()));
+        assert_eq!(
+            cx.read(|cx| panel.read(cx).slider_value(cx)),
+            80.0,
+            "the slider follows the player's new progress"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn pre_play_playhead_comes_from_the_slider_or_shortcuts(cx: &mut TestAppContext) {
+        let (_window, player, panel) = open_panel(cx, Some(1), |player| {
+            player.test_seed(
+                0,
+                missing_clip(),
+                Duration::from_secs(10),
+                false,
+                Duration::ZERO,
+            );
+        });
+        let clip = PanelClip {
+            path: missing_clip(),
+            duration: Duration::from_secs(10),
+        };
+        cx.update(|cx| {
+            panel.update(cx, |panel, cx| panel.drag_slider(30.0, cx));
+        });
+        cx.update(|cx| {
+            panel.update(cx, |panel, cx| panel.toggle_play(clip.clone(), cx));
+        });
+        assert_eq!(cx.read(|cx| player.read(cx).active_line()), Some(1));
+        assert_secs(cx.read(|cx| player.read(cx).position()), 3.0);
+
+        let (window, player, panel) = open_panel(cx, Some(2), |player| {
+            player.test_seed(
+                0,
+                missing_clip(),
+                Duration::from_secs(10),
+                false,
+                Duration::ZERO,
+            );
+        });
+        focus_panel(cx, window, &panel);
+        cx.update_window(window, |_, window, cx| {
+            for _ in 0..3 {
+                panel.update(cx, |panel, cx| {
+                    panel.on_key_down(
+                        Some(clip.clone()),
+                        false,
+                        &key("right", Modifiers::default()),
+                        window,
+                        cx,
+                    )
+                });
+            }
+            panel.update(cx, |panel, cx| {
+                panel.on_key_down(
+                    Some(clip.clone()),
+                    false,
+                    &key("left", Modifiers::default()),
+                    window,
+                    cx,
+                )
+            });
+        })
+        .unwrap();
+        cx.update(|cx| {
+            panel.update(cx, |panel, cx| panel.toggle_play(clip.clone(), cx));
+        });
+        assert_secs(cx.read(|cx| player.read(cx).position()), 5.0);
+    }
+
+    #[gpui_kit::test]
+    fn panel_shortcuts_toggle_and_seek_only_when_focused_or_playing_and_not_typing(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, player, panel) = open_panel(cx, Some(0), |player| {
+            player.test_seed(
+                0,
+                missing_clip(),
+                Duration::from_secs(10),
+                true,
+                Duration::from_secs(4),
+            );
+        });
+        let clip = PanelClip {
+            path: missing_clip(),
+            duration: Duration::from_secs(10),
+        };
+        cx.update_window(window, |_, window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.on_key_down(
+                    Some(clip.clone()),
+                    false,
+                    &key("space", Modifiers::default()),
+                    window,
+                    cx,
+                )
+            });
+        })
+        .unwrap();
+        assert!(
+            !cx.read(|cx| player.read(cx).is_playing()),
+            "Space pauses a playing clip even when the panel is not focused"
+        );
+
+        cx.update(|cx| {
+            player.update(cx, |player, _| {
+                player.test_seed(
+                    0,
+                    missing_clip(),
+                    Duration::from_secs(10),
+                    false,
+                    Duration::from_secs(4),
+                );
+            });
+        });
+        cx.update_window(window, |_, window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.on_key_down(
+                    Some(clip.clone()),
+                    false,
+                    &key("right", Modifiers::default()),
+                    window,
+                    cx,
+                )
+            });
+        })
+        .unwrap();
+        assert_secs(cx.read(|cx| player.read(cx).position()), 4.0);
+
+        cx.update(|cx| {
+            player.update(cx, |player, _| {
+                player.test_seed(
+                    0,
+                    missing_clip(),
+                    Duration::from_secs(10),
+                    true,
+                    Duration::from_secs(4),
+                );
+            });
+        });
+        focus_panel(cx, window, &panel);
+        cx.update_window(window, |_, window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.on_key_down(
+                    Some(clip.clone()),
+                    true,
+                    &key("right", Modifiers::default()),
+                    window,
+                    cx,
+                )
+            });
+            panel.update(cx, |panel, cx| {
+                panel.on_key_down(
+                    Some(clip.clone()),
+                    true,
+                    &key("space", Modifiers::default()),
+                    window,
+                    cx,
+                )
+            });
+        })
+        .unwrap();
+        assert_secs(cx.read(|cx| player.read(cx).position()), 4.0);
+        assert!(cx.read(|cx| player.read(cx).is_playing()));
+
+        cx.update(|cx| {
+            player.update(cx, |player, _| {
+                player.test_seed(
+                    0,
+                    missing_clip(),
+                    Duration::from_secs(10),
+                    false,
+                    Duration::from_secs(4),
+                );
+            });
+        });
+        let modified = Modifiers {
+            control: true,
+            ..Modifiers::default()
+        };
+        cx.update_window(window, |_, window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.on_key_down(
+                    Some(clip.clone()),
+                    false,
+                    &key("right", modified),
+                    window,
+                    cx,
+                )
+            });
+            for _ in 0..2 {
+                panel.update(cx, |panel, cx| {
+                    panel.on_key_down(
+                        Some(clip.clone()),
+                        false,
+                        &key("right", Modifiers::default()),
+                        window,
+                        cx,
+                    )
+                });
+            }
+            for _ in 0..2 {
+                panel.update(cx, |panel, cx| {
+                    panel.on_key_down(
+                        Some(clip.clone()),
+                        false,
+                        &key("left", Modifiers::default()),
+                        window,
+                        cx,
+                    )
+                });
+            }
+        })
+        .unwrap();
+        assert_secs(cx.read(|cx| player.read(cx).position()), 0.0);
+        assert!(!cx.read(|cx| player.read(cx).is_playing()));
+    }
+
+    #[gpui_kit::test]
+    fn panel_errors_follow_the_line_or_take_and_prepare_keeps_take_metadata(
+        cx: &mut TestAppContext,
+    ) {
+        let (_window, player, panel) = open_panel(cx, Some(0), |_| {});
+        cx.update(|cx| {
+            player.update(cx, |player, _| {
+                player.set_error(Some(1), "Line 1 failed".to_owned())
+            });
+        });
+        assert_eq!(
+            cx.read(|cx| panel.read(cx).error(cx)),
+            None,
+            "another line's error does not show on this line's panel"
+        );
+        cx.update(|cx| {
+            player.update(cx, |player, _| {
+                player.set_error(Some(0), "Line 0 failed".to_owned())
+            });
+        });
+        assert_eq!(
+            cx.read(|cx| panel.read(cx).error(cx)),
+            Some("Line 0 failed".to_owned())
+        );
+
+        let (_window, take_player, take_panel) = open_panel(cx, None, |_| {});
+        cx.update(|cx| {
+            take_player.update(cx, |player, _| {
+                player.set_error(None, "Take failed".to_owned())
+            });
+        });
+        assert_eq!(
+            cx.read(|cx| take_panel.read(cx).error(cx)),
+            Some("Take failed".to_owned())
+        );
+        assert_eq!(
+            cx.read(|cx| panel.read(cx).error(cx)),
+            Some("Line 0 failed".to_owned()),
+            "a Take error does not attach to a Script line"
+        );
+
+        let duration = Duration::from_secs(10);
+        let clip = PanelClip {
+            path: missing_clip(),
+            duration,
+        };
+        cx.update(|cx| {
+            take_panel.update(cx, |panel, cx| panel.prepare(clip.clone(), cx));
+        });
+        assert_eq!(
+            cx.read(|cx| take_player.read(cx).error().map(str::to_owned)),
+            None,
+            "prepare clears the previous error"
+        );
+        assert_eq!(
+            cx.read(|cx| take_player.read(cx).active_line()),
+            None,
+            "a Take panel prepares metadata without a Script line identity"
+        );
+        cx.update(|cx| {
+            take_panel.update(cx, |panel, cx| panel.release_slider(50.0, cx));
+        });
+        assert_secs(cx.read(|cx| take_player.read(cx).position()), 5.0);
+        cx.update(|cx| {
+            take_player.update(cx, |player, _| player.end_playback());
+        });
+        cx.update(|cx| {
+            take_panel.update(cx, |panel, cx| panel.release_slider(40.0, cx));
+        });
+        assert_secs(cx.read(|cx| take_player.read(cx).position()), 4.0);
+
+        let clip = PanelClip {
+            path: missing_clip(),
+            duration: Duration::from_secs(10),
+        };
+        let (_window, reset_player, reset_panel) = open_panel(cx, Some(0), |player| {
+            player.test_seed(
+                0,
+                missing_clip(),
+                Duration::from_secs(10),
+                true,
+                Duration::from_secs(5),
+            );
+        });
+        assert_eq!(cx.read(|cx| reset_panel.read(cx).slider_value(cx)), 50.0);
+        cx.update(|cx| {
+            reset_player.update(cx, |player, cx| {
+                player.prepare(Some(1), missing_clip(), Duration::from_secs(10), cx);
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.read(|cx| reset_panel.read(cx).slider_value(cx)),
+            0.0,
+            "another line taking over resets the slider"
+        );
+        focus_panel(cx, _window, &reset_panel);
+        cx.update_window(_window, |_, window, cx| {
+            reset_panel.update(cx, |panel, cx| {
+                panel.on_key_down(
+                    Some(clip.clone()),
+                    false,
+                    &key("right", Modifiers::default()),
+                    window,
+                    cx,
+                )
+            });
+        })
+        .unwrap();
+        cx.update(|cx| {
+            reset_player.update(cx, |player, cx| {
+                player.prepare(Some(0), missing_clip(), Duration::from_secs(10), cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            reset_player.update(cx, |player, cx| {
+                player.prepare(Some(1), missing_clip(), Duration::from_secs(10), cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            reset_panel.update(cx, |panel, cx| panel.toggle_play(clip, cx));
+        });
+        assert_secs(cx.read(|cx| reset_player.read(cx).position()), 0.0);
     }
 }
