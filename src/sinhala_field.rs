@@ -21,7 +21,9 @@ const INPUT_MODE_WIDTH: f32 = 41.;
 /// A Sinhala text field changed or submitted its text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SinhalaFieldEvent {
+    /// The user edited the field's text.
     Changed,
+    /// The user pressed Enter without Shift in the field.
     Submitted,
 }
 
@@ -36,6 +38,7 @@ pub struct SinhalaField {
 }
 
 impl SinhalaField {
+    /// A field with `placeholder`; `rows` fixes its height and `submit_on_enter` makes Enter submit.
     pub fn new(
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -129,24 +132,25 @@ impl SinhalaField {
         cx.notify();
     }
 
+    /// The focus handle of the field's text area.
     pub fn focus_handle(&self, cx: &App) -> FocusHandle {
         self.text.read(cx).focus_handle(cx)
     }
 
+    /// Whether the field's text area currently contains focus.
     pub fn is_focused(&self, window: &Window, cx: &App) -> bool {
         self.focus_handle(cx).is_focused(window)
     }
 
+    /// Whether the field's text area is disabled.
+    #[cfg(test)]
     pub fn is_disabled(&self, cx: &App) -> bool {
         self.text.read(cx).presentation().is_disabled()
     }
 
     /// The field's text area, ready for the caller's layout.
     pub fn textarea(&self) -> Textarea {
-        Textarea::new(&self.text)
-            .aria_label("Text")
-            .w_full()
-            .font_family(SINHALA_FONT)
+        Textarea::new(&self.text).font_family(SINHALA_FONT)
     }
 
     fn toggle_input_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -162,6 +166,7 @@ impl SinhalaField {
         cx.notify();
     }
 
+    /// Replaces a text range as if typed, for tests.
     #[cfg(test)]
     pub fn replace_text_in_range(
         &mut self,
@@ -214,17 +219,28 @@ mod tests {
     use std::{cell::RefCell, rc::Rc};
 
     use gpui_kit::{
-        div, prelude::*, test::TestWindowExt as _, AnyWindowHandle, Context, Entity, IntoElement,
-        Render, TestAppContext, Window, WindowOptions,
+        component::input::{Textarea, TextareaState},
+        div,
+        prelude::*,
+        px,
+        test::TestWindowExt as _,
+        AnyWindowHandle, Context, Entity, Focusable, IntoElement, Render, TestAppContext, Window,
+        WindowOptions,
     };
 
-    use super::{input_mode_button, input_mode_toggle, SinhalaField, SinhalaFieldEvent};
+    use super::{input_mode_button, SinhalaField, SinhalaFieldEvent};
     use crate::app::BedubApp;
 
     struct FieldHarness {
         app: Entity<BedubApp>,
         field: Entity<SinhalaField>,
         disabled: bool,
+        other: Entity<TextareaState>,
+    }
+
+    /// The toggle's visible label; Button label text is not in test_support texts.
+    fn input_mode_label(sinhala_input: bool) -> &'static str {
+        super::input_mode_toggle(sinhala_input).0
     }
 
     impl Render for FieldHarness {
@@ -241,6 +257,7 @@ mod tests {
                     self.disabled,
                     sinhala,
                 ))
+                .child(Textarea::new(&self.other).h(px(24.)))
         }
     }
 
@@ -280,10 +297,12 @@ mod tests {
                     });
                     let app_handle = app.clone();
                     let field_handle = field.clone();
+                    let other = cx.new(|cx| TextareaState::new(window, cx));
                     let harness = cx.new(|_| FieldHarness {
                         app,
                         field,
                         disabled: false,
+                        other,
                     });
                     let harness_handle = harness.clone();
                     handles = Some((app_handle, field_handle, harness_handle));
@@ -292,11 +311,17 @@ mod tests {
             })
             .expect("open the test window");
         let (app, field, harness) = handles.unwrap();
+        cx.update_window(window, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        cx.update(|cx| harness.update(cx, |_, cx| cx.notify()));
         (window, app, field, harness)
     }
 
     #[gpui_kit::test]
-    fn value_set_value_and_events(cx: &mut TestAppContext) {
+    fn set_value_preserves_text_and_editing_emits_events(cx: &mut TestAppContext) {
         let (window, _app, field, _harness) = open_field(cx);
         cx.update_window(window, |_, window, cx| {
             field.update(cx, |field, cx| field.set_value("සිංහල hello", window, cx));
@@ -362,17 +387,18 @@ mod tests {
 
     #[gpui_kit::test]
     fn input_mode_toggle_switches_mode_and_returns_focus(cx: &mut TestAppContext) {
-        let (window, app, field, _harness) = open_field(cx);
+        let (window, app, field, harness) = open_field(cx);
         cx.update_window(window, |_, window, cx| {
+            harness.update(cx, |_, cx| cx.notify());
             window.focus(&field.read(cx).focus_handle(cx), cx);
             window.render_frame(cx);
             let button = window.find("test-input-mode");
             assert_eq!(button.label(), Some("Input mode"));
             assert_eq!(button.description(), Some("Typing Sinhala from Singlish"));
             assert_eq!(
-                input_mode_toggle(true),
-                ("සිං", "Typing Sinhala from Singlish", "Input mode"),
-                "the toggle's label, tooltip and accessible name follow Sinhala mode"
+                input_mode_label(true),
+                "සිං",
+                "the toggle shows the Sinhala label in Sinhala mode"
             );
             window.input("a", cx);
         })
@@ -392,11 +418,12 @@ mod tests {
                 "the click returns focus to the field"
             );
             let button = window.find("test-input-mode");
+            assert_eq!(button.label(), Some("Input mode"));
             assert_eq!(button.description(), Some("Typing English"));
             assert_eq!(
-                input_mode_toggle(false),
-                ("EN", "Typing English", "Input mode"),
-                "the toggle's label, tooltip and accessible name follow EN mode"
+                input_mode_label(false),
+                "EN",
+                "the toggle shows the EN label in English mode"
             );
             window.input("b", cx);
         })
@@ -410,7 +437,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn disabled_field_and_toggle(cx: &mut TestAppContext) {
+    fn disabling_the_field_disables_the_toggle_and_blocks_switching(cx: &mut TestAppContext) {
         let (window, app, field, harness) = open_field(cx);
         cx.update_window(window, |_, window, cx| {
             harness.update(cx, |harness, cx| {
@@ -479,7 +506,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn blur_resets_the_in_progress_latin_word(cx: &mut TestAppContext) {
-        let (window, _app, field, _harness) = open_field(cx);
+        let (window, _app, field, harness) = open_field(cx);
         cx.update_window(window, |_, window, cx| {
             window.focus(&field.read(cx).focus_handle(cx), cx);
             window.render_frame(cx);
@@ -489,11 +516,20 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(cx.read(|cx| field.read(cx).value(cx)), "ම්");
 
-        cx.update_window(window, |_, _, cx| {
-            let text = field.read(cx).text.clone();
-            text.update(cx, |_, cx| {
-                cx.emit(gpui_kit::component::input::InputEvent::Blur);
-            });
+        cx.update_window(window, |_, window, cx| {
+            let other = harness.read(cx).other.read(cx).focus_handle(cx);
+            window.focus(&other, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            assert!(
+                !field.read(cx).is_focused(window, cx),
+                "moving focus away blurs the field"
+            );
+            window.focus(&field.read(cx).focus_handle(cx), cx);
+            window.render_frame(cx);
         })
         .unwrap();
         cx.run_until_parked();

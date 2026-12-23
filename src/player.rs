@@ -32,8 +32,11 @@ pub(crate) const SEEK_SECONDS: f32 = 5.;
 /// The shared player's keyboard shortcuts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PlayerKey {
+    /// Space toggles Play/Pause.
     Toggle,
+    /// Left seeks back.
     Back,
+    /// Right seeks forward.
     Forward,
 }
 
@@ -556,16 +559,23 @@ impl ClipPlayer {
 /// The audio a dialog wants the Player to play.
 #[derive(Clone)]
 pub struct PanelClip {
+    /// The audio file to play.
     pub path: PathBuf,
+    /// The clip's playback length.
     pub duration: Duration,
 }
 
 /// What the shell supplies to draw the Player panel.
 pub struct PlayerPanelView<'a> {
+    /// Whether there is playable audio to show and control.
     pub active: bool,
+    /// The clip's playback length.
     pub duration: Duration,
+    /// Waveform peaks for the clip.
     pub peaks: &'a [f32],
+    /// An inline playback error to show under the player.
     pub error: Option<&'a str>,
+    /// An optional leading icon control before Play/Pause.
     pub control: Option<AnyElement>,
 }
 
@@ -586,6 +596,7 @@ pub struct PlayerPanel {
 }
 
 impl PlayerPanel {
+    /// A panel driving `player` for Script line `line`, or `None` for a Test voice Take.
     pub fn new(
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -656,9 +667,43 @@ impl PlayerPanel {
         cx.notify();
     }
 
+    /// The injected clip player this panel drives, for tests.
     #[cfg(test)]
     pub fn player(&self) -> &Entity<ClipPlayer> {
         &self.player
+    }
+
+    /// The panel's focus handle, for tests.
+    #[cfg(test)]
+    pub fn focus_handle(&self) -> FocusHandle {
+        self.focus.clone()
+    }
+
+    /// The Player slider's current value, for tests.
+    #[cfg(test)]
+    pub fn slider_value(&self, cx: &App) -> f32 {
+        match self.slider.read(cx).value() {
+            SliderValue::Single(value) => value,
+            _ => 0.0,
+        }
+    }
+
+    /// Applies a Player slider drag to `percent`, for tests.
+    #[cfg(test)]
+    pub fn drag_slider(&mut self, percent: f32, cx: &mut Context<Self>) {
+        self.on_slider(&SliderEvent::Change(SliderValue::Single(percent)), cx);
+    }
+
+    /// Applies a Player slider release at `percent`, for tests.
+    #[cfg(test)]
+    pub fn release_slider(&mut self, percent: f32, cx: &mut Context<Self>) {
+        self.on_slider(&SliderEvent::Release(SliderValue::Single(percent)), cx);
+    }
+
+    /// Whether `player` owns this panel's Script line, or always for a Take.
+    fn is_active_on(&self, player: &ClipPlayer) -> bool {
+        self.line
+            .is_none_or(|line| player.active_line() == Some(line))
     }
 
     fn on_slider(&mut self, event: &SliderEvent, cx: &mut Context<Self>) {
@@ -668,7 +713,7 @@ impl PlayerPanel {
             return;
         };
         let fraction = (percent / 100.0).clamp(0.0, 1.0);
-        let active = self.line.is_none() || self.player.read(cx).active_line() == self.line;
+        let active = self.is_active_on(self.player.read(cx));
         if active {
             self.player.update(cx, |player, cx| match event {
                 SliderEvent::Change(_) => player.seek_preview(self.line, fraction, cx),
@@ -688,7 +733,7 @@ impl PlayerPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let active = self.line.is_none() || self.player.read(cx).active_line() == self.line;
+        let active = self.is_active_on(self.player.read(cx));
         if active {
             let line = self.line;
             self.player
@@ -707,6 +752,7 @@ impl PlayerPanel {
         cx.notify();
     }
 
+    /// Toggles Play/Pause on `clip`, starting at the line's pre-play playhead.
     pub fn toggle_play(&mut self, clip: PanelClip, cx: &mut Context<Self>) {
         let start = if self.line.is_some() {
             self.pre_play_start
@@ -739,10 +785,7 @@ impl PlayerPanel {
         let player_focused = self.focus.contains_focused(window, cx);
         let playing = {
             let player = self.player.read(cx);
-            match self.line {
-                Some(line) => player.active_line() == Some(line) && player.is_playing(),
-                None => player.is_playing(),
-            }
+            self.is_active_on(player) && player.is_playing()
         };
         if !player_key_active(typing, player_focused, playing) {
             return;
@@ -761,21 +804,20 @@ impl PlayerPanel {
         cx: &mut Context<Self>,
     ) {
         let player = player.read(cx);
-        if let Some(line) = self.line {
-            if player.active_line() == Some(line) {
+        let progress = match self.line {
+            Some(line) if self.is_active_on(player) => {
                 self.was_active = true;
-                let progress = player.progress_for_line(line);
-                self.slider.update(cx, |state, cx| {
-                    state.set_value(progress * 100.0, window, cx)
-                });
-            } else if self.was_active {
+                Some(player.progress_for_line(line))
+            }
+            Some(_) if self.was_active => {
                 self.was_active = false;
                 self.pre_play_start = Duration::ZERO;
-                self.slider
-                    .update(cx, |state, cx| state.set_value(0.0, window, cx));
+                Some(0.0)
             }
-        } else {
-            let progress = player.progress();
+            Some(_) => None,
+            None => Some(player.progress()),
+        };
+        if let Some(progress) = progress {
             self.slider.update(cx, |state, cx| {
                 state.set_value(progress * 100.0, window, cx)
             });
@@ -793,10 +835,7 @@ impl PlayerPanel {
         cx: &App,
     ) -> AnyElement {
         let player = self.player.read(cx);
-        let active_line = match self.line {
-            Some(line) => player.active_line() == Some(line),
-            None => true,
-        };
+        let active_line = self.is_active_on(player);
         let playing = view.active && active_line && player.is_playing();
         let position = if self.line.is_some() {
             if active_line {
@@ -1101,7 +1140,6 @@ mod tests {
 
     use super::{
         ClipPlayer, KeyDownEvent, Keystroke, Modifiers, PanelClip, PlayerPanel, PlayerPanelView,
-        SliderEvent, SliderValue,
     };
     use gpui_kit::{
         prelude::*, test::TestWindowExt as _, AnyWindowHandle, Context, Entity, IntoElement,
@@ -1190,7 +1228,7 @@ mod tests {
     fn focus_panel(cx: &mut TestAppContext, window: AnyWindowHandle, panel: &Entity<PlayerPanel>) {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
-            let focus = panel.read(cx).focus.clone();
+            let focus = panel.read(cx).focus_handle();
             window.focus(&focus, cx);
             window.render_frame(cx);
         })
@@ -1482,14 +1520,12 @@ mod tests {
             );
         });
         assert_eq!(
-            cx.read(|cx| panel.read(cx).slider.read(cx).value()),
-            SliderValue::Single(20.0),
+            cx.read(|cx| panel.read(cx).slider_value(cx)),
+            20.0,
             "the slider starts at the player's progress"
         );
         cx.update(|cx| {
-            panel.update(cx, |panel, cx| {
-                panel.on_slider(&SliderEvent::Change(SliderValue::Single(50.0)), cx)
-            });
+            panel.update(cx, |panel, cx| panel.drag_slider(50.0, cx));
         });
         assert_secs(cx.read(|cx| player.read(cx).position()), 5.0);
         assert!(
@@ -1497,15 +1533,13 @@ mod tests {
             "dragging keeps the playing state"
         );
         cx.update(|cx| {
-            panel.update(cx, |panel, cx| {
-                panel.on_slider(&SliderEvent::Release(SliderValue::Single(80.0)), cx)
-            });
+            panel.update(cx, |panel, cx| panel.release_slider(80.0, cx));
         });
         assert_secs(cx.read(|cx| player.read(cx).position()), 8.0);
         assert!(cx.read(|cx| player.read(cx).is_playing()));
         assert_eq!(
-            cx.read(|cx| panel.read(cx).slider.read(cx).value()),
-            SliderValue::Single(80.0),
+            cx.read(|cx| panel.read(cx).slider_value(cx)),
+            80.0,
             "the slider follows the player's new progress"
         );
     }
@@ -1526,9 +1560,7 @@ mod tests {
             duration: Duration::from_secs(10),
         };
         cx.update(|cx| {
-            panel.update(cx, |panel, cx| {
-                panel.on_slider(&SliderEvent::Change(SliderValue::Single(30.0)), cx)
-            });
+            panel.update(cx, |panel, cx| panel.drag_slider(30.0, cx));
         });
         cx.update(|cx| {
             panel.update(cx, |panel, cx| panel.toggle_play(clip.clone(), cx));
@@ -1576,7 +1608,9 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn panel_shortcut_rules(cx: &mut TestAppContext) {
+    fn panel_shortcuts_toggle_and_seek_only_when_focused_or_playing_and_not_typing(
+        cx: &mut TestAppContext,
+    ) {
         let (window, player, panel) = open_panel(cx, Some(0), |player| {
             player.test_seed(
                 0,
@@ -1679,8 +1713,10 @@ mod tests {
                 );
             });
         });
-        let mut modified = Modifiers::default();
-        modified.control = true;
+        let modified = Modifiers {
+            control: true,
+            ..Modifiers::default()
+        };
         cx.update_window(window, |_, window, cx| {
             panel.update(cx, |panel, cx| {
                 panel.on_key_down(
@@ -1779,18 +1815,14 @@ mod tests {
             "a Take panel prepares metadata without a Script line identity"
         );
         cx.update(|cx| {
-            take_panel.update(cx, |panel, cx| {
-                panel.on_slider(&SliderEvent::Release(SliderValue::Single(50.0)), cx)
-            });
+            take_panel.update(cx, |panel, cx| panel.release_slider(50.0, cx));
         });
         assert_secs(cx.read(|cx| take_player.read(cx).position()), 5.0);
         cx.update(|cx| {
             take_player.update(cx, |player, _| player.end_playback());
         });
         cx.update(|cx| {
-            take_panel.update(cx, |panel, cx| {
-                panel.on_slider(&SliderEvent::Release(SliderValue::Single(40.0)), cx)
-            });
+            take_panel.update(cx, |panel, cx| panel.release_slider(40.0, cx));
         });
         assert_secs(cx.read(|cx| take_player.read(cx).position()), 4.0);
 
@@ -1807,10 +1839,7 @@ mod tests {
                 Duration::from_secs(5),
             );
         });
-        assert_eq!(
-            cx.read(|cx| reset_panel.read(cx).slider.read(cx).value()),
-            SliderValue::Single(50.0)
-        );
+        assert_eq!(cx.read(|cx| reset_panel.read(cx).slider_value(cx)), 50.0);
         cx.update(|cx| {
             reset_player.update(cx, |player, cx| {
                 player.prepare(Some(1), missing_clip(), Duration::from_secs(10), cx);
@@ -1818,8 +1847,8 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(
-            cx.read(|cx| reset_panel.read(cx).slider.read(cx).value()),
-            SliderValue::Single(0.0),
+            cx.read(|cx| reset_panel.read(cx).slider_value(cx)),
+            0.0,
             "another line taking over resets the slider"
         );
         focus_panel(cx, _window, &reset_panel);

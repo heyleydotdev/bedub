@@ -67,6 +67,7 @@ pub struct LogsPage {
 }
 
 impl LogsPage {
+    /// A closed Logs page reading logs from `dir`.
     pub fn new(window: &mut Window, cx: &mut Context<Self>, dir: PathBuf) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search logs\u{2026}"));
         let search_sub = cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
@@ -119,6 +120,7 @@ impl LogsPage {
         }
     }
 
+    /// Whether the Logs page is showing.
     pub fn is_open(&self) -> bool {
         self.open
     }
@@ -162,6 +164,7 @@ impl LogsPage {
         cx.notify();
     }
 
+    /// Closes the page and stops its load and tail tasks.
     pub fn close(&mut self, cx: &mut Context<Self>) {
         if self.open {
             self.open = false;
@@ -465,22 +468,26 @@ impl LogsPage {
         )
     }
 
+    /// Points the page at another log folder, for tests.
     #[cfg(test)]
     pub fn set_dir(&mut self, dir: PathBuf) {
         self.dir = dir;
     }
 
+    /// Shows or clears the page error, for tests.
     #[cfg(test)]
     pub fn set_error(&mut self, error: Option<String>, cx: &mut Context<Self>) {
         self.error = error;
         cx.notify();
     }
 
+    /// Whether the page is waiting for its log snapshot, for tests.
     #[cfg(test)]
     pub fn is_loading(&self) -> bool {
         self.loading
     }
 
+    /// Replaces the page's entries and reapplies filters, for tests.
     #[cfg(test)]
     pub fn set_entries(&mut self, entries: Vec<LogEntry>, cx: &mut Context<Self>) {
         self.entries = entries;
@@ -488,6 +495,7 @@ impl LogsPage {
         cx.notify();
     }
 
+    /// The page's virtual list scroll handle, for tests.
     #[cfg(test)]
     pub fn scroll_handle(&self) -> VirtualListScrollHandle {
         self.scroll.clone()
@@ -566,7 +574,11 @@ impl Render for LogsPage {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, path::PathBuf, time::Duration};
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        time::Duration,
+    };
 
     use gpui_kit::{
         point, px, test::TestWindowExt as _, AnyWindowHandle, AppContext as _, Entity,
@@ -587,7 +599,7 @@ mod tests {
         dir
     }
 
-    fn write_log(dir: &PathBuf, lines: &[&str]) {
+    fn write_log(dir: &Path, lines: &[&str]) {
         fs::write(dir.join("bedub.2026-12-18.jsonl"), lines.join("\n") + "\n").unwrap();
     }
 
@@ -912,7 +924,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn error_loading_empty_and_no_match_states(cx: &mut TestAppContext) {
+    fn error_and_loading_and_empty_states_render_distinct_states(cx: &mut TestAppContext) {
         let dir = temp_dir("states");
         let (window, page) = open_page(cx, dir.clone());
         cx.update_window(window, |_, window, cx| {

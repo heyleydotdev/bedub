@@ -484,7 +484,7 @@ impl Render for TestVoice {
                             .child(sinhala_field::input_mode_button(
                                 &self.text,
                                 "test-voice-input-mode",
-                                false,
+                                busy,
                                 sinhala,
                             )),
                     )

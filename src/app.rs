@@ -11289,6 +11289,63 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    async fn rechoosing_the_current_voice_clears_the_end_refusal(cx: &mut TestAppContext) {
+        let (window, app, dir, project) =
+            open_bedub_with_project(cx, "line-dialog-same-voice-clears-end");
+        let root =
+            std::env::temp_dir().join(format!("bedub-dialog-same-voice-end-{}", now_millis()));
+        store_test_voice_model(&app, &root, cx);
+        open_editor_with_script(
+            cx,
+            window,
+            &app,
+            &project,
+            &[ScriptLine {
+                text: "Hello".to_owned(),
+                start_ms: Some(0),
+                end_ms: Some(2_000),
+                voice: Some("Sanjaya".to_owned()),
+            }],
+        );
+        open_line_dialog(cx, window, 0);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("line-dialog-end-seconds", cx);
+            window.press("down", cx);
+            window.press("down", cx);
+            window.click("line-dialog-update", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("line-dialog-end-error").description(),
+                Some("The end time must come after the start time.")
+            );
+            window.click("line-dialog-voice", cx);
+            window.render_frame(cx);
+            window.within("popup-menu").click(0usize, cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            window.try_find("popup-menu").is_none()
+        })
+        .await;
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("line-dialog-end-error").is_none(),
+                "re-choosing the current Voice clears the End refusal"
+            );
+            window.press("escape", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let stored =
+            cx.read(|cx| app.read(cx).open_script.as_ref().unwrap().project().script[0].clone());
+        assert_eq!(stored.end_ms, Some(2_000), "the refused edit is not saved");
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[gpui_kit::test]
     fn a_line_dialog_save_failure_stays_inline_under_the_fields(cx: &mut TestAppContext) {
         let (window, app, dir, project) = open_bedub_with_project(cx, "line-dialog-save-failure");
         open_editor_with_script(cx, window, &app, &project, &[downloaded_line("Hello")]);
@@ -15698,6 +15755,18 @@ mod tests {
             assert!(
                 view.read(cx).text_disabled(cx),
                 "the text field is disabled while a job runs"
+            );
+            assert_eq!(
+                window.find("test-voice-input-mode").disabled(),
+                Some(true),
+                "the Input mode toggle is disabled while a job runs"
+            );
+            let sinhala = app.read(cx).sinhala_input();
+            window.click("test-voice-input-mode", cx);
+            assert_eq!(
+                app.read(cx).sinhala_input(),
+                sinhala,
+                "clicking the disabled Input mode toggle does not change Input mode"
             );
             assert_eq!(
                 window

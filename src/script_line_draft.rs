@@ -26,9 +26,13 @@ const VOICE_MIN_WIDTH: f32 = 160.;
 /// A change to the draft, or a request to submit its line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScriptLineDraftEvent {
+    /// The draft's text changed.
     TextChanged,
+    /// The draft's Start or End changed.
     TimeChanged,
+    /// The draft's Voice was chosen or changed.
     VoiceChanged,
+    /// The user pressed Enter in the draft's text field.
     Submitted,
 }
 
@@ -57,6 +61,7 @@ pub struct ScriptLineDraft {
 }
 
 impl ScriptLineDraft {
+    /// An empty draft with new-line defaults, using `drag_speed` for its time fields.
     pub fn new(
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -163,33 +168,44 @@ impl ScriptLineDraft {
     }
 
     /// Replaces only the draft's text, without transliterating it.
+    #[cfg(test)]
     pub fn set_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.text
             .update(cx, |field, cx| field.set_value(text, window, cx));
         cx.notify();
     }
 
-    /// Chooses the draft's Voice.
+    /// Chooses the draft's Voice, emitting only when it changes, for tests.
+    #[cfg(test)]
     pub fn set_voice(&mut self, voice: Option<String>, cx: &mut Context<Self>) {
         if self.voice != voice {
-            self.voice = voice;
-            cx.emit(ScriptLineDraftEvent::VoiceChanged);
-            cx.notify();
+            self.choose_voice(voice, cx);
         }
     }
 
+    /// Records a Voice choice from a selector, emitting even when it is already current.
+    pub fn choose_voice(&mut self, voice: Option<String>, cx: &mut Context<Self>) {
+        self.voice = voice;
+        cx.emit(ScriptLineDraftEvent::VoiceChanged);
+        cx.notify();
+    }
+
+    /// The draft's selected Voice name.
     pub fn voice(&self) -> Option<&str> {
         self.voice.as_deref()
     }
 
+    /// The draft's current text.
     pub fn text(&self, cx: &App) -> String {
         self.text.read(cx).value(cx)
     }
 
+    /// The draft's Start in milliseconds.
     pub fn start_ms(&self, cx: &App) -> u64 {
         self.start.read(cx).ms()
     }
 
+    /// The draft's End in milliseconds.
     pub fn end_ms(&self, cx: &App) -> u64 {
         self.end.read(cx).ms()
     }
@@ -227,6 +243,7 @@ impl ScriptLineDraft {
         )
     }
 
+    /// The focus handle of the draft's text field.
     pub fn focus_handle(&self, cx: &App) -> FocusHandle {
         self.text.read(cx).focus_handle(cx)
     }
@@ -238,10 +255,12 @@ impl ScriptLineDraft {
             || self.end.read(cx).is_focused(window)
     }
 
+    /// Drops the in-progress Latin word in the draft's text field.
     pub fn reset_text_typing(&mut self, cx: &mut Context<Self>) {
         self.text.update(cx, |field, cx| field.reset_typing(cx));
     }
 
+    /// Sets the Time field drag speed for both Start and End.
     pub fn set_drag_speed(&mut self, speed: f32, cx: &mut Context<Self>) {
         self.start
             .update(cx, |state, cx| state.set_drag_speed(speed, cx));
@@ -251,7 +270,7 @@ impl ScriptLineDraft {
 
     /// The draft's text area, ready for the caller's layout.
     pub fn textarea(&self, cx: &App) -> Textarea {
-        self.text.read(cx).textarea()
+        self.text.read(cx).textarea().aria_label("Text").w_full()
     }
 
     /// Sets the draft's End, keeping the minimum Start floor.
@@ -260,12 +279,14 @@ impl ScriptLineDraft {
         cx.notify();
     }
 
+    /// Sets the draft's Start to `ms`, for tests.
     #[cfg(test)]
     pub fn set_start_ms(&mut self, ms: u64, cx: &mut Context<Self>) {
         self.start.update(cx, |state, cx| state.set_ms(ms, cx));
         cx.notify();
     }
 
+    /// Replaces a range of the draft's text as if typed, for tests.
     #[cfg(test)]
     pub fn replace_text_in_range(
         &mut self,
@@ -282,16 +303,25 @@ impl ScriptLineDraft {
 
 /// The ids and layout choices a shell gives the shared Start, End, Voice and Input mode row.
 pub struct ControlsOptions<'a> {
+    /// Element id for the Start time field.
     pub start_id: &'static str,
+    /// Element id for the End time field.
     pub end_id: &'static str,
+    /// Element id for the Voice selector button.
     pub voice_id: &'static str,
+    /// Element id for the Voice selector's Model dot.
     pub voice_dot_id: &'static str,
+    /// Element id for the Input mode toggle.
     pub input_mode_id: &'static str,
+    /// Whether the whole control row is disabled.
     pub disabled: bool,
+    /// Where the Voice menu opens relative to its selector.
     pub voice_anchor: Anchor,
     /// Fill the row and measure the selector; otherwise keep a fixed-width column.
     pub fill_voice: bool,
+    /// Whether Sinhala Input mode is on, for the Input mode toggle.
     pub sinhala_input: bool,
+    /// Names of downloaded Voices offered by the Voice menu.
     pub downloaded: &'a [&'static str],
 }
 
@@ -352,7 +382,7 @@ pub fn controls(draft: &Entity<ScriptLineDraft>, options: ControlsOptions<'_>, c
                 let chosen = name.to_owned();
                 let view = menu_view.clone();
                 menu = menu.item(voice_menu_item(name).on_click(move |_, _, cx| {
-                    view.update(cx, |draft, cx| draft.set_voice(Some(chosen.clone()), cx));
+                    view.update(cx, |draft, cx| draft.choose_voice(Some(chosen.clone()), cx));
                 }));
             }
             menu
@@ -482,7 +512,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn fields_validation_timeframe_and_dirty_state(cx: &mut TestAppContext) {
+    fn setting_fields_validates_the_draft_and_tracks_timeframe_and_edits(cx: &mut TestAppContext) {
         let (window, _app, draft, _harness) = open_draft(cx);
         cx.update_window(window, |_, window, cx| {
             draft.update(cx, |draft, cx| {
@@ -687,16 +717,13 @@ mod tests {
             );
         });
         assert!(
-            events
-                .borrow()
-                .iter()
-                .any(|event| *event == ScriptLineDraftEvent::TimeChanged),
+            events.borrow().contains(&ScriptLineDraftEvent::TimeChanged),
             "editing Start emits TimeChanged"
         );
     }
 
     #[gpui_kit::test]
-    fn voice_and_submit_events(cx: &mut TestAppContext) {
+    fn typing_and_enter_emit_events_and_voice_changes_emit_only_on_change(cx: &mut TestAppContext) {
         let (window, _app, draft, _harness) = open_draft(cx);
         let events = Rc::new(RefCell::new(Vec::new()));
         let sink = Rc::clone(&events);
@@ -717,10 +744,7 @@ mod tests {
         .unwrap();
         cx.run_until_parked();
         assert!(
-            events
-                .borrow()
-                .iter()
-                .any(|event| *event == ScriptLineDraftEvent::TextChanged),
+            events.borrow().contains(&ScriptLineDraftEvent::TextChanged),
             "typing emits TextChanged"
         );
 
@@ -728,10 +752,7 @@ mod tests {
             .unwrap();
         cx.run_until_parked();
         assert!(
-            events
-                .borrow()
-                .iter()
-                .any(|event| *event == ScriptLineDraftEvent::Submitted),
+            events.borrow().contains(&ScriptLineDraftEvent::Submitted),
             "Enter in the draft text field emits Submitted"
         );
 
