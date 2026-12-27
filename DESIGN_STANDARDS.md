@@ -161,7 +161,7 @@ Bare names = cx.theme() tokens.
 
 ### Frame
 
-- TitleBar::window_options() hides native bar; TitleBar bg(secondary) border_color(border); app name text_base HEADING_WEIGHT; menus; update trigger before queue trigger end; window controls end. TitleBar is deferred at priority POPUP_PRIORITY - 1 so it paints above dialogs and its drag and window controls remain usable while a dialog is open; the app controls render without handlers until the dialog closes.
+- TitleBar::window_options() hides native bar; TitleBar bg(secondary) border_color(border); app name text_base HEADING_WEIGHT; menus; update trigger before queue trigger end; window controls end. While a dialog is open, TitleBar is deferred at priority POPUP_PRIORITY - 1 so it paints above dialogs and its drag and window controls remain usable, while the app controls render without handlers until the dialog closes; with no dialog open it renders normally to preserve Edit-menu focus capture.
 - Nav: nav_button_style(cx) foreground, hover secondary_hover, active secondary_active; .small().w/h(TITLE_BAR_HEIGHT).rounded(ButtonRounded::None).occlude(); Back/Forward tooltip+label, disabled at ends.
 - Update trigger: ghost small w/h TITLE_BAR_HEIGHT rounded(ButtonRounded::None).occlude(), IconName::RefreshCw with info colour, tooltip/aria `Update available`, id `update-available`; shown only while a newer Release is available; opens Update dialog.
 
