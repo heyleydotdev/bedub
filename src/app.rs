@@ -1921,29 +1921,22 @@ impl BedubApp {
         }
     }
 
-    /// Escape leaves an overlay for the screen underneath, independent of Back mode.
+    /// Escape leaves a page for the screen underneath, independent of Back mode.
     fn dismiss_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let target = self
-            .open_script
-            .as_ref()
-            .map(|open| Location::Editor(open.project().id.clone()))
-            .unwrap_or(Location::Browser);
-        if self.current_location(cx) == target {
-            return;
-        }
-        let previous = (0..self.history.index).rev().find(|&index| {
-            let location = &self.history.entries[index];
-            location == &target && self.location_available(location)
-        });
-        let Some(index) = previous else {
-            self.navigate_to(target, window, cx);
+        // The previous available entry is the screen underneath, even after an
+        // overlay was opened from another overlay and skipping deleted Projects.
+        let Some(index) = (0..self.history.index)
+            .rev()
+            .find(|&index| self.location_available(&self.history.entries[index]))
+        else {
             return;
         };
         if !self.save_script() {
             cx.notify();
             return;
         }
-        if self.apply_location(&target, window, cx) {
+        let location = self.history.entries[index].clone();
+        if self.apply_location(&location, window, cx) {
             self.history.index = index;
             cx.notify();
         }
@@ -7570,6 +7563,223 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    async fn escape_dismisses_overlays_to_the_screen_underneath(
+        cx: &mut TestAppContext,
+        mode: crate::settings::NavigationMode,
+        label: &str,
+    ) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, label);
+        app.update(cx, |app, cx| app.set_navigation_mode(mode, cx));
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+        })
+        .unwrap();
+
+        open_settings_from_the_file_menu(cx, window, &app).await;
+        cx.update_window(window, |_, window, cx| window.press("escape", cx))
+            .unwrap();
+        assert!(!settings_open(cx, &app), "{label}: Escape leaves Settings");
+        assert!(
+            cx.read(|cx| app.read(cx).open_script.is_some()),
+            "{label}: Escape returns from Settings to the Editor underneath"
+        );
+
+        open_settings_from_the_file_menu(cx, window, &app).await;
+        cx.update_window(window, |_, window, cx| {
+            open_menu(window, cx, "Help");
+            window.within("popup-menu").click(1usize, cx); // Changelog, Logs
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| {
+            app.read(cx).logs_page.read(cx).is_open()
+        })
+        .await;
+        cx.update_window(window, |_, window, cx| window.press("escape", cx))
+            .unwrap();
+        assert!(
+            !cx.read(|cx| app.read(cx).logs_page.read(cx).is_open()),
+            "{label}: Escape leaves Logs"
+        );
+        assert!(
+            settings_open(cx, &app),
+            "{label}: Escape returns from Logs to Settings underneath"
+        );
+
+        cx.update_window(window, |_, window, cx| {
+            open_menu(window, cx, "Help");
+            window.within("popup-menu").click(0usize, cx); // Changelog
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| app.read(cx).changelog_open)
+            .await;
+        cx.update_window(window, |_, window, cx| window.press("escape", cx))
+            .unwrap();
+        assert!(
+            !cx.read(|cx| app.read(cx).changelog_open),
+            "{label}: Escape leaves the Changelog"
+        );
+        assert!(
+            settings_open(cx, &app),
+            "{label}: Escape returns from the Changelog to Settings underneath"
+        );
+
+        cx.update_window(window, |_, window, cx| {
+            open_menu(window, cx, "Help");
+            window.within("popup-menu").click(0usize, cx); // Changelog
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| app.read(cx).changelog_open)
+            .await;
+        open_settings_from_the_file_menu(cx, window, &app).await;
+        cx.update_window(window, |_, window, cx| window.press("escape", cx))
+            .unwrap();
+        assert!(
+            cx.read(|cx| app.read(cx).changelog_open),
+            "{label}: Escape returns from Settings to the Changelog underneath"
+        );
+        assert!(!settings_open(cx, &app), "{label}: Settings closes");
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[gpui_kit::test]
+    async fn escape_dismisses_overlays_to_the_screen_underneath_in_history_mode(
+        cx: &mut TestAppContext,
+    ) {
+        escape_dismisses_overlays_to_the_screen_underneath(
+            cx,
+            crate::settings::NavigationMode::History,
+            "escape-history",
+        )
+        .await;
+    }
+
+    #[gpui_kit::test]
+    async fn escape_dismisses_overlays_to_the_screen_underneath_in_project_browser_mode(
+        cx: &mut TestAppContext,
+    ) {
+        escape_dismisses_overlays_to_the_screen_underneath(
+            cx,
+            crate::settings::NavigationMode::ProjectBrowser,
+            "escape-project-browser",
+        )
+        .await;
+    }
+
+    #[gpui_kit::test]
+    async fn forward_and_escape_skip_a_deleted_project(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "deleted-project-trail");
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+        })
+        .unwrap();
+        open_settings_from_the_file_menu(cx, window, &app).await;
+
+        cx.update_window(window, |_, window, cx| window.press("alt-left", cx))
+            .unwrap();
+        cx.update_window(window, |_, window, cx| window.press("alt-left", cx))
+            .unwrap();
+        assert!(cx.read(|cx| app.read(cx).open_script.is_none()));
+        assert!(!settings_open(cx, &app));
+
+        app.update(cx, |app, cx| app.delete_project(&project.id, cx));
+        assert!(cx.read(|cx| app.read(cx).projects.is_empty()));
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_ne!(
+                window.find("nav-forward").disabled(),
+                Some(true),
+                "Forward stays available past the deleted Project"
+            );
+            window.press("alt-right", cx);
+        })
+        .unwrap();
+        assert!(
+            settings_open(cx, &app),
+            "Forward skips the deleted Project and opens Settings"
+        );
+        assert!(
+            cx.read(|cx| app.read(cx).open_script.is_none()),
+            "Forward never reopens the deleted Project"
+        );
+
+        cx.update_window(window, |_, window, cx| window.press("escape", cx))
+            .unwrap();
+        assert!(!settings_open(cx, &app), "Escape leaves Settings");
+        assert!(
+            cx.read(|cx| app.read(cx).open_script.is_none()),
+            "Escape skips the deleted Project back to the Project Browser"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[gpui_kit::test]
+    async fn project_browser_mode_disables_forward_to_a_deleted_project(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "browser-forward-deleted");
+        app.update(cx, |app, cx| {
+            app.set_navigation_mode(crate::settings::NavigationMode::ProjectBrowser, cx);
+        });
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| window.press("alt-left", cx))
+            .unwrap();
+        assert!(cx.read(|cx| app.read(cx).open_script.is_none()));
+        app.update(cx, |app, cx| app.delete_project(&project.id, cx));
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("nav-forward").disabled(),
+                Some(true),
+                "Forward to a deleted Project is disabled"
+            );
+            window.press("alt-right", cx);
+        })
+        .unwrap();
+        assert!(
+            cx.read(|cx| app.read(cx).open_script.is_none()),
+            "Forward never opens a deleted Project"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[gpui_kit::test]
+    async fn closing_a_project_clears_the_forward_trail(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "close-clears-forward");
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+        })
+        .unwrap();
+        open_settings_from_the_file_menu(cx, window, &app).await;
+        cx.update_window(window, |_, window, cx| window.press("alt-left", cx))
+            .unwrap();
+        assert!(cx.read(|cx| app.read(cx).open_script.is_some()));
+        assert!(!settings_open(cx, &app));
+
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.close_project(window, cx));
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("nav-forward").disabled(),
+                Some(true),
+                "closing the Project clears the Forward trail"
+            );
+        })
+        .unwrap();
+        assert!(cx.read(|cx| app.read(cx).open_script.is_none()));
+        cx.update_window(window, |_, window, cx| window.press("alt-right", cx))
+            .unwrap();
+        assert!(
+            !settings_open(cx, &app),
+            "Alt+Right cannot reopen Settings after closing"
+        );
+        assert!(cx.read(|cx| app.read(cx).open_script.is_none()));
+        let _ = fs::remove_dir_all(dir);
+    }
+
     #[gpui_kit::test]
     async fn changing_navigation_mode_clears_the_forward_trail_and_stays_on_the_screen(
         cx: &mut TestAppContext,
@@ -7606,6 +7816,27 @@ mod tests {
             (app.history.index, app.history.entries.len())
         });
         assert_eq!(entries, index + 1, "no Forward trail remains");
+
+        app.update(cx, |app, cx| {
+            app.set_navigation_mode(crate::settings::NavigationMode::History, cx);
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.press("alt-right", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert!(
+            cx.read(|cx| app
+                .read(cx)
+                .open_script
+                .as_ref()
+                .is_some_and(|open| open.project().id == project.id)),
+            "Forward cannot revisit the screen from before the mode change"
+        );
+        assert!(
+            !settings_open(cx, &app),
+            "the cleared Forward destination does not reopen Settings"
+        );
 
         let _ = fs::remove_dir_all(dir);
     }
