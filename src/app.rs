@@ -15647,7 +15647,19 @@ mod tests {
             window.render_frame(cx);
             app.update(cx, |app, cx| app.open_about(window, cx));
             window.render_frame(cx);
+            window.render_frame(cx);
             assert!(window.has_active_dialog(cx), "the dialog is open");
+            let dialog = window.find_by_label("About Bedub");
+            assert_eq!(
+                dialog.role(),
+                Some(gpui_kit::Role::Dialog),
+                "the open modal keeps its dialog semantics"
+            );
+            assert_eq!(
+                dialog.focused(),
+                Some(true),
+                "the open dialog holds keyboard focus"
+            );
             let nav_back = window.find("nav-back").bounds();
             window.click_at(
                 "nav-back",
@@ -15656,12 +15668,39 @@ mod tests {
             );
             window.render_frame(cx);
             assert!(window.has_active_dialog(cx), "the dialog stays open");
-            window.click("File", cx);
+            assert_eq!(
+                window.find_by_label("About Bedub").focused(),
+                Some(true),
+                "an inert title-bar control does not take focus from the dialog"
+            );
+            let nav_forward = window.find("nav-forward").bounds();
+            window.click_at(
+                "nav-forward",
+                point(nav_forward.size.width / 2., nav_forward.size.height / 2.),
+                cx,
+            );
             window.render_frame(cx);
             assert!(
-                window.try_find("popup-menu").is_none(),
-                "the title-bar menus stay blocked"
+                window.has_active_dialog(cx),
+                "a disabled title-bar control does not dismiss the dialog"
             );
+            assert_eq!(
+                window.find_by_label("About Bedub").focused(),
+                Some(true),
+                "a disabled title-bar control does not take focus from the dialog"
+            );
+            for menu in ["File", "Edit", "Help"] {
+                window.click(menu, cx);
+                window.render_frame(cx);
+                assert!(
+                    window.has_active_dialog(cx),
+                    "the inert {menu} menu trigger does not dismiss the dialog"
+                );
+                assert!(
+                    window.try_find("popup-menu").is_none(),
+                    "the inert {menu} menu trigger stays shut"
+                );
+            }
         })
         .unwrap();
         assert!(
@@ -15673,6 +15712,16 @@ mod tests {
             window.click("about-close", cx);
             window.render_frame(cx);
             assert!(!window.has_active_dialog(cx), "Close dismisses the dialog");
+            window.click("File", cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find("popup-menu").is_some(),
+                "the title-bar menus work again once the dialog closes"
+            );
+        })
+        .unwrap();
+        dismiss_menu(cx, window).await;
+        cx.update_window(window, |_, window, cx| {
             window.click("nav-back", cx);
         })
         .unwrap();
@@ -15682,6 +15731,86 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[gpui_kit::test]
+    async fn dialogs_keep_title_bar_update_and_downloads_inert_until_closed(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, app) = open_bedub(cx);
+        let root =
+            std::env::temp_dir().join(format!("bedub-dialog-title-bar-queue-{}", now_millis()));
+        let model = &models::CATALOGUE[0];
+        let model_dir = root.join(model.repo);
+        fs::create_dir_all(&model_dir).unwrap();
+        fs::write(
+            model_dir.join(format!("{}.part", model.files[0].name)),
+            b"x",
+        )
+        .unwrap();
+        app.update(cx, |app, _| {
+            app.downloads = Downloads::at(root.clone(), "http://127.0.0.1:1");
+            app.update_available = Some(test_update_release());
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("update-available").is_some());
+            assert!(window.try_find("downloads").is_some());
+            app.update(cx, |app, cx| app.open_about(window, cx));
+            window.render_frame(cx);
+            assert!(window.has_active_dialog(cx), "the dialog is open");
+
+            window.click("update-available", cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find("update-install").is_none(),
+                "the inert Update trigger does not open the Update dialog"
+            );
+            assert!(
+                window.has_active_dialog(cx) && window.try_find("about-close").is_some(),
+                "the inert Update trigger keeps the open dialog"
+            );
+
+            window.click("downloads", cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find("queue-resume-0").is_none(),
+                "the inert Downloads trigger does not open the queue"
+            );
+            assert!(
+                window.has_active_dialog(cx) && window.try_find("about-close").is_some(),
+                "the inert Downloads trigger keeps the open dialog"
+            );
+
+            window.click("about-close", cx);
+            window.render_frame(cx);
+            assert!(!window.has_active_dialog(cx), "Close dismisses the dialog");
+            window.click("update-available", cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find("update-install").is_some(),
+                "Update works again once the dialog closes"
+            );
+            window.click("update-later", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            window.try_find("update-install").is_none()
+        })
+        .await;
+        cx.update_window(window, |_, window, cx| {
+            window.click("downloads", cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find("queue-resume-0").is_some(),
+                "Downloads works again once the dialog closes"
+            );
+        })
+        .unwrap();
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[gpui_kit::test]
