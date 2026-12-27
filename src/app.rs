@@ -7424,6 +7424,120 @@ mod tests {
             "title bar Forward follows the same rule"
         );
 
+        cx.update_window(window, |_, window, cx| {
+            window.within("settings-sidebar").click_with_options(
+                "0-2",
+                click_options(MouseButton::Navigate(NavigationDirection::Back)),
+                cx,
+            );
+        })
+        .unwrap();
+        assert!(!settings_open(cx, &app));
+        assert!(
+            cx.read(|cx| app.read(cx).open_script.is_none()),
+            "mouse Back returns all the way to the Project Browser"
+        );
+
+        cx.update_window(window, |_, window, cx| {
+            window.click_with_options(
+                "search",
+                click_options(MouseButton::Navigate(NavigationDirection::Forward)),
+                cx,
+            );
+        })
+        .unwrap();
+        assert!(
+            settings_open(cx, &app),
+            "mouse Forward returns to the screen left before Back"
+        );
+        assert!(
+            cx.read(|cx| app
+                .read(cx)
+                .open_script
+                .as_ref()
+                .is_some_and(|open| open.project().id == project.id)),
+            "mouse Forward restores the Project"
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[gpui_kit::test]
+    fn title_bar_navigation_buttons_disable_when_there_is_no_destination(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "nav-disabled");
+        let assert_buttons = |window: &mut gpui_kit::Window,
+                              cx: &mut gpui_kit::App,
+                              back_disabled: bool,
+                              forward_disabled: bool,
+                              state: &str| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("nav-back").disabled() == Some(true),
+                back_disabled,
+                "{state}: Back disabled={back_disabled}"
+            );
+            assert_eq!(
+                window.find("nav-forward").disabled() == Some(true),
+                forward_disabled,
+                "{state}: Forward disabled={forward_disabled}"
+            );
+        };
+
+        cx.update_window(window, |_, window, cx| {
+            assert_buttons(window, cx, true, true, "History at the Project Browser");
+
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+            assert_buttons(window, cx, false, true, "History in the Editor");
+
+            window.click("nav-back", cx);
+            assert_buttons(
+                window,
+                cx,
+                true,
+                false,
+                "History back at the Project Browser",
+            );
+
+            app.update(cx, |app, cx| {
+                app.set_navigation_mode(crate::settings::NavigationMode::ProjectBrowser, cx);
+            });
+            assert_buttons(
+                window,
+                cx,
+                true,
+                true,
+                "Project Browser mode at the Project Browser after switching",
+            );
+
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+            assert_buttons(
+                window,
+                cx,
+                false,
+                true,
+                "Project Browser mode in the Editor",
+            );
+
+            window.click("nav-back", cx);
+            assert_buttons(
+                window,
+                cx,
+                true,
+                false,
+                "Project Browser mode back at the Project Browser",
+            );
+
+            window.click("nav-forward", cx);
+            assert_buttons(
+                window,
+                cx,
+                false,
+                true,
+                "Project Browser mode forward in the Editor",
+            );
+        })
+        .unwrap();
+
         let _ = fs::remove_dir_all(dir);
     }
 
