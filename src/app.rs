@@ -375,8 +375,8 @@ enum Location {
     Browser,
     Editor(String),
     Settings { under: Option<String> },
-    Logs,
-    Changelog,
+    Logs { under: Option<String> },
+    Changelog { under: Option<String> },
 }
 
 /// One entry in the Settings page's sidebar. Models lists the Model catalogue; the
@@ -426,6 +426,8 @@ impl SettingsSection {
 struct History {
     entries: Vec<Location>,
     index: usize,
+    /// In Project Browser mode, the entry Back left so Forward can restore it.
+    forward: Option<usize>,
 }
 
 impl History {
@@ -433,6 +435,7 @@ impl History {
         Self {
             entries: vec![Location::Browser],
             index: 0,
+            forward: None,
         }
     }
 
@@ -444,18 +447,108 @@ impl History {
         self.entries.truncate(self.index + 1);
         self.entries.push(location);
         self.index = self.entries.len() - 1;
+        self.forward = None;
     }
 
-    /// Whether an earlier entry can still be shown; skipped entries do not count.
-    fn can_go_back(&self, available: impl Fn(&Location) -> bool) -> bool {
+    /// Drops any Forward trail while staying on the current entry.
+    fn clear_forward(&mut self) {
+        self.entries.truncate(self.index + 1);
+        self.forward = None;
+    }
+
+    /// The nearest previous entry that still exists.
+    fn previous_available(&self, available: impl Fn(&Location) -> bool) -> Option<usize> {
         (0..self.index)
             .rev()
-            .any(|index| available(&self.entries[index]))
+            .find(|&index| available(&self.entries[index]))
     }
 
-    /// Whether a later entry can still be shown; skipped entries do not count.
-    fn can_go_forward(&self, available: impl Fn(&Location) -> bool) -> bool {
-        (self.index + 1..self.entries.len()).any(|index| available(&self.entries[index]))
+    /// The nearest following entry that still exists.
+    fn next_available(&self, available: impl Fn(&Location) -> bool) -> Option<usize> {
+        (self.index + 1..self.entries.len()).find(|&index| available(&self.entries[index]))
+    }
+
+    /// The last Project Browser entry at or before the cursor.
+    fn browser_before_current(&self) -> Option<usize> {
+        (0..=self.index)
+            .rev()
+            .find(|&index| matches!(self.entries[index], Location::Browser))
+    }
+
+    /// Where Back moves under `mode`.
+    fn back_target_index(
+        &self,
+        mode: settings::NavigationMode,
+        current: &Location,
+        available: impl Fn(&Location) -> bool,
+    ) -> Option<usize> {
+        match mode {
+            settings::NavigationMode::History => self.previous_available(available),
+            settings::NavigationMode::ProjectBrowser if matches!(current, Location::Browser) => {
+                None
+            }
+            settings::NavigationMode::ProjectBrowser => self.browser_before_current(),
+        }
+    }
+
+    /// Where Forward moves under `mode`.
+    fn forward_target_index(
+        &self,
+        mode: settings::NavigationMode,
+        current: &Location,
+        available: impl Fn(&Location) -> bool,
+    ) -> Option<usize> {
+        match mode {
+            settings::NavigationMode::History => self.next_available(available),
+            settings::NavigationMode::ProjectBrowser if matches!(current, Location::Browser) => {
+                self.forward.filter(|&index| {
+                    self.entries
+                        .get(index)
+                        .is_some_and(|location| available(location))
+                })
+            }
+            settings::NavigationMode::ProjectBrowser => None,
+        }
+    }
+
+    /// Whether Back can move under `mode`.
+    fn can_go_back(
+        &self,
+        mode: settings::NavigationMode,
+        current: &Location,
+        available: impl Fn(&Location) -> bool,
+    ) -> bool {
+        self.back_target_index(mode, current, available).is_some()
+    }
+
+    /// Whether Forward can move under `mode`.
+    fn can_go_forward(
+        &self,
+        mode: settings::NavigationMode,
+        current: &Location,
+        available: impl Fn(&Location) -> bool,
+    ) -> bool {
+        self.forward_target_index(mode, current, available)
+            .is_some()
+    }
+
+    /// Moves the cursor after a Back, remembering the left screen for Project Browser Forward.
+    fn commit_back(&mut self, mode: settings::NavigationMode, target: usize) {
+        match mode {
+            settings::NavigationMode::History => self.index = target,
+            settings::NavigationMode::ProjectBrowser => {
+                self.forward = (self.index != target).then_some(self.index);
+                self.index = target;
+            }
+        }
+    }
+
+    /// Moves the cursor after a Forward, consuming the Project Browser Forward target.
+    fn commit_forward(&mut self, mode: settings::NavigationMode, target: usize) {
+        self.index = target;
+        if matches!(mode, settings::NavigationMode::ProjectBrowser) {
+            self.forward = None;
+        }
     }
 }
 
@@ -1014,6 +1107,27 @@ fn nav_button_style(cx: &App) -> ButtonCustomVariant {
         .active(cx.theme().secondary_active)
 }
 
+fn nav_button(
+    cx: &App,
+    id: &'static str,
+    icon: IconName,
+    tooltip: &'static str,
+    disabled: bool,
+) -> Button {
+    Button::new(id)
+        .custom(nav_button_style(cx))
+        .small()
+        .w(TITLE_BAR_HEIGHT)
+        .h(TITLE_BAR_HEIGHT)
+        .rounded(ButtonRounded::None)
+        // Keep the title bar's drag area from swallowing the click.
+        .occlude()
+        .icon(icon)
+        .tooltip(tooltip)
+        .accessibility_label(tooltip)
+        .disabled(disabled)
+}
+
 /// One settings row: the title and its explanation on the left, the control on the right.
 fn setting_row(title: &'static str, description: &'static str, control: AnyElement) -> Field {
     Field::new()
@@ -1346,6 +1460,16 @@ impl BedubApp {
         self.persist_settings(cx);
     }
 
+    /// Switches how Back and Forward work, clearing the Forward trail at once.
+    fn set_navigation_mode(&mut self, mode: settings::NavigationMode, cx: &mut Context<Self>) {
+        if self.settings.navigation_mode == mode {
+            return;
+        }
+        self.settings.navigation_mode = mode;
+        self.history.clear_forward();
+        self.persist_settings(cx);
+    }
+
     /// Whether the Sinhala text fields transliterate typed Latin.
     pub(crate) fn sinhala_input(&self) -> bool {
         self.settings.sinhala_input
@@ -1399,9 +1523,80 @@ impl BedubApp {
         }
     }
 
+    /// The custom title bar. It paints above dialogs so its frame controls stay
+    /// usable, while its app controls stay inert until the dialog closes.
+    fn title_bar(&self, dialog_open: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let current = self.current_location(cx);
+        let mode = self.settings.navigation_mode;
+        let can_back = self
+            .history
+            .can_go_back(mode, &current, |location| self.location_available(location));
+        let can_forward = self
+            .history
+            .can_go_forward(mode, &current, |location| self.location_available(location));
+        let controls_enabled = !dialog_open;
+
+        let mut back = nav_button(cx, "nav-back", IconName::ChevronLeft, "Back", !can_back);
+        if controls_enabled {
+            back = back.on_click(cx.listener(|this, _, window, cx| this.history_back(window, cx)));
+        }
+        let mut forward = nav_button(
+            cx,
+            "nav-forward",
+            IconName::ChevronRight,
+            "Forward",
+            !can_forward,
+        );
+        if controls_enabled {
+            forward = forward
+                .on_click(cx.listener(|this, _, window, cx| this.history_forward(window, cx)));
+        }
+
+        // Occlude the dialog layer below: its backdrop registers a Drag control
+        // hitbox painted earlier, which otherwise wins the Windows control-area
+        // hit test over the minimize, maximize and close buttons.
+        div().occlude().child(
+            TitleBar::new()
+                .bg(cx.theme().secondary)
+                .border_color(cx.theme().border)
+                // On Linux the kit close button removes the window directly,
+                // bypassing the should-close save that native decorations run.
+                .on_close_window(cx.listener(|this, _, window, _| {
+                    if this.save_script() {
+                        window.remove_window();
+                    }
+                }))
+                .child(
+                    Label::new(APP_NAME)
+                        .text_base()
+                        .font_weight(HEADING_WEIGHT)
+                        .mr_4(),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .mr_2()
+                        .child(back)
+                        .child(forward),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .h_full()
+                        .child(self.title_bar_menus(controls_enabled, cx)),
+                )
+                .child(self.update_button(controls_enabled, cx))
+                .child(self.downloads_button(controls_enabled, cx)),
+        )
+    }
+
     /// The title bar's File/Edit/Help triggers. Each trigger's panel is built when it
     /// opens, so the disabled states follow the Project at that moment.
-    fn title_bar_menus(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn title_bar_menus(&self, controls_enabled: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let app = cx.entity().downgrade();
         // Occlude on the container, behind the dropdown's own popup hitboxes, so the
         // title bar's drag area never sees the click and the menus still open.
@@ -1414,12 +1609,16 @@ impl BedubApp {
             .children(app_menus(self.menu_state()).into_iter().map(|menu| {
                 let name = menu.name.clone();
                 let app = app.clone();
-                Button::new(name.clone())
+                let button = Button::new(name.clone())
                     .label(name.clone())
                     .small()
                     .py_0p5()
                     .compact()
-                    .ghost()
+                    .ghost();
+                if !controls_enabled {
+                    return button.into_any_element();
+                }
+                button
                     // The title bar paints before page content, so this capture runs
                     // before a field's click-outside blur: Edit acts on the field the
                     // user was typing in, not on the dropdown.
@@ -1454,6 +1653,7 @@ impl BedubApp {
                             None => menu,
                         }
                     })
+                    .into_any_element()
             }))
     }
 
@@ -1551,22 +1751,24 @@ impl BedubApp {
 
     /// The screen the app is showing, in the shape history records.
     fn current_location(&self, cx: &App) -> Location {
+        let under = self.open_project_id();
         if self.logs_page.read(cx).is_open() {
-            Location::Logs
+            Location::Logs { under }
         } else if self.changelog_open {
-            Location::Changelog
+            Location::Changelog { under }
         } else if self.settings_open {
-            Location::Settings {
-                under: self
-                    .open_script
-                    .as_ref()
-                    .map(|open| open.project().id.clone()),
-            }
+            Location::Settings { under }
         } else if let Some(open) = &self.open_script {
             Location::Editor(open.project().id.clone())
         } else {
             Location::Browser
         }
+    }
+
+    fn open_project_id(&self) -> Option<String> {
+        self.open_script
+            .as_ref()
+            .map(|open| open.project().id.clone())
     }
 
     /// A screen is reachable unless it is an Editor whose Project was deleted.
@@ -1575,8 +1777,8 @@ impl BedubApp {
             Location::Editor(id) => self.projects.iter().any(|project| &project.id == id),
             Location::Browser
             | Location::Settings { .. }
-            | Location::Logs
-            | Location::Changelog => true,
+            | Location::Logs { .. }
+            | Location::Changelog { .. } => true,
         }
     }
 
@@ -1596,10 +1798,10 @@ impl BedubApp {
         if leaving_editor {
             self.stop_line_playback(cx);
         }
-        if !matches!(location, Location::Logs) {
+        if !matches!(location, Location::Logs { .. }) {
             self.close_logs(cx);
         }
-        if !matches!(location, Location::Changelog) {
+        if !matches!(location, Location::Changelog { .. }) {
             self.changelog_open = false;
         }
         match location {
@@ -1627,27 +1829,38 @@ impl BedubApp {
                 true
             }
             Location::Settings { under } => {
-                let project = Self::project_under(under, &self.projects);
-                if let Some(project) = project {
-                    self.show_editor(&project, window, cx);
-                } else {
-                    self.clear_render();
-                    self.open_script = None;
-                    self.rebuild_script_row_sizes();
-                }
+                self.apply_project_under(under, window, cx);
                 self.settings_open = true;
                 self.error = None;
                 window.focus(&self.settings_focus, cx);
                 true
             }
-            Location::Logs => {
+            Location::Logs { under } => {
+                self.apply_project_under(under, window, cx);
                 self.show_logs(window, cx);
                 true
             }
-            Location::Changelog => {
+            Location::Changelog { under } => {
+                self.apply_project_under(under, window, cx);
                 self.show_changelog(window, cx);
                 true
             }
+        }
+    }
+
+    /// Restores the Project behind an overlay, or clears it when the Project is gone.
+    fn apply_project_under(
+        &mut self,
+        under: &Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(project) = Self::project_under(under, &self.projects) {
+            self.show_editor(&project, window, cx);
+        } else {
+            self.clear_render();
+            self.open_script = None;
+            self.rebuild_script_row_sizes();
         }
     }
 
@@ -1678,10 +1891,7 @@ impl BedubApp {
             return;
         }
         let _span = tracing::info_span!("project.close").entered();
-        let id = self
-            .open_script
-            .as_ref()
-            .map(|open| open.project().id.clone());
+        let id = self.open_project_id();
         self.apply_location(&Location::Browser, window, cx);
         self.history.record(Location::Browser);
         if let Some(id) = id {
@@ -1693,19 +1903,18 @@ impl BedubApp {
     /// Settings sits above the Browser and Editor; opening it saves the Script and keeps
     /// the Project open, so Back returns to the Editor.
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let under = self
-            .open_script
-            .as_ref()
-            .map(|open| open.project().id.clone());
+        let under = self.open_project_id();
         self.navigate_to(Location::Settings { under }, window, cx);
     }
 
     fn open_logs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.navigate_to(Location::Logs, window, cx);
+        let under = self.open_project_id();
+        self.navigate_to(Location::Logs { under }, window, cx);
     }
 
     fn open_changelog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.navigate_to(Location::Changelog, window, cx);
+        let under = self.open_project_id();
+        self.navigate_to(Location::Changelog { under }, window, cx);
     }
 
     fn show_changelog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1728,41 +1937,72 @@ impl BedubApp {
         self.logs_page.update(cx, |page, cx| page.close(cx));
     }
 
+    /// Saves, shows the recorded location at `index`, then commits the history cursor.
+    fn show_history_entry(
+        &mut self,
+        index: usize,
+        commit: impl FnOnce(&mut History),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.save_script() {
+            cx.notify();
+            return false;
+        }
+        let location = self.history.entries[index].clone();
+        if !self.apply_location(&location, window, cx) {
+            return false;
+        }
+        commit(&mut self.history);
+        cx.notify();
+        true
+    }
+
     fn history_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Check the trail before saving, so a Back with nowhere to go leaves the Project untouched.
-        let Some(index) = (0..self.history.index)
-            .rev()
-            .find(|&index| self.location_available(&self.history.entries[index]))
+        let current = self.current_location(cx);
+        let mode = self.settings.navigation_mode;
+        let Some(index) = self
+            .history
+            .back_target_index(mode, &current, |location| self.location_available(location))
         else {
             return;
         };
-        if !self.save_script() {
-            cx.notify();
-            return;
-        }
-        let location = self.history.entries[index].clone();
-        if self.apply_location(&location, window, cx) {
-            self.history.index = index;
-            cx.notify();
-        }
+        self.show_history_entry(
+            index,
+            |history| history.commit_back(mode, index),
+            window,
+            cx,
+        );
     }
 
     fn history_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Check the trail before saving, so Forward with nowhere to go leaves the Project untouched.
-        let Some(index) = (self.history.index + 1..self.history.entries.len())
-            .find(|&index| self.location_available(&self.history.entries[index]))
+        let current = self.current_location(cx);
+        let mode = self.settings.navigation_mode;
+        let Some(index) = self
+            .history
+            .forward_target_index(mode, &current, |location| self.location_available(location))
         else {
             return;
         };
-        if !self.save_script() {
-            cx.notify();
+        self.show_history_entry(
+            index,
+            |history| history.commit_forward(mode, index),
+            window,
+            cx,
+        );
+    }
+
+    /// Escape leaves a page for the screen underneath, independent of Back mode.
+    fn dismiss_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The previous available entry is the screen underneath, even after an
+        // overlay was opened from another overlay and skipping deleted Projects.
+        let Some(index) = self
+            .history
+            .previous_available(|location| self.location_available(location))
+        else {
             return;
-        }
-        let location = self.history.entries[index].clone();
-        if self.apply_location(&location, window, cx) {
-            self.history.index = index;
-            cx.notify();
-        }
+        };
+        self.show_history_entry(index, |history| history.index = index, window, cx);
     }
 
     fn start_download(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -2765,7 +3005,7 @@ impl BedubApp {
             return;
         }
         if self.settings_open || self.logs_page.read(cx).is_open() || self.changelog_open {
-            self.history_back(window, cx);
+            self.dismiss_page(window, cx);
         } else if self.open_script.is_some() {
             self.clear_composer(window, cx);
         }
@@ -3014,7 +3254,9 @@ impl BedubApp {
 
     fn settings_form(&self, section: SettingsSection, cx: &mut Context<Self>) -> AnyElement {
         let rows = match section {
-            SettingsSection::General => vec![self.default_sort_row(cx)],
+            SettingsSection::General => {
+                vec![self.default_sort_row(cx), self.navigation_mode_row(cx)]
+            }
             SettingsSection::Editor => {
                 vec![self.auto_save_row(cx), self.time_field_drag_speed_row(cx)]
             }
@@ -3053,33 +3295,74 @@ impl BedubApp {
             .into_any_element()
     }
 
-    fn default_sort_row(&self, cx: &mut Context<Self>) -> Field {
+    fn choice_row<T: Copy + PartialEq + 'static>(
+        &self,
+        id: &'static str,
+        title: &'static str,
+        description: &'static str,
+        current: T,
+        options: [(&'static str, &'static str, T); 2],
+        select: fn(&mut Self, T, &mut Context<Self>),
+        cx: &mut Context<Self>,
+    ) -> Field {
         let app = cx.entity();
-        let current = self.settings.sort;
-        let button = |id: &'static str, label: &'static str, sort: Sort| {
+        let [first, second] = options.map(|(button_id, label, value)| {
             let app = app.clone();
-            Button::new(id)
+            Button::new(button_id)
                 .label(label)
                 .ghost()
-                .selected(current == sort)
+                .selected(current == value)
                 .on_click(move |_, _, cx| {
-                    app.update(cx, |this, cx| this.set_default_sort(sort, cx));
+                    app.update(cx, |this, cx| select(this, value, cx));
                 })
-        };
-
+        });
         setting_row(
-            "Default sort",
-            "The order the Project Browser opens in.",
-            ButtonGroup::new("settings-sort")
+            title,
+            description,
+            ButtonGroup::new(id)
                 .bg(cx.theme().muted)
                 .rounded(cx.theme().radius)
-                .child(button(
-                    "settings-sort-modified",
-                    "Last modified",
-                    Sort::Modified,
-                ))
-                .child(button("settings-sort-name", "Name A\u{2013}Z", Sort::Name))
+                .child(first)
+                .child(second)
                 .into_any_element(),
+        )
+    }
+
+    fn default_sort_row(&self, cx: &mut Context<Self>) -> Field {
+        self.choice_row(
+            "settings-sort",
+            "Default sort",
+            "The order the Project Browser opens in.",
+            self.settings.sort,
+            [
+                ("settings-sort-modified", "Last modified", Sort::Modified),
+                ("settings-sort-name", "Name A\u{2013}Z", Sort::Name),
+            ],
+            Self::set_default_sort,
+            cx,
+        )
+    }
+
+    fn navigation_mode_row(&self, cx: &mut Context<Self>) -> Field {
+        self.choice_row(
+            "settings-navigation",
+            "Back and Forward",
+            "What the title bar buttons, Alt+Left/Right and mouse Back/Forward do. History walks every screen; Project Browser returns Back to the Project Browser and Forward to the last screen.",
+            self.settings.navigation_mode,
+            [
+                (
+                    "settings-navigation-history",
+                    "History",
+                    settings::NavigationMode::History,
+                ),
+                (
+                    "settings-navigation-project-browser",
+                    "Project Browser",
+                    settings::NavigationMode::ProjectBrowser,
+                ),
+            ],
+            Self::set_navigation_mode,
+            cx,
         )
     }
 
@@ -3578,11 +3861,11 @@ impl BedubApp {
 
     /// The title bar's update trigger: shown while a newer Release is available,
     /// immediately before the downloads trigger and the window controls.
-    fn update_button(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn update_button(&self, controls_enabled: bool, cx: &mut Context<Self>) -> AnyElement {
         if self.update_available.is_none() {
             return div().into_any_element();
         }
-        Button::new("update-available")
+        let button = Button::new("update-available")
             .ghost()
             .small()
             .size(TITLE_BAR_HEIGHT)
@@ -3590,15 +3873,20 @@ impl BedubApp {
             .occlude()
             .icon(Icon::new(IconName::RefreshCw).text_color(cx.theme().info))
             .tooltip("Update available")
-            .accessibility_label("Update available")
-            .on_click(cx.listener(|this, _, window, cx| this.open_update_dialog(window, cx)))
-            .into_any_element()
+            .accessibility_label("Update available");
+        if controls_enabled {
+            button
+                .on_click(cx.listener(|this, _, window, cx| this.open_update_dialog(window, cx)))
+                .into_any_element()
+        } else {
+            button.into_any_element()
+        }
     }
 
     /// The title bar's downloads trigger: a window-control-sized button whose icon
     /// colour reports the queue state, plus the queue popover. Hidden while nothing
     /// is downloading, paused or failed.
-    fn downloads_button(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn downloads_button(&self, controls_enabled: bool, cx: &mut Context<Self>) -> AnyElement {
         if !has_unfinished_downloads(self.downloads.snapshots()) {
             return div().into_any_element();
         }
@@ -3615,6 +3903,9 @@ impl BedubApp {
             .icon(Icon::new(IconName::ArrowDown).text_color(color))
             .tooltip("Downloads")
             .accessibility_label("Downloads");
+        if !controls_enabled {
+            return trigger.into_any_element();
+        }
 
         // Occlude the wrapper, not the trigger: the popover listens for the press on
         // its own wrapper, and blocking that would keep the queue from opening.
@@ -4856,12 +5147,7 @@ impl Render for BedubApp {
         } else {
             self.browser(window, cx)
         };
-        let can_back = self
-            .history
-            .can_go_back(|location| self.location_available(location));
-        let can_forward = self
-            .history
-            .can_go_forward(|location| self.location_available(location));
+        let dialog_open = window.has_active_dialog(cx);
 
         div()
             .flex()
@@ -4884,74 +5170,15 @@ impl Render for BedubApp {
                     _ => {}
                 }
             }))
-            .child(
-                TitleBar::new()
-                    .bg(cx.theme().secondary)
-                    .border_color(cx.theme().border)
-                    // On Linux the kit close button removes the window directly,
-                    // bypassing the should-close save that native decorations run.
-                    .on_close_window(cx.listener(|this, _, window, _| {
-                        if this.save_script() {
-                            window.remove_window();
-                        }
-                    }))
-                    .child(
-                        Label::new(APP_NAME)
-                            .text_base()
-                            .font_weight(HEADING_WEIGHT)
-                            .mr_4(),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .mr_2()
-                            .child(
-                                Button::new("nav-back")
-                                    .custom(nav_button_style(cx))
-                                    .small()
-                                    .w(TITLE_BAR_HEIGHT)
-                                    .h(TITLE_BAR_HEIGHT)
-                                    .rounded(ButtonRounded::None)
-                                    // Keep the title bar's drag area from swallowing the click.
-                                    .occlude()
-                                    .icon(IconName::ChevronLeft)
-                                    .tooltip("Back")
-                                    .accessibility_label("Back")
-                                    .disabled(!can_back)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.history_back(window, cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new("nav-forward")
-                                    .custom(nav_button_style(cx))
-                                    .small()
-                                    .w(TITLE_BAR_HEIGHT)
-                                    .h(TITLE_BAR_HEIGHT)
-                                    .rounded(ButtonRounded::None)
-                                    .occlude()
-                                    .icon(IconName::ChevronRight)
-                                    .tooltip("Forward")
-                                    .accessibility_label("Forward")
-                                    .disabled(!can_forward)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.history_forward(window, cx)
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .h_full()
-                            .child(self.title_bar_menus(cx)),
-                    )
-                    .child(self.update_button(cx))
-                    .child(self.downloads_button(cx)),
-            )
+            .child(if dialog_open {
+                // Above the dialog layer (10 + stack) but below popup menus (100),
+                // so the window frame stays reachable while a dialog is open.
+                deferred(self.title_bar(true, cx))
+                    .with_priority(gpui_kit::base::POPUP_PRIORITY - 1)
+                    .into_any_element()
+            } else {
+                self.title_bar(false, cx).into_any_element()
+            })
             .child(div().flex_1().min_h(px(0.)).child(content))
     }
 }
@@ -5441,6 +5668,7 @@ mod tests {
     };
     use gpui_kit::base::input::InputContextMenuCapabilities;
     use gpui_kit::base::test_support;
+    use gpui_kit::component::WindowExt as _;
     use gpui_kit::point;
     use gpui_kit::px;
     use gpui_kit::size;
@@ -6358,20 +6586,74 @@ mod tests {
 
     #[test]
     fn history_disables_a_direction_whose_only_entry_was_skipped() {
+        use crate::settings::NavigationMode;
+
         let available = |location: &Location| !matches!(location, Location::Editor(_));
         let gone = || Location::Editor("gone".to_owned());
 
         let forward = History {
             entries: vec![Location::Browser, gone()],
             index: 0,
+            forward: None,
         };
-        assert!(!forward.can_go_forward(available));
+        assert!(!forward.can_go_forward(NavigationMode::History, &Location::Browser, available));
 
         let back = History {
             entries: vec![gone(), Location::Browser],
             index: 1,
+            forward: None,
         };
-        assert!(!back.can_go_back(available));
+        assert!(!back.can_go_back(NavigationMode::History, &Location::Browser, available));
+    }
+
+    #[test]
+    fn project_browser_mode_keeps_the_trail_and_remembers_the_forward_screen() {
+        use crate::settings::NavigationMode;
+
+        let available = |_: &Location| true;
+        let editor = Location::Editor("a".to_owned());
+        let settings = Location::Settings {
+            under: Some("a".to_owned()),
+        };
+        let mut history = History::new();
+        history.record(editor.clone());
+        history.record(settings.clone());
+        let mode = NavigationMode::ProjectBrowser;
+
+        assert!(history.can_go_back(mode, &settings, available));
+        assert!(!history.can_go_forward(mode, &settings, available));
+
+        let target = history
+            .back_target_index(mode, &settings, available)
+            .expect("the Project Browser");
+        history.commit_back(mode, target);
+        assert_eq!(
+            history.entries,
+            [Location::Browser, editor.clone(), settings.clone()]
+        );
+        assert_eq!(history.index, 0);
+        assert!(!history.can_go_back(mode, &Location::Browser, available));
+        assert!(history.can_go_forward(mode, &Location::Browser, available));
+        assert_eq!(
+            history.forward_target_index(mode, &Location::Browser, available),
+            Some(2)
+        );
+
+        let target = history
+            .forward_target_index(mode, &Location::Browser, available)
+            .expect("the remembered screen");
+        history.commit_forward(mode, target);
+        assert_eq!(history.index, 2);
+        assert!(!history.can_go_forward(mode, &settings, available));
+
+        let target = history
+            .back_target_index(mode, &settings, available)
+            .expect("the Project Browser");
+        history.commit_back(mode, target);
+        history.clear_forward();
+        assert_eq!(history.entries, [Location::Browser]);
+        assert_eq!(history.index, 0);
+        assert!(!history.can_go_forward(mode, &Location::Browser, available));
     }
 
     #[test]
@@ -6729,13 +7011,26 @@ mod tests {
                 "compact sort choices align to the card's right edge"
             );
             assert!(
-                window.try_find("settings-divider-1").is_none(),
-                "no divider sits before the only row"
+                window.try_find("settings-divider-1").is_some(),
+                "a divider sits between the two General rows"
+            );
+            assert!(
+                window.try_find("settings-divider-2").is_none(),
+                "no divider follows the last General row"
+            );
+            assert!(
+                drawn(window, "Back and Forward"),
+                "General offers the Back and Forward setting"
             );
             window.click("settings-sort-name", cx);
+            window.click("settings-navigation-project-browser", cx);
         })
         .unwrap();
         assert_eq!(crate::settings::load(&path).sort, Sort::Name);
+        assert_eq!(
+            crate::settings::load(&path).navigation_mode,
+            crate::settings::NavigationMode::ProjectBrowser
+        );
 
         // Editor: the auto-save switch and drag speed slider persist.
         select_settings_section(cx, window, SettingsSection::Editor);
@@ -7143,6 +7438,750 @@ mod tests {
         cx.update_window(window, |_, window, cx| window.press("alt-right", cx))
             .unwrap();
         assert!(settings_open(cx, &app), "Alt+Right goes Forward");
+    }
+
+    #[gpui_kit::test]
+    async fn project_browser_mode_back_goes_to_browser_and_forward_returns_to_the_last_screen(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "browser-mode-nav");
+        app.update(cx, |app, cx| {
+            app.set_navigation_mode(crate::settings::NavigationMode::ProjectBrowser, cx);
+        });
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+        })
+        .unwrap();
+        open_settings_from_the_file_menu(cx, window, &app).await;
+
+        cx.update_window(window, |_, window, cx| window.press("alt-left", cx))
+            .unwrap();
+        assert!(!settings_open(cx, &app));
+        assert!(
+            cx.read(|cx| app.read(cx).open_script.is_none()),
+            "Back returns all the way to the Project Browser"
+        );
+
+        cx.update_window(window, |_, window, cx| window.press("alt-right", cx))
+            .unwrap();
+        assert!(
+            settings_open(cx, &app),
+            "Forward returns to the last screen (Settings), not the Editor"
+        );
+        assert!(
+            cx.read(|cx| app
+                .read(cx)
+                .open_script
+                .as_ref()
+                .is_some_and(|open| open.project().id == project.id)),
+            "Forward to Settings returns with its Project"
+        );
+
+        cx.update_window(window, |_, window, cx| {
+            window.press("alt-right", cx);
+        })
+        .unwrap();
+        assert!(settings_open(cx, &app), "Forward has nowhere further to go");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("nav-back", cx);
+        })
+        .unwrap();
+        assert!(!settings_open(cx, &app));
+        assert!(
+            cx.read(|cx| app.read(cx).open_script.is_none()),
+            "title bar Back follows the same rule"
+        );
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("nav-forward", cx);
+        })
+        .unwrap();
+        assert!(
+            settings_open(cx, &app),
+            "title bar Forward follows the same rule"
+        );
+
+        cx.update_window(window, |_, window, cx| {
+            window.within("settings-sidebar").click_with_options(
+                "0-2",
+                click_options(MouseButton::Navigate(NavigationDirection::Back)),
+                cx,
+            );
+        })
+        .unwrap();
+        assert!(!settings_open(cx, &app));
+        assert!(
+            cx.read(|cx| app.read(cx).open_script.is_none()),
+            "mouse Back returns all the way to the Project Browser"
+        );
+
+        cx.update_window(window, |_, window, cx| {
+            window.click_with_options(
+                "search",
+                click_options(MouseButton::Navigate(NavigationDirection::Forward)),
+                cx,
+            );
+        })
+        .unwrap();
+        assert!(
+            settings_open(cx, &app),
+            "mouse Forward returns to the screen left before Back"
+        );
+        assert!(
+            cx.read(|cx| app
+                .read(cx)
+                .open_script
+                .as_ref()
+                .is_some_and(|open| open.project().id == project.id)),
+            "mouse Forward restores the Project"
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[gpui_kit::test]
+    fn title_bar_navigation_buttons_disable_when_there_is_no_destination(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "nav-disabled");
+        let assert_buttons = |window: &mut gpui_kit::Window,
+                              cx: &mut gpui_kit::App,
+                              back_disabled: bool,
+                              forward_disabled: bool,
+                              state: &str| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("nav-back").disabled() == Some(true),
+                back_disabled,
+                "{state}: Back disabled={back_disabled}"
+            );
+            assert_eq!(
+                window.find("nav-forward").disabled() == Some(true),
+                forward_disabled,
+                "{state}: Forward disabled={forward_disabled}"
+            );
+        };
+
+        cx.update_window(window, |_, window, cx| {
+            assert_buttons(window, cx, true, true, "History at the Project Browser");
+
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+            assert_buttons(window, cx, false, true, "History in the Editor");
+
+            window.click("nav-back", cx);
+            assert_buttons(
+                window,
+                cx,
+                true,
+                false,
+                "History back at the Project Browser",
+            );
+
+            app.update(cx, |app, cx| {
+                app.set_navigation_mode(crate::settings::NavigationMode::ProjectBrowser, cx);
+            });
+            assert_buttons(
+                window,
+                cx,
+                true,
+                true,
+                "Project Browser mode at the Project Browser after switching",
+            );
+
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+            assert_buttons(
+                window,
+                cx,
+                false,
+                true,
+                "Project Browser mode in the Editor",
+            );
+
+            window.click("nav-back", cx);
+            assert_buttons(
+                window,
+                cx,
+                true,
+                false,
+                "Project Browser mode back at the Project Browser",
+            );
+
+            window.click("nav-forward", cx);
+            assert_buttons(
+                window,
+                cx,
+                false,
+                true,
+                "Project Browser mode forward in the Editor",
+            );
+        })
+        .unwrap();
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    async fn escape_dismisses_settings_to_the_editor(
+        cx: &mut TestAppContext,
+        mode: crate::settings::NavigationMode,
+        label: &str,
+    ) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, label);
+        app.update(cx, |app, cx| app.set_navigation_mode(mode, cx));
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+        })
+        .unwrap();
+
+        open_settings_from_the_file_menu(cx, window, &app).await;
+        cx.update_window(window, |_, window, cx| window.press("escape", cx))
+            .unwrap();
+        assert!(!settings_open(cx, &app), "{label}: Escape leaves Settings");
+        assert!(
+            cx.read(|cx| app.read(cx).open_script.is_some()),
+            "{label}: Escape returns from Settings to the Editor underneath"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    async fn escape_dismisses_logs_to_settings(
+        cx: &mut TestAppContext,
+        mode: crate::settings::NavigationMode,
+        label: &str,
+    ) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, label);
+        app.update(cx, |app, cx| app.set_navigation_mode(mode, cx));
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+        })
+        .unwrap();
+
+        open_settings_from_the_file_menu(cx, window, &app).await;
+        cx.update_window(window, |_, window, cx| {
+            open_menu(window, cx, "Help");
+            window.within("popup-menu").click(1usize, cx); // Changelog, Logs
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| {
+            app.read(cx).logs_page.read(cx).is_open()
+        })
+        .await;
+        cx.update_window(window, |_, window, cx| window.press("escape", cx))
+            .unwrap();
+        assert!(
+            !cx.read(|cx| app.read(cx).logs_page.read(cx).is_open()),
+            "{label}: Escape leaves Logs"
+        );
+        assert!(
+            settings_open(cx, &app),
+            "{label}: Escape returns from Logs to Settings underneath"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    async fn escape_dismisses_changelog_to_settings(
+        cx: &mut TestAppContext,
+        mode: crate::settings::NavigationMode,
+        label: &str,
+    ) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, label);
+        app.update(cx, |app, cx| app.set_navigation_mode(mode, cx));
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+        })
+        .unwrap();
+
+        open_settings_from_the_file_menu(cx, window, &app).await;
+        cx.update_window(window, |_, window, cx| {
+            open_menu(window, cx, "Help");
+            window.within("popup-menu").click(0usize, cx); // Changelog
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| app.read(cx).changelog_open)
+            .await;
+        cx.update_window(window, |_, window, cx| window.press("escape", cx))
+            .unwrap();
+        assert!(
+            !cx.read(|cx| app.read(cx).changelog_open),
+            "{label}: Escape leaves the Changelog"
+        );
+        assert!(
+            settings_open(cx, &app),
+            "{label}: Escape returns from the Changelog to Settings underneath"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    async fn escape_dismisses_settings_to_the_changelog(
+        cx: &mut TestAppContext,
+        mode: crate::settings::NavigationMode,
+        label: &str,
+    ) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, label);
+        app.update(cx, |app, cx| app.set_navigation_mode(mode, cx));
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+        })
+        .unwrap();
+
+        cx.update_window(window, |_, window, cx| {
+            open_menu(window, cx, "Help");
+            window.within("popup-menu").click(0usize, cx); // Changelog
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| app.read(cx).changelog_open)
+            .await;
+        open_settings_from_the_file_menu(cx, window, &app).await;
+        cx.update_window(window, |_, window, cx| window.press("escape", cx))
+            .unwrap();
+        assert!(
+            cx.read(|cx| app.read(cx).changelog_open),
+            "{label}: Escape returns from Settings to the Changelog underneath"
+        );
+        assert!(!settings_open(cx, &app), "{label}: Settings closes");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[gpui_kit::test]
+    async fn escape_dismisses_settings_to_the_editor_in_history_mode(cx: &mut TestAppContext) {
+        escape_dismisses_settings_to_the_editor(
+            cx,
+            crate::settings::NavigationMode::History,
+            "escape-settings-history",
+        )
+        .await;
+    }
+
+    #[gpui_kit::test]
+    async fn escape_dismisses_settings_to_the_editor_in_project_browser_mode(
+        cx: &mut TestAppContext,
+    ) {
+        escape_dismisses_settings_to_the_editor(
+            cx,
+            crate::settings::NavigationMode::ProjectBrowser,
+            "escape-settings-project-browser",
+        )
+        .await;
+    }
+
+    #[gpui_kit::test]
+    async fn escape_dismisses_logs_to_settings_in_history_mode(cx: &mut TestAppContext) {
+        escape_dismisses_logs_to_settings(
+            cx,
+            crate::settings::NavigationMode::History,
+            "escape-logs-history",
+        )
+        .await;
+    }
+
+    #[gpui_kit::test]
+    async fn escape_dismisses_logs_to_settings_in_project_browser_mode(cx: &mut TestAppContext) {
+        escape_dismisses_logs_to_settings(
+            cx,
+            crate::settings::NavigationMode::ProjectBrowser,
+            "escape-logs-project-browser",
+        )
+        .await;
+    }
+
+    #[gpui_kit::test]
+    async fn escape_dismisses_changelog_to_settings_in_history_mode(cx: &mut TestAppContext) {
+        escape_dismisses_changelog_to_settings(
+            cx,
+            crate::settings::NavigationMode::History,
+            "escape-changelog-history",
+        )
+        .await;
+    }
+
+    #[gpui_kit::test]
+    async fn escape_dismisses_changelog_to_settings_in_project_browser_mode(
+        cx: &mut TestAppContext,
+    ) {
+        escape_dismisses_changelog_to_settings(
+            cx,
+            crate::settings::NavigationMode::ProjectBrowser,
+            "escape-changelog-project-browser",
+        )
+        .await;
+    }
+
+    #[gpui_kit::test]
+    async fn escape_dismisses_settings_to_the_changelog_in_history_mode(cx: &mut TestAppContext) {
+        escape_dismisses_settings_to_the_changelog(
+            cx,
+            crate::settings::NavigationMode::History,
+            "escape-over-settings-history",
+        )
+        .await;
+    }
+
+    #[gpui_kit::test]
+    async fn escape_dismisses_settings_to_the_changelog_in_project_browser_mode(
+        cx: &mut TestAppContext,
+    ) {
+        escape_dismisses_settings_to_the_changelog(
+            cx,
+            crate::settings::NavigationMode::ProjectBrowser,
+            "escape-over-settings-project-browser",
+        )
+        .await;
+    }
+
+    #[gpui_kit::test]
+    async fn project_browser_forward_restores_settings_and_escape_dismisses_to_editor(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "pb-forward-settings");
+        app.update(cx, |app, cx| {
+            app.set_navigation_mode(crate::settings::NavigationMode::ProjectBrowser, cx);
+        });
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+        })
+        .unwrap();
+        open_settings_from_the_file_menu(cx, window, &app).await;
+
+        cx.update_window(window, |_, window, cx| window.press("alt-left", cx))
+            .unwrap();
+        assert!(!settings_open(cx, &app));
+        assert!(
+            cx.read(|cx| app.read(cx).open_script.is_none()),
+            "Back leaves Settings and closes the Project"
+        );
+
+        cx.update_window(window, |_, window, cx| window.press("alt-right", cx))
+            .unwrap();
+        assert!(settings_open(cx, &app), "Forward restores Settings");
+        assert!(
+            cx.read(|cx| app
+                .read(cx)
+                .open_script
+                .as_ref()
+                .is_some_and(|open| open.project().id == project.id)),
+            "Forward restores the Project behind Settings"
+        );
+
+        cx.update_window(window, |_, window, cx| window.press("escape", cx))
+            .unwrap();
+        assert!(!settings_open(cx, &app), "Escape dismisses Settings");
+        assert!(
+            cx.read(|cx| app
+                .read(cx)
+                .open_script
+                .as_ref()
+                .is_some_and(|open| open.project().id == project.id)),
+            "Escape leaves the restored Editor underneath"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[gpui_kit::test]
+    async fn project_browser_forward_restores_logs_and_escape_dismisses_to_settings(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "pb-forward-logs");
+        app.update(cx, |app, cx| {
+            app.set_navigation_mode(crate::settings::NavigationMode::ProjectBrowser, cx);
+        });
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+        })
+        .unwrap();
+        open_settings_from_the_file_menu(cx, window, &app).await;
+        cx.update_window(window, |_, window, cx| {
+            open_menu(window, cx, "Help");
+            window.within("popup-menu").click(1usize, cx); // Changelog, Logs
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| {
+            app.read(cx).logs_page.read(cx).is_open()
+        })
+        .await;
+
+        cx.update_window(window, |_, window, cx| window.press("alt-left", cx))
+            .unwrap();
+        assert!(
+            !cx.read(|cx| app.read(cx).logs_page.read(cx).is_open()),
+            "Back leaves Logs"
+        );
+        assert!(!settings_open(cx, &app), "Back closes Settings");
+        assert!(
+            cx.read(|cx| app.read(cx).open_script.is_none()),
+            "Back closes the Project"
+        );
+
+        cx.update_window(window, |_, window, cx| window.press("alt-right", cx))
+            .unwrap();
+        assert!(
+            cx.read(|cx| app.read(cx).logs_page.read(cx).is_open()),
+            "Forward restores Logs"
+        );
+        assert!(
+            cx.read(|cx| app
+                .read(cx)
+                .open_script
+                .as_ref()
+                .is_some_and(|open| open.project().id == project.id)),
+            "Forward restores the Project behind Logs"
+        );
+
+        cx.update_window(window, |_, window, cx| window.press("escape", cx))
+            .unwrap();
+        assert!(
+            !cx.read(|cx| app.read(cx).logs_page.read(cx).is_open()),
+            "Escape dismisses Logs"
+        );
+        assert!(
+            settings_open(cx, &app),
+            "Escape dismisses Logs to Settings underneath"
+        );
+        assert!(
+            cx.read(|cx| app
+                .read(cx)
+                .open_script
+                .as_ref()
+                .is_some_and(|open| open.project().id == project.id)),
+            "Settings underneath keeps the Project open"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[gpui_kit::test]
+    async fn project_browser_forward_restores_changelog_and_escape_dismisses_to_editor(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "pb-forward-changelog");
+        app.update(cx, |app, cx| {
+            app.set_navigation_mode(crate::settings::NavigationMode::ProjectBrowser, cx);
+        });
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            open_menu(window, cx, "Help");
+            window.within("popup-menu").click(0usize, cx); // Changelog
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| app.read(cx).changelog_open)
+            .await;
+
+        cx.update_window(window, |_, window, cx| window.press("alt-left", cx))
+            .unwrap();
+        assert!(
+            !cx.read(|cx| app.read(cx).changelog_open),
+            "Back leaves Changelog"
+        );
+        assert!(
+            cx.read(|cx| app.read(cx).open_script.is_none()),
+            "Back closes the Project"
+        );
+
+        cx.update_window(window, |_, window, cx| window.press("alt-right", cx))
+            .unwrap();
+        assert!(
+            cx.read(|cx| app.read(cx).changelog_open),
+            "Forward restores the Changelog"
+        );
+        assert!(
+            cx.read(|cx| app
+                .read(cx)
+                .open_script
+                .as_ref()
+                .is_some_and(|open| open.project().id == project.id)),
+            "Forward restores the Project behind the Changelog"
+        );
+
+        cx.update_window(window, |_, window, cx| window.press("escape", cx))
+            .unwrap();
+        assert!(
+            !cx.read(|cx| app.read(cx).changelog_open),
+            "Escape dismisses the Changelog"
+        );
+        assert!(
+            cx.read(|cx| app
+                .read(cx)
+                .open_script
+                .as_ref()
+                .is_some_and(|open| open.project().id == project.id)),
+            "Escape leaves the restored Editor underneath"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[gpui_kit::test]
+    async fn forward_and_escape_skip_a_deleted_project(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "deleted-project-trail");
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+        })
+        .unwrap();
+        open_settings_from_the_file_menu(cx, window, &app).await;
+
+        cx.update_window(window, |_, window, cx| window.press("alt-left", cx))
+            .unwrap();
+        cx.update_window(window, |_, window, cx| window.press("alt-left", cx))
+            .unwrap();
+        assert!(cx.read(|cx| app.read(cx).open_script.is_none()));
+        assert!(!settings_open(cx, &app));
+
+        app.update(cx, |app, cx| app.delete_project(&project.id, cx));
+        assert!(cx.read(|cx| app.read(cx).projects.is_empty()));
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_ne!(
+                window.find("nav-forward").disabled(),
+                Some(true),
+                "Forward stays available past the deleted Project"
+            );
+            window.press("alt-right", cx);
+        })
+        .unwrap();
+        assert!(
+            settings_open(cx, &app),
+            "Forward skips the deleted Project and opens Settings"
+        );
+        assert!(
+            cx.read(|cx| app.read(cx).open_script.is_none()),
+            "Forward never reopens the deleted Project"
+        );
+
+        cx.update_window(window, |_, window, cx| window.press("escape", cx))
+            .unwrap();
+        assert!(!settings_open(cx, &app), "Escape leaves Settings");
+        assert!(
+            cx.read(|cx| app.read(cx).open_script.is_none()),
+            "Escape skips the deleted Project back to the Project Browser"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[gpui_kit::test]
+    async fn project_browser_mode_disables_forward_to_a_deleted_project(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "browser-forward-deleted");
+        app.update(cx, |app, cx| {
+            app.set_navigation_mode(crate::settings::NavigationMode::ProjectBrowser, cx);
+        });
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| window.press("alt-left", cx))
+            .unwrap();
+        assert!(cx.read(|cx| app.read(cx).open_script.is_none()));
+        app.update(cx, |app, cx| app.delete_project(&project.id, cx));
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("nav-forward").disabled(),
+                Some(true),
+                "Forward to a deleted Project is disabled"
+            );
+            window.press("alt-right", cx);
+        })
+        .unwrap();
+        assert!(
+            cx.read(|cx| app.read(cx).open_script.is_none()),
+            "Forward never opens a deleted Project"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[gpui_kit::test]
+    async fn closing_a_project_clears_the_forward_trail(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "close-clears-forward");
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+        })
+        .unwrap();
+        open_settings_from_the_file_menu(cx, window, &app).await;
+        cx.update_window(window, |_, window, cx| window.press("alt-left", cx))
+            .unwrap();
+        assert!(cx.read(|cx| app.read(cx).open_script.is_some()));
+        assert!(!settings_open(cx, &app));
+
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.close_project(window, cx));
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("nav-forward").disabled(),
+                Some(true),
+                "closing the Project clears the Forward trail"
+            );
+        })
+        .unwrap();
+        assert!(cx.read(|cx| app.read(cx).open_script.is_none()));
+        cx.update_window(window, |_, window, cx| window.press("alt-right", cx))
+            .unwrap();
+        assert!(
+            !settings_open(cx, &app),
+            "Alt+Right cannot reopen Settings after closing"
+        );
+        assert!(cx.read(|cx| app.read(cx).open_script.is_none()));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[gpui_kit::test]
+    async fn changing_navigation_mode_clears_the_forward_trail_and_stays_on_the_screen(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "nav-mode-switch");
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+        })
+        .unwrap();
+        open_settings_from_the_file_menu(cx, window, &app).await;
+
+        cx.update_window(window, |_, window, cx| window.press("alt-left", cx))
+            .unwrap();
+        assert!(!settings_open(cx, &app));
+        assert!(
+            cx.read(|cx| app.read(cx).open_script.is_some()),
+            "Back in History mode leaves the Editor open"
+        );
+
+        app.update(cx, |app, cx| {
+            app.set_navigation_mode(crate::settings::NavigationMode::ProjectBrowser, cx);
+        });
+        assert!(!settings_open(cx, &app));
+        assert!(
+            cx.read(|cx| app
+                .read(cx)
+                .open_script
+                .as_ref()
+                .is_some_and(|open| open.project().id == project.id)),
+            "switching mode stays on the current screen"
+        );
+        let (index, entries) = cx.read(|cx| {
+            let app = app.read(cx);
+            (app.history.index, app.history.entries.len())
+        });
+        assert_eq!(entries, index + 1, "no Forward trail remains");
+
+        app.update(cx, |app, cx| {
+            app.set_navigation_mode(crate::settings::NavigationMode::History, cx);
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.press("alt-right", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert!(
+            cx.read(|cx| app
+                .read(cx)
+                .open_script
+                .as_ref()
+                .is_some_and(|open| open.project().id == project.id)),
+            "Forward cannot revisit the screen from before the mode change"
+        );
+        assert!(
+            !settings_open(cx, &app),
+            "the cleared Forward destination does not reopen Settings"
+        );
+
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[gpui_kit::test]
@@ -14924,6 +15963,199 @@ mod tests {
             window.drag(empty, point(empty.x + px(1.), empty.y), cx);
         })
         .unwrap();
+    }
+
+    /// The test platform's `start_window_move` is unimplemented, so a title-bar
+    /// drag while a dialog is open shows up as this panic.
+    #[gpui_kit::test]
+    #[should_panic(expected = "not implemented")]
+    fn title_bar_still_drags_while_a_dialog_is_open(cx: &mut TestAppContext) {
+        let (window, app) = open_bedub(cx);
+
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_about(window, cx));
+            window.render_frame(cx);
+            let help = window.find("Help").bounds();
+            let empty = point(help.right() + px(40.), help.center().y);
+            window.drag(empty, point(empty.x + px(1.), empty.y), cx);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn dialogs_block_title_bar_app_controls_but_keep_the_title_bar_reachable(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "dialog-titlebar");
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+            window.render_frame(cx);
+            app.update(cx, |app, cx| app.open_about(window, cx));
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(window.has_active_dialog(cx), "the dialog is open");
+            let dialog = window.find_by_label("About Bedub");
+            assert_eq!(
+                dialog.role(),
+                Some(gpui_kit::Role::Dialog),
+                "the open modal keeps its dialog semantics"
+            );
+            assert_eq!(
+                dialog.focused(),
+                Some(true),
+                "the open dialog holds keyboard focus"
+            );
+            let nav_back = window.find("nav-back").bounds();
+            window.click_at(
+                "nav-back",
+                point(nav_back.size.width / 2., nav_back.size.height / 2.),
+                cx,
+            );
+            window.render_frame(cx);
+            assert!(window.has_active_dialog(cx), "the dialog stays open");
+            assert_eq!(
+                window.find_by_label("About Bedub").focused(),
+                Some(true),
+                "an inert title-bar control does not take focus from the dialog"
+            );
+            let nav_forward = window.find("nav-forward").bounds();
+            window.click_at(
+                "nav-forward",
+                point(nav_forward.size.width / 2., nav_forward.size.height / 2.),
+                cx,
+            );
+            window.render_frame(cx);
+            assert!(
+                window.has_active_dialog(cx),
+                "a disabled title-bar control does not dismiss the dialog"
+            );
+            assert_eq!(
+                window.find_by_label("About Bedub").focused(),
+                Some(true),
+                "a disabled title-bar control does not take focus from the dialog"
+            );
+            for menu in ["File", "Edit", "Help"] {
+                window.click(menu, cx);
+                window.render_frame(cx);
+                assert!(
+                    window.has_active_dialog(cx),
+                    "the inert {menu} menu trigger does not dismiss the dialog"
+                );
+                assert!(
+                    window.try_find("popup-menu").is_none(),
+                    "the inert {menu} menu trigger stays shut"
+                );
+            }
+        })
+        .unwrap();
+        assert!(
+            cx.read(|cx| app.read(cx).open_script.is_some()),
+            "Back behind the modal does not navigate"
+        );
+
+        cx.update_window(window, |_, window, cx| {
+            window.click("about-close", cx);
+            window.render_frame(cx);
+            assert!(!window.has_active_dialog(cx), "Close dismisses the dialog");
+            window.click("File", cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find("popup-menu").is_some(),
+                "the title-bar menus work again once the dialog closes"
+            );
+        })
+        .unwrap();
+        dismiss_menu(cx, window).await;
+        cx.update_window(window, |_, window, cx| {
+            window.click("nav-back", cx);
+        })
+        .unwrap();
+        assert!(
+            cx.read(|cx| app.read(cx).open_script.is_none()),
+            "Back works again once the dialog closes"
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[gpui_kit::test]
+    async fn dialogs_keep_title_bar_update_and_downloads_inert_until_closed(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, app) = open_bedub(cx);
+        let root =
+            std::env::temp_dir().join(format!("bedub-dialog-title-bar-queue-{}", now_millis()));
+        let model = &models::CATALOGUE[0];
+        let model_dir = root.join(model.repo);
+        fs::create_dir_all(&model_dir).unwrap();
+        fs::write(
+            model_dir.join(format!("{}.part", model.files[0].name)),
+            b"x",
+        )
+        .unwrap();
+        app.update(cx, |app, _| {
+            app.downloads = Downloads::at(root.clone(), "http://127.0.0.1:1");
+            app.update_available = Some(test_update_release());
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("update-available").is_some());
+            assert!(window.try_find("downloads").is_some());
+            app.update(cx, |app, cx| app.open_about(window, cx));
+            window.render_frame(cx);
+            assert!(window.has_active_dialog(cx), "the dialog is open");
+
+            window.click("update-available", cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find("update-install").is_none(),
+                "the inert Update trigger does not open the Update dialog"
+            );
+            assert!(
+                window.has_active_dialog(cx) && window.try_find("about-close").is_some(),
+                "the inert Update trigger keeps the open dialog"
+            );
+
+            window.click("downloads", cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find("queue-resume-0").is_none(),
+                "the inert Downloads trigger does not open the queue"
+            );
+            assert!(
+                window.has_active_dialog(cx) && window.try_find("about-close").is_some(),
+                "the inert Downloads trigger keeps the open dialog"
+            );
+
+            window.click("about-close", cx);
+            window.render_frame(cx);
+            assert!(!window.has_active_dialog(cx), "Close dismisses the dialog");
+            window.click("update-available", cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find("update-install").is_some(),
+                "Update works again once the dialog closes"
+            );
+            window.click("update-later", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            window.try_find("update-install").is_none()
+        })
+        .await;
+        cx.update_window(window, |_, window, cx| {
+            window.click("downloads", cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find("queue-resume-0").is_some(),
+                "Downloads works again once the dialog closes"
+            );
+        })
+        .unwrap();
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[gpui_kit::test]

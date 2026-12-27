@@ -35,6 +35,10 @@ _Avoid_: Back, close file, close window
 Quitting the app, as distinct from closing a Project.
 _Avoid_: Quit project, close
 
+**Back and Forward**:
+Moving between screens without explicitly closing a Project. In History mode they walk every visited screen; in Project Browser mode Back returns to the Project Browser and Forward returns to the screen left before that Back. Escape only dismisses a page to the screen underneath.
+_Avoid_: Close Project, browser navigation
+
 **Script**:
 A Project's material to be dubbed, as an ordered list of lines. Written in the Editor and saved into the Project.
 _Avoid_: Text, document, transcript
