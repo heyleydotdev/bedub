@@ -49,6 +49,17 @@ pub fn normalize_drag_speed(speed: f32) -> f32 {
     drag_speed_at(drag_speed_stop(speed))
 }
 
+/// How the title bar chevrons, shortcuts and mouse buttons move through screens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NavigationMode {
+    /// Walk every visited screen, one step at a time.
+    #[default]
+    History,
+    /// Back returns to the Project Browser; Forward returns to the screen left before it.
+    ProjectBrowser,
+}
+
 /// The settings the Settings page edits. Missing keys read as defaults, so an
 /// older file keeps working after a new setting appears.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -64,6 +75,8 @@ pub struct Settings {
     pub sinhala_input: bool,
     /// Units moved per pixel when dragging a Start/End time segment.
     pub time_field_drag_speed: f32,
+    /// What Back and Forward do.
+    pub navigation_mode: NavigationMode,
 }
 
 impl Default for Settings {
@@ -74,6 +87,7 @@ impl Default for Settings {
             resume_downloads: false,
             sinhala_input: true,
             time_field_drag_speed: DEFAULT_DRAG_SPEED,
+            navigation_mode: NavigationMode::default(),
         }
     }
 }
@@ -160,6 +174,7 @@ mod tests {
             resume_downloads: true,
             sinhala_input: false,
             time_field_drag_speed: 2.0,
+            navigation_mode: NavigationMode::ProjectBrowser,
         };
         save(&settings, &path).unwrap();
         assert_eq!(load(&path), settings);
@@ -191,6 +206,7 @@ mod tests {
         assert_eq!(settings.sort, Sort::Modified);
         assert!(!settings.resume_downloads);
         assert_eq!(settings.time_field_drag_speed, 1.0);
+        assert_eq!(settings.navigation_mode, NavigationMode::History);
         let _ = fs::remove_file(path);
     }
 
