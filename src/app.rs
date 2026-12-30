@@ -379,6 +379,26 @@ enum Location {
     Changelog { under: Option<String> },
 }
 
+/// The History move a Back, Forward or Escape takes.
+#[derive(Clone, Copy)]
+enum HistoryMove {
+    Back,
+    Forward,
+    Dismiss,
+}
+
+/// An action held while the user confirms discarding an Unsaved draft.
+#[derive(Clone)]
+enum PendingAction {
+    CloseProject,
+    Navigate(Location),
+    History { index: usize, movement: HistoryMove },
+    Exit,
+    CloseWindow,
+    StartUpdate,
+    ClearDraft,
+}
+
 /// One entry in the Settings page's sidebar. Models lists the Model catalogue; the
 /// rest are placeholders until the options they name exist.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -1300,23 +1320,21 @@ impl BedubApp {
         let line_player_sub = cx.observe(&line_player, |_, _, cx| cx.notify());
 
         let window_close = this.clone();
-        window.on_window_should_close(cx, move |_, cx| {
-            let saved = window_close
-                .update(cx, |this, _| this.save_script())
-                .unwrap_or(true);
-            if saved {
-                tracing::info!(source = "app", "Bedub closing");
-            }
-            saved
+        window.on_window_should_close(cx, move |window, cx| {
+            window_close
+                .update(cx, |this, cx| {
+                    if this.prompt_discard_unsaved(window, cx, PendingAction::CloseWindow) {
+                        return false;
+                    }
+                    this.save_before_close(window, cx)
+                })
+                .unwrap_or(true)
         });
 
         // Global so Ctrl+W works with nothing focused, not only inside the Editor;
         // the window lets Close Project drop the Script focus the Editor leaves behind.
         on_window_action::<CloseProject>(cx, this.clone(), BedubApp::close_project);
-        let exit = this.clone();
-        App::on_action(cx, move |_: &Exit, cx| {
-            let _ = exit.update(cx, |this, cx| this.exit_app(cx));
-        });
+        on_window_action::<Exit>(cx, this.clone(), BedubApp::exit_app);
         // Global so Back and Forward work with nothing focused, not only inside the window tree.
         on_window_action::<Back>(cx, this.clone(), BedubApp::history_back);
         on_window_action::<Forward>(cx, this.clone(), BedubApp::history_forward);
@@ -1561,8 +1579,11 @@ impl BedubApp {
                 .border_color(cx.theme().border)
                 // On Linux the kit close button removes the window directly,
                 // bypassing the should-close save that native decorations run.
-                .on_close_window(cx.listener(|this, _, window, _| {
-                    if this.save_script() {
+                .on_close_window(cx.listener(|this, _, window, cx| {
+                    if this.prompt_discard_unsaved(window, cx, PendingAction::CloseWindow) {
+                        return;
+                    }
+                    if this.save_before_close(window, cx) {
                         window.remove_window();
                     }
                 }))
@@ -1875,7 +1896,14 @@ impl BedubApp {
         if self.current_location(cx) == location {
             return;
         }
-        if !self.save_script() {
+        if self.prompt_discard_unsaved(window, cx, PendingAction::Navigate(location.clone())) {
+            return;
+        }
+        self.navigate_to_now(location, window, cx);
+    }
+
+    fn navigate_to_now(&mut self, location: Location, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.save_for_leave(window, cx) {
             cx.notify();
             return;
         }
@@ -1886,7 +1914,18 @@ impl BedubApp {
     }
 
     fn close_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.open_script.is_none() || !self.save_script() {
+        if self.open_script.is_none() {
+            cx.notify();
+            return;
+        }
+        if self.prompt_discard_unsaved(window, cx, PendingAction::CloseProject) {
+            return;
+        }
+        self.close_project_now(window, cx);
+    }
+
+    fn close_project_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.save_for_leave(window, cx) {
             cx.notify();
             return;
         }
@@ -1941,11 +1980,11 @@ impl BedubApp {
     fn show_history_entry(
         &mut self,
         index: usize,
-        commit: impl FnOnce(&mut History),
+        movement: HistoryMove,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.save_script() {
+        if !self.save_for_leave(window, cx) {
             cx.notify();
             return false;
         }
@@ -1953,56 +1992,63 @@ impl BedubApp {
         if !self.apply_location(&location, window, cx) {
             return false;
         }
-        commit(&mut self.history);
+        let mode = self.settings.navigation_mode;
+        match movement {
+            HistoryMove::Back => self.history.commit_back(mode, index),
+            HistoryMove::Forward => self.history.commit_forward(mode, index),
+            HistoryMove::Dismiss => self.history.index = index,
+        }
         cx.notify();
         true
     }
 
-    fn history_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn history_target(&self, movement: HistoryMove, cx: &App) -> Option<usize> {
         let current = self.current_location(cx);
         let mode = self.settings.navigation_mode;
-        let Some(index) = self
-            .history
-            .back_target_index(mode, &current, |location| self.location_available(location))
-        else {
+        match movement {
+            HistoryMove::Back => self
+                .history
+                .back_target_index(mode, &current, |location| self.location_available(location)),
+            HistoryMove::Forward => self
+                .history
+                .forward_target_index(mode, &current, |location| self.location_available(location)),
+            HistoryMove::Dismiss => self
+                .history
+                .previous_available(|location| self.location_available(location)),
+        }
+    }
+
+    fn navigate_history(
+        &mut self,
+        movement: HistoryMove,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.history_target(movement, cx) else {
             return;
         };
-        self.show_history_entry(
-            index,
-            |history| history.commit_back(mode, index),
-            window,
-            cx,
-        );
+        if self.prompt_discard_unsaved(window, cx, PendingAction::History { index, movement }) {
+            return;
+        }
+        self.show_history_entry(index, movement, window, cx);
+    }
+
+    fn history_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.navigate_history(HistoryMove::Back, window, cx);
     }
 
     fn history_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let current = self.current_location(cx);
-        let mode = self.settings.navigation_mode;
-        let Some(index) = self
-            .history
-            .forward_target_index(mode, &current, |location| self.location_available(location))
-        else {
-            return;
-        };
-        self.show_history_entry(
-            index,
-            |history| history.commit_forward(mode, index),
-            window,
-            cx,
-        );
+        self.navigate_history(HistoryMove::Forward, window, cx);
     }
 
     /// Escape leaves a page for the screen underneath, independent of Back mode.
     fn dismiss_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // The previous available entry is the screen underneath, even after an
         // overlay was opened from another overlay and skipping deleted Projects.
-        let Some(index) = self
-            .history
-            .previous_available(|location| self.location_available(location))
-        else {
+        let Some(index) = self.history_target(HistoryMove::Dismiss, cx) else {
             return;
         };
-        self.show_history_entry(index, |history| history.index = index, window, cx);
+        self.show_history_entry(index, HistoryMove::Dismiss, window, cx);
     }
 
     fn start_download(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -2519,8 +2565,130 @@ impl BedubApp {
         });
     }
 
-    fn exit_app(&mut self, cx: &mut Context<Self>) {
-        if self.save_script() {
+    /// Whether the Editor holds an Unsaved draft.
+    fn has_unsaved_draft(&self, cx: &App) -> bool {
+        matches!(self.current_location(cx), Location::Editor(_))
+            && (self.composer.draft.read(cx).edited(cx)
+                || self
+                    .line_dialog
+                    .as_ref()
+                    .is_some_and(|dialog| dialog.read(cx).draft_edited(cx)))
+    }
+
+    /// Opens the discard confirmation for `action` and returns true when the Editor holds an
+    /// Unsaved draft; otherwise returns false and leaves `action` to the caller.
+    fn prompt_discard_unsaved(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        action: PendingAction,
+    ) -> bool {
+        if !self.has_unsaved_draft(cx) {
+            return false;
+        }
+        let app = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |alert, _, cx| {
+            let app = app.clone();
+            let action = action.clone();
+            alert
+                .entrance(DialogEntrance::None)
+                .bg(cx.theme().popover)
+                .pb(px(0.))
+                .title("Discard unsaved changes?")
+                .description("Leaving the Editor will discard the unsaved Script line.")
+                .footer(
+                    dialog_footer(cx)
+                        .child(
+                            Button::new("discard-unsaved-cancel")
+                                .label("Cancel")
+                                .flex_1()
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("discard-unsaved-confirm")
+                                .label("Discard")
+                                .danger()
+                                .flex_1()
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    let action = action.clone();
+                                    let _ = app.update(cx, |this, cx| {
+                                        this.run_pending_action(action, window, cx);
+                                    });
+                                }),
+                        ),
+                )
+        });
+        cx.notify();
+        true
+    }
+
+    /// Drops the Editor's Unsaved draft and closes any open Line dialog after the user confirms.
+    fn discard_unsaved_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.composer.draft.read(cx).edited(cx) {
+            self.reset_composer(window, cx);
+        }
+        if self.line_dialog.take().is_some() {
+            self.stop_line_playback(cx);
+            window.close_dialog(cx);
+        }
+    }
+
+    fn run_pending_action(
+        &mut self,
+        action: PendingAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            PendingAction::CloseProject => self.close_project_now(window, cx),
+            PendingAction::Navigate(location) => self.navigate_to_now(location, window, cx),
+            PendingAction::History { index, movement } => {
+                self.show_history_entry(index, movement, window, cx);
+            }
+            PendingAction::Exit => self.exit_now(window, cx),
+            PendingAction::CloseWindow => {
+                if self.save_before_close(window, cx) {
+                    window.remove_window();
+                }
+            }
+            PendingAction::StartUpdate => {
+                self.discard_unsaved_draft(window, cx);
+                self.start_update_download_now(cx);
+            }
+            PendingAction::ClearDraft => {
+                self.discard_unsaved_draft(window, cx);
+                self.clear_composer_now(window, cx);
+            }
+        }
+    }
+
+    /// Saves the Script and, once it succeeds, drops any Unsaved draft before leaving.
+    fn save_for_leave(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.save_script() {
+            return false;
+        }
+        self.discard_unsaved_draft(window, cx);
+        true
+    }
+
+    fn save_before_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let saved = self.save_for_leave(window, cx);
+        if saved {
+            tracing::info!(source = "app", "Bedub closing");
+        }
+        saved
+    }
+
+    fn exit_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.prompt_discard_unsaved(window, cx, PendingAction::Exit) {
+            return;
+        }
+        self.exit_now(window, cx);
+    }
+
+    fn exit_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.save_for_leave(window, cx) {
             tracing::info!(source = "app", "Bedub exiting");
             cx.quit();
         } else {
@@ -2606,7 +2774,17 @@ impl BedubApp {
     }
 
     /// Downloads and verifies the available update, then starts the installer.
-    fn start_update_download(&mut self, cx: &mut Context<Self>) {
+    fn start_update_download(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.update_phase.busy() {
+            return;
+        }
+        if self.prompt_discard_unsaved(window, cx, PendingAction::StartUpdate) {
+            return;
+        }
+        self.start_update_download_now(cx);
+    }
+
+    fn start_update_download_now(&mut self, cx: &mut Context<Self>) {
         let Some(release) = self.update_available.clone() else {
             return;
         };
@@ -2799,6 +2977,13 @@ impl BedubApp {
         if self.open_script.is_none() {
             return;
         }
+        if self.prompt_discard_unsaved(window, cx, PendingAction::ClearDraft) {
+            return;
+        }
+        self.clear_composer_now(window, cx);
+    }
+
+    fn clear_composer_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.reset_composer(window, cx);
         window.focus(&self.composer.draft.read(cx).focus_handle(cx), cx);
         cx.notify();
@@ -5119,8 +5304,8 @@ fn update_primary_button(app: Entity<BedubApp>, phase: &update::Phase) -> AnyEle
         .primary()
         .label(label)
         .disabled(phase.busy())
-        .on_click(move |_, _, cx| {
-            app.update(cx, |this, cx| this.start_update_download(cx));
+        .on_click(move |_, window, cx| {
+            app.update(cx, |this, cx| this.start_update_download(window, cx));
         })
         .into_any_element()
 }
@@ -5887,6 +6072,91 @@ mod tests {
             end_ms: Some(2_000),
             voice: Some(models::CATALOGUE[0].voice.name.to_owned()),
         }
+    }
+
+    /// Opens `project` and types an Unsaved draft into the Composer.
+    fn open_project_with_draft(
+        cx: &mut TestAppContext,
+        window: AnyWindowHandle,
+        app: &Entity<BedubApp>,
+        project: &Project,
+        text: &str,
+    ) {
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+            window.input(text, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+    }
+
+    /// Asserts the discard confirmation alert is open with its canonical copy and actions.
+    fn assert_discard_alert(window: &mut gpui_kit::Window) {
+        assert!(
+            window.try_find("discard-unsaved-confirm").is_some(),
+            "the discard confirmation is open"
+        );
+        let alert = window.find_by_label("Discard unsaved changes?");
+        assert_eq!(
+            alert.description(),
+            Some("Leaving the Editor will discard the unsaved Script line.")
+        );
+        let cancel = window.find("discard-unsaved-cancel");
+        let discard = window.find("discard-unsaved-confirm");
+        assert_eq!(cancel.label(), Some("Cancel"));
+        assert_eq!(discard.label(), Some("Discard"));
+        assert_eq!(
+            cancel.focused(),
+            Some(true),
+            "Cancel is the focused, safe action"
+        );
+        assert!(
+            cancel.bounds().origin.x < discard.bounds().origin.x,
+            "Cancel is first and Discard last"
+        );
+    }
+
+    /// Opens an edited Line dialog over a downloaded line with seeded playback.
+    fn open_edited_line_dialog_with_seeded_playback(
+        cx: &mut TestAppContext,
+        window: AnyWindowHandle,
+        app: &Entity<BedubApp>,
+        dir: &Path,
+        project: &Project,
+    ) {
+        open_editor_with_script(cx, window, app, project, &[downloaded_line("Hello")]);
+        open_line_dialog(cx, window, 0);
+        cx.update_window(window, |_, window, cx| {
+            window.input("!", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let path = dir.join(&project.id).join("audio").join("0001.wav");
+        cx.update_window(window, |_, _, cx| {
+            app.update(cx, |app, cx| {
+                app.line_player.update(cx, |player, _| {
+                    player.test_seed(0, path, Duration::from_secs(2), true, Duration::ZERO);
+                });
+            });
+        })
+        .unwrap();
+    }
+
+    /// Opens Settings over the Editor, then goes Back so Forward targets Settings.
+    fn open_editor_with_settings_ahead(
+        cx: &mut TestAppContext,
+        window: AnyWindowHandle,
+        app: &Entity<BedubApp>,
+        project: &Project,
+    ) {
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+            app.update(cx, |app, cx| app.open_settings(window, cx));
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| window.press("alt-left", cx))
+            .unwrap();
+        assert!(!settings_open(cx, app), "Back returns to the Editor");
     }
 
     /// A Synthesis runner that records the worker's calls and never touches a GPU.
@@ -8124,6 +8394,525 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn closing_a_project_with_an_unsaved_draft_shows_the_discard_alert(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "close-alert");
+        open_project_with_draft(cx, window, &app, &project, "Draft line");
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.close_project(window, cx));
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_discard_alert(window);
+        })
+        .unwrap();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[gpui_kit::test]
+    fn cancelling_closing_a_project_keeps_the_unsaved_draft(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "close-cancel");
+        open_project_with_draft(cx, window, &app, &project, "Draft line");
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.close_project(window, cx));
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_discard_alert(window);
+            window.click("discard-unsaved-cancel", cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find("discard-unsaved-confirm").is_none(),
+                "Cancel dismisses the alert"
+            );
+        })
+        .unwrap();
+        assert!(
+            cx.read(|cx| app.read(cx).open_script.is_some()),
+            "Cancel keeps the Editor open"
+        );
+        assert_eq!(
+            cx.read(|cx| app.read(cx).composer.draft.read(cx).text(cx)),
+            "Draft line",
+            "Cancel keeps the draft unchanged"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[gpui_kit::test]
+    fn discarding_on_close_project_saves_committed_lines_without_the_draft(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "close-discard");
+        app.update(cx, |app, _| app.settings.auto_save = false);
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+            window.input("Committed line", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.input("Draft line", cx);
+            window.render_frame(cx);
+            app.update(cx, |app, cx| app.close_project(window, cx));
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_discard_alert(window);
+            window.click("discard-unsaved-confirm", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert!(
+            cx.read(|cx| app.read(cx).open_script.is_none()),
+            "Discard closes the Project"
+        );
+        let stored = cx.read(|cx| app.read(cx).store.list()[0].script.clone());
+        assert_eq!(stored.len(), 1, "Discard saves committed Script lines");
+        assert_eq!(stored[0].text, "Committed line");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[gpui_kit::test]
+    fn discarding_on_close_project_keeps_the_draft_when_saving_fails(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "close-save-fails");
+        open_project_with_draft(cx, window, &app, &project, "Draft line");
+        fs::remove_dir_all(dir.join(&project.id)).unwrap();
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.close_project(window, cx));
+            window.render_frame(cx);
+            window.click("discard-unsaved-confirm", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert!(
+            cx.read(|cx| app.read(cx).open_script.is_some()),
+            "a failed save keeps the Editor open"
+        );
+        assert_eq!(
+            cx.read(|cx| app.read(cx).composer.draft.read(cx).text(cx)),
+            "Draft line",
+            "a failed save keeps the draft intact"
+        );
+        assert!(
+            cx.read(|cx| app.read(cx).composer.draft.read(cx).edited(cx)),
+            "the kept draft is still an Unsaved draft"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[gpui_kit::test]
+    fn escape_dismisses_the_history_discard_alert_without_discarding_the_draft(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "history-escape");
+        open_project_with_draft(cx, window, &app, &project, "Draft line");
+        cx.update_window(window, |_, window, cx| window.press("alt-left", cx))
+            .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_discard_alert(window);
+            window.press("escape", cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find("discard-unsaved-confirm").is_none(),
+                "Escape dismisses the alert without discarding"
+            );
+        })
+        .unwrap();
+        assert!(
+            cx.read(|cx| app.read(cx).open_script.is_some()),
+            "Escape keeps the Editor open"
+        );
+        assert_eq!(
+            cx.read(|cx| app.read(cx).composer.draft.read(cx).text(cx)),
+            "Draft line",
+            "Escape keeps the draft unchanged"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[gpui_kit::test]
+    fn cancelling_history_back_keeps_the_editor_and_unsaved_draft(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "history-back-cancel");
+        open_project_with_draft(cx, window, &app, &project, "Draft line");
+        cx.update_window(window, |_, window, cx| window.press("alt-left", cx))
+            .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_discard_alert(window);
+            window.click("discard-unsaved-cancel", cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find("discard-unsaved-confirm").is_none(),
+                "Cancel dismisses the alert"
+            );
+        })
+        .unwrap();
+        assert!(
+            cx.read(|cx| app.read(cx).open_script.is_some()),
+            "Cancel keeps the Editor open"
+        );
+        assert_eq!(
+            cx.read(|cx| app.read(cx).composer.draft.read(cx).text(cx)),
+            "Draft line",
+            "Cancel keeps the draft unchanged"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[gpui_kit::test]
+    fn discarding_on_history_back_returns_to_the_browser_without_the_draft(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "history-back-discard");
+        open_project_with_draft(cx, window, &app, &project, "Draft line");
+        cx.update_window(window, |_, window, cx| window.press("alt-left", cx))
+            .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_discard_alert(window);
+            window.click("discard-unsaved-confirm", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert!(
+            cx.read(|cx| app.read(cx).open_script.is_none()),
+            "Discard completes Back to the Project Browser"
+        );
+        assert!(
+            cx.read(|cx| !app.read(cx).composer.draft.read(cx).edited(cx)),
+            "Discard clears the Composer draft"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[gpui_kit::test]
+    fn cancelling_history_forward_keeps_the_editor_and_unsaved_draft(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "history-forward-cancel");
+        open_editor_with_settings_ahead(cx, window, &app, &project);
+        cx.update_window(window, |_, window, cx| {
+            window.input("Draft line", cx);
+            window.render_frame(cx);
+            window.press("alt-right", cx);
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_discard_alert(window);
+            window.click("discard-unsaved-cancel", cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find("discard-unsaved-confirm").is_none(),
+                "Cancel dismisses the alert"
+            );
+        })
+        .unwrap();
+        assert!(
+            cx.read(|cx| app.read(cx).open_script.is_some() && !app.read(cx).settings_open),
+            "Cancel keeps the Editor open"
+        );
+        assert_eq!(
+            cx.read(|cx| app.read(cx).composer.draft.read(cx).text(cx)),
+            "Draft line",
+            "Cancel keeps the draft unchanged"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[gpui_kit::test]
+    fn discarding_on_history_forward_opens_settings_without_the_draft(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "history-forward-discard");
+        open_editor_with_settings_ahead(cx, window, &app, &project);
+        cx.update_window(window, |_, window, cx| {
+            window.input("Draft line", cx);
+            window.render_frame(cx);
+            window.press("alt-right", cx);
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_discard_alert(window);
+            window.click("discard-unsaved-confirm", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert!(
+            settings_open(cx, &app),
+            "Discard completes Forward to Settings"
+        );
+        assert!(
+            cx.read(|cx| !app.read(cx).composer.draft.read(cx).edited(cx)),
+            "Discard clears the Composer draft"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[gpui_kit::test]
+    async fn exit_with_an_unsaved_draft_asks_first_and_cancel_keeps_the_app_and_draft(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "exit-cancel");
+        app.update(cx, |app, _| app.settings.auto_save = false);
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+            window.input("Committed line", cx);
+            window.press("enter", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                app.read(cx).store.list()[0].script.len(),
+                0,
+                "Auto-save off leaves the committed line unsaved on disk"
+            );
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.input("Draft line", cx);
+            window.render_frame(cx);
+            assert!(
+                app.read(cx).composer.draft.read(cx).edited(cx),
+                "typing a second line leaves an Unsaved draft"
+            );
+            open_menu(window, cx, "File");
+            window.within("popup-menu").click(4usize, cx); // Settings, -, Close Project, -, Exit
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            window.try_find("discard-unsaved-confirm").is_some()
+        })
+        .await;
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_discard_alert(window);
+            window.click("discard-unsaved-cancel", cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find("discard-unsaved-confirm").is_none(),
+                "Cancel dismisses the alert"
+            );
+        })
+        .unwrap();
+        assert!(
+            cx.read(|cx| app.read(cx).open_script.is_some()),
+            "Cancel keeps the app and Editor open"
+        );
+        assert_eq!(
+            cx.read(|cx| app.read(cx).composer.draft.read(cx).text(cx)),
+            "Draft line",
+            "Cancel keeps the draft unchanged"
+        );
+        assert_eq!(
+            cx.read(|cx| app.read(cx).store.list()[0].script.len()),
+            0,
+            "Cancel does not save or exit"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[gpui_kit::test]
+    async fn discarding_on_exit_clears_the_draft_and_saves_committed_lines(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "exit-discard");
+        app.update(cx, |app, _| app.settings.auto_save = false);
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+            window.input("Committed line", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.input("Draft line", cx);
+            window.render_frame(cx);
+            open_menu(window, cx, "File");
+            window.within("popup-menu").click(4usize, cx); // Settings, -, Close Project, -, Exit
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            window.try_find("discard-unsaved-confirm").is_some()
+        })
+        .await;
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("discard-unsaved-confirm", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert!(
+            cx.read(|cx| !app.read(cx).composer.draft.read(cx).edited(cx)),
+            "Discard clears the Composer draft"
+        );
+        let saved = cx.read(|cx| app.read(cx).store.list()[0].script.clone());
+        assert_eq!(saved.len(), 1, "Discard saves committed Script lines");
+        assert_eq!(saved[0].text, "Committed line");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[gpui_kit::test]
+    async fn exit_with_a_clean_draft_does_not_ask(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "exit-clean");
+        app.update(cx, |app, _| app.settings.auto_save = false);
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+            window.input("Committed line", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                !app.read(cx).composer.draft.read(cx).edited(cx),
+                "committing the line leaves a clean draft"
+            );
+            open_menu(window, cx, "File");
+            window.within("popup-menu").click(4usize, cx); // Settings, -, Close Project, -, Exit
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| {
+            app.read(cx).store.list()[0].script.len() == 1
+        })
+        .await;
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("discard-unsaved-confirm").is_none(),
+                "a clean draft exits without a prompt"
+            );
+        })
+        .unwrap();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[gpui_kit::test]
+    async fn opening_settings_with_an_unsaved_draft_asks_before_discarding_it(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "settings-dirty");
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+            window.input("Draft line", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_settings(window, cx));
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("discard-unsaved-confirm").is_some(),
+                "leaving the Editor for Settings asks first"
+            );
+            window.click("discard-unsaved-confirm", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert!(settings_open(cx, &app), "Discard opens Settings");
+        assert!(
+            cx.read(|cx| app.read(cx).open_script.is_some()),
+            "the Project stays open underneath Settings"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[gpui_kit::test]
+    fn closing_a_project_with_an_edited_line_dialog_asks_and_cancel_keeps_it_open(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "line-dialog-close-cancel");
+        open_edited_line_dialog_with_seeded_playback(cx, window, &app, &dir, &project);
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.close_project(window, cx));
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_discard_alert(window);
+            window.click("discard-unsaved-cancel", cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find("discard-unsaved-confirm").is_none(),
+                "Cancel dismisses the alert"
+            );
+            assert!(window.try_find("line-dialog-body").is_some());
+        })
+        .unwrap();
+        assert!(
+            cx.read(|cx| app.read(cx).line_dialog.is_some()),
+            "Cancel keeps the Line dialog open"
+        );
+        assert!(
+            cx.read(|cx| app
+                .read(cx)
+                .line_dialog
+                .as_ref()
+                .is_some_and(|dialog| dialog.read(cx).draft_edited(cx))),
+            "Cancel keeps the Line dialog edits intact"
+        );
+        assert!(
+            cx.read(|cx| app.read(cx).line_player.read(cx).is_playing()),
+            "Cancel leaves playback unchanged"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[gpui_kit::test]
+    fn discarding_on_close_project_closes_the_edited_line_dialog_and_stops_playback(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "line-dialog-close-discard");
+        open_edited_line_dialog_with_seeded_playback(cx, window, &app, &dir, &project);
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.close_project(window, cx));
+            window.render_frame(cx);
+            window.click("discard-unsaved-confirm", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert!(
+            cx.read(|cx| app.read(cx).open_script.is_none()),
+            "Discard closes the Project"
+        );
+        assert!(
+            cx.read(|cx| app.read(cx).line_dialog.is_none()),
+            "Discard also closes the Line dialog"
+        );
+        assert!(
+            cx.read(|cx| !app.read(cx).line_player.read(cx).is_playing()
+                && app.read(cx).line_player.read(cx).active_line().is_none()),
+            "Discard stops the seeded line playback"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[gpui_kit::test]
+    fn closing_a_project_with_an_untouched_line_dialog_does_not_ask(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "line-dialog-close-clean");
+        open_editor_with_script(cx, window, &app, &project, &[downloaded_line("Hello")]);
+        open_line_dialog(cx, window, 0);
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.close_project(window, cx));
+            window.render_frame(cx);
+            assert!(
+                window.try_find("discard-unsaved-confirm").is_none(),
+                "an untouched Line dialog does not ask first"
+            );
+        })
+        .unwrap();
+        assert!(
+            cx.read(|cx| app.read(cx).open_script.is_none()),
+            "closing a Project with an untouched Line dialog proceeds"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[gpui_kit::test]
     async fn changing_navigation_mode_clears_the_forward_trail_and_stays_on_the_screen(
         cx: &mut TestAppContext,
     ) {
@@ -8501,6 +9290,65 @@ mod tests {
             let _ = cx;
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn updating_with_an_unsaved_draft_asks_before_discarding_it(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "update-dirty");
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+            window.input("Draft line", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, _| {
+                app.update_available = Some(test_update_release());
+                app.update_download = failing_update_download;
+            });
+            window.render_frame(cx);
+            window.click("update-available", cx);
+            window.render_frame(cx);
+            window.click("update-install", cx);
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("discard-unsaved-confirm").is_some(),
+                "updating with an Unsaved draft asks first"
+            );
+            window.click("discard-unsaved-cancel", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert!(
+            cx.read(|cx| matches!(app.read(cx).update_phase, update::Phase::Ready)),
+            "Cancel does not start the update"
+        );
+        assert!(
+            cx.read(|cx| app.read(cx).composer.draft.read(cx).edited(cx)),
+            "Cancel keeps the draft"
+        );
+
+        cx.update_window(window, |_, window, cx| {
+            window.click("update-install", cx);
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("discard-unsaved-confirm", cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| {
+            matches!(app.read(cx).update_phase, update::Phase::Failed(_))
+        })
+        .await;
+        assert!(
+            cx.read(|cx| !app.read(cx).composer.draft.read(cx).edited(cx)),
+            "Discard clears the draft before the update starts"
+        );
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[gpui_kit::test]
@@ -14470,9 +15318,12 @@ mod tests {
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
+            assert_discard_alert(window);
+            window.click("discard-unsaved-confirm", cx);
+            window.render_frame(cx);
             assert!(
                 app.read(cx).composer.draft.read(cx).text(cx).is_empty(),
-                "Escape clears the draft"
+                "Discard on Escape clears the draft"
             );
             let text = app.read(cx).composer.draft.clone();
             text.update(cx, |draft, cx| draft.set_text("Kept line", window, cx));
@@ -14507,6 +15358,70 @@ mod tests {
         assert!(stored.is_empty(), "the deletion is saved");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn escaping_with_an_unsaved_draft_asks_and_cancel_keeps_it(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "composer-escape-cancel");
+        open_project_with_draft(cx, window, &app, &project, "Draft line");
+        cx.update_window(window, |_, window, cx| window.press("escape", cx))
+            .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_discard_alert(window);
+            window.click("discard-unsaved-cancel", cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find("discard-unsaved-confirm").is_none(),
+                "Cancel dismisses the alert"
+            );
+        })
+        .unwrap();
+        assert!(
+            cx.read(|cx| app.read(cx).open_script.is_some()),
+            "Cancel keeps the Editor open"
+        );
+        assert_eq!(
+            cx.read(|cx| app.read(cx).composer.draft.read(cx).text(cx)),
+            "Draft line",
+            "Cancel keeps the draft unchanged"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[gpui_kit::test]
+    fn discarding_on_escape_clears_the_draft_and_keeps_the_editor_focused(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "composer-escape-discard");
+        open_project_with_draft(cx, window, &app, &project, "Draft line");
+        cx.update_window(window, |_, window, cx| window.press("escape", cx))
+            .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_discard_alert(window);
+            window.click("discard-unsaved-confirm", cx);
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("discard-unsaved-confirm").is_none(),
+                "Discard dismisses the alert"
+            );
+            assert!(
+                app.read(cx).composer.draft.read(cx).is_typing(window, cx),
+                "Discard keeps focus in the Composer"
+            );
+        })
+        .unwrap();
+        assert!(
+            cx.read(|cx| app.read(cx).open_script.is_some()),
+            "Discard keeps the Editor open"
+        );
+        assert!(
+            cx.read(|cx| app.read(cx).composer.draft.read(cx).text(cx).is_empty()),
+            "Discard clears the Composer draft"
+        );
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[gpui_kit::test]

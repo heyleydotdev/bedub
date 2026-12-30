@@ -115,9 +115,9 @@ the next line pinned below it.
   scrolls to it; committing collapses breaks and repeated spaces to one space; clicking a
   row loads its four values into the Composer when idle; Start/End accept
   `MM:SS.mmm`, `MM:SS` or plain seconds and display canonically; blank text
-  is refused inline; Escape clears the draft; the Voice menu lists only downloaded Voices,
-  each with its Model dot; untimed legacy lines show `—`; Delete is immediate from the row
-  context menu with no confirmation or undo.
+  is refused inline; Escape asks before discarding an Unsaved draft and clears it; the Voice
+  menu lists only downloaded Voices, each with its Model dot; untimed legacy lines show `—`;
+  Delete is immediate from the row context menu with no confirmation or undo.
 
 ## Export dialog
 

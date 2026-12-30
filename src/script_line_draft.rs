@@ -121,17 +121,11 @@ impl ScriptLineDraft {
         let timed = script::timeframe(line).is_some();
         self.apply_fields(start_ms, end_ms, &line.text, line.voice.clone(), window, cx);
         // The fields clamp malformed times; an untouched clamped line is not an edit.
-        self.initial = Some(InitialDraft {
-            text: line.text.clone(),
-            start_ms: self.start_ms(cx),
-            end_ms: self.end_ms(cx),
-            timed,
-            voice: line.voice.clone(),
-        });
+        self.remember_initial(timed, cx);
         cx.notify();
     }
 
-    /// Replaces the draft with new-line defaults.
+    /// Replaces the draft with new-line defaults and remembers them as its starting values.
     pub fn set_fields(
         &mut self,
         start_ms: u64,
@@ -141,9 +135,22 @@ impl ScriptLineDraft {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.initial = None;
         self.apply_fields(start_ms, end_ms, text, voice, window, cx);
+        let timed = self.end_ms(cx) > self.start_ms(cx);
+        self.remember_initial(timed, cx);
         cx.notify();
+    }
+
+    fn remember_initial(&mut self, timed: bool, cx: &App) {
+        let start_ms = self.start_ms(cx);
+        let end_ms = self.end_ms(cx);
+        self.initial = Some(InitialDraft {
+            text: self.text(cx),
+            start_ms,
+            end_ms,
+            timed,
+            voice: self.voice.clone(),
+        });
     }
 
     fn apply_fields(
@@ -210,7 +217,7 @@ impl ScriptLineDraft {
         self.end.read(cx).ms()
     }
 
-    /// Whether the draft differs from the line it was loaded from.
+    /// Whether the draft differs from the line or defaults it was loaded with.
     pub fn edited(&self, cx: &App) -> bool {
         let Some(initial) = &self.initial else {
             return false;
@@ -599,6 +606,16 @@ mod tests {
                 "changing text marks the draft dirty"
             )
         });
+        cx.update_window(window, |_, window, cx| {
+            draft.update(cx, |draft, cx| draft.set_text("Saved", window, cx));
+        })
+        .unwrap();
+        cx.read(|cx| {
+            assert!(
+                !draft.read(cx).edited(cx),
+                "changing text back to its starting value makes the draft clean"
+            )
+        });
 
         cx.update_window(window, |_, window, cx| {
             draft.update(cx, |draft, cx| draft.load_line(&saved, window, cx));
@@ -609,6 +626,15 @@ mod tests {
             assert!(
                 draft.read(cx).edited(cx),
                 "changing Voice marks the draft dirty"
+            )
+        });
+        cx.update(|cx| {
+            draft.update(cx, |draft, cx| draft.set_voice(Some("Sanjaya".into()), cx));
+        });
+        cx.read(|cx| {
+            assert!(
+                !draft.read(cx).edited(cx),
+                "changing Voice back to its starting value makes the draft clean"
             )
         });
 
@@ -626,6 +652,120 @@ mod tests {
                 draft.read(cx).timeframe(cx),
                 Some(Duration::from_millis(3_000))
             );
+        });
+        cx.update(|cx| {
+            draft.update(cx, |draft, cx| draft.set_end_ms(3_000, cx));
+        });
+        cx.read(|cx| {
+            assert!(
+                !draft.read(cx).edited(cx),
+                "changing End back to its starting value makes the draft clean"
+            )
+        });
+        cx.update(|cx| {
+            draft.update(cx, |draft, cx| draft.set_start_ms(500, cx));
+        });
+        cx.read(|cx| {
+            assert!(
+                draft.read(cx).edited(cx),
+                "changing Start marks the draft as an Unsaved draft"
+            )
+        });
+        cx.update(|cx| {
+            draft.update(cx, |draft, cx| draft.set_start_ms(1_000, cx));
+        });
+        cx.read(|cx| {
+            assert!(
+                !draft.read(cx).edited(cx),
+                "changing Start back to its starting value makes the draft clean"
+            )
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_new_line_draft_tracks_changes_from_its_defaults(cx: &mut TestAppContext) {
+        let (window, _app, draft, _harness) = open_draft(cx);
+        cx.update_window(window, |_, window, cx| {
+            draft.update(cx, |draft, cx| {
+                draft.set_fields(0, 2_000, "", Some("Sanjaya".into()), window, cx);
+            });
+        })
+        .unwrap();
+        cx.read(|cx| {
+            assert!(
+                !draft.read(cx).edited(cx),
+                "fresh defaults are not an Unsaved draft"
+            );
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            draft.update(cx, |draft, cx| draft.set_text("Hello", window, cx));
+        })
+        .unwrap();
+        cx.read(|cx| assert!(draft.read(cx).edited(cx)));
+        cx.update_window(window, |_, window, cx| {
+            draft.update(cx, |draft, cx| draft.set_text("", window, cx));
+        })
+        .unwrap();
+        cx.read(|cx| {
+            assert!(
+                !draft.read(cx).edited(cx),
+                "changing text back to the new-line default makes the draft clean"
+            )
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            draft.update(cx, |draft, cx| {
+                draft.set_fields(0, 2_000, "", Some("Sanjaya".into()), window, cx);
+                draft.set_voice(Some("Other".into()), cx);
+            });
+        })
+        .unwrap();
+        cx.read(|cx| {
+            assert!(
+                draft.read(cx).edited(cx),
+                "changing Voice marks a new line draft as an Unsaved draft"
+            );
+            assert!(
+                draft.read(cx).line(cx).is_err(),
+                "a blank line with a changed Voice still counts as edited"
+            );
+        });
+        cx.update(|cx| {
+            draft.update(cx, |draft, cx| draft.set_voice(Some("Sanjaya".into()), cx));
+        });
+        cx.read(|cx| {
+            assert!(
+                !draft.read(cx).edited(cx),
+                "changing Voice back to the new-line default makes the draft clean"
+            )
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            draft.update(cx, |draft, cx| {
+                draft.set_fields(0, 2_000, "", Some("Sanjaya".into()), window, cx);
+                draft.set_end_ms(3_000, cx);
+            });
+        })
+        .unwrap();
+        cx.read(|cx| {
+            assert!(
+                draft.read(cx).edited(cx),
+                "changing a time marks a new line draft as an Unsaved draft"
+            );
+            assert!(
+                draft.read(cx).line(cx).is_err(),
+                "a blank line with a changed time still counts as edited"
+            );
+        });
+        cx.update(|cx| {
+            draft.update(cx, |draft, cx| draft.set_end_ms(2_000, cx));
+        });
+        cx.read(|cx| {
+            assert!(
+                !draft.read(cx).edited(cx),
+                "changing End back to the new-line default makes the draft clean"
+            )
         });
     }
 
