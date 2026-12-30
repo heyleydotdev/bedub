@@ -124,7 +124,7 @@ impl LineDialog {
     }
 
     /// Whether the user changed any field from the values the dialog opened with.
-    fn draft_edited(&self, cx: &App) -> bool {
+    pub(crate) fn draft_edited(&self, cx: &App) -> bool {
         self.draft.read(cx).edited(cx)
     }
 

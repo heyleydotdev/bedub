@@ -131,7 +131,7 @@ impl ScriptLineDraft {
         cx.notify();
     }
 
-    /// Replaces the draft with new-line defaults.
+    /// Replaces the draft with new-line defaults and remembers them as its starting values.
     pub fn set_fields(
         &mut self,
         start_ms: u64,
@@ -141,8 +141,16 @@ impl ScriptLineDraft {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.initial = None;
         self.apply_fields(start_ms, end_ms, text, voice, window, cx);
+        let start_ms = self.start_ms(cx);
+        let end_ms = self.end_ms(cx);
+        self.initial = Some(InitialDraft {
+            text: self.text(cx),
+            start_ms,
+            end_ms,
+            timed: end_ms > start_ms,
+            voice: self.voice.clone(),
+        });
         cx.notify();
     }
 
@@ -210,7 +218,7 @@ impl ScriptLineDraft {
         self.end.read(cx).ms()
     }
 
-    /// Whether the draft differs from the line it was loaded from.
+    /// Whether the draft differs from the line or defaults it was loaded with.
     pub fn edited(&self, cx: &App) -> bool {
         let Some(initial) = &self.initial else {
             return false;
@@ -625,6 +633,57 @@ mod tests {
             assert_eq!(
                 draft.read(cx).timeframe(cx),
                 Some(Duration::from_millis(3_000))
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_new_line_draft_tracks_changes_from_its_defaults(cx: &mut TestAppContext) {
+        let (window, _app, draft, _harness) = open_draft(cx);
+        cx.update_window(window, |_, window, cx| {
+            draft.update(cx, |draft, cx| {
+                draft.set_fields(0, 2_000, "", Some("Sanjaya".into()), window, cx);
+            });
+        })
+        .unwrap();
+        cx.read(|cx| {
+            assert!(
+                !draft.read(cx).edited(cx),
+                "fresh defaults are not an unsaved draft"
+            );
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            draft.update(cx, |draft, cx| draft.set_text("Hello", window, cx));
+        })
+        .unwrap();
+        cx.read(|cx| assert!(draft.read(cx).edited(cx)));
+
+        cx.update_window(window, |_, window, cx| {
+            draft.update(cx, |draft, cx| {
+                draft.set_fields(0, 2_000, "", Some("Sanjaya".into()), window, cx);
+                draft.set_voice(Some("Other".into()), cx);
+            });
+        })
+        .unwrap();
+        cx.read(|cx| {
+            assert!(
+                draft.read(cx).edited(cx),
+                "changing Voice marks a new line draft dirty"
+            );
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            draft.update(cx, |draft, cx| {
+                draft.set_fields(0, 2_000, "", Some("Sanjaya".into()), window, cx);
+                draft.set_end_ms(3_000, cx);
+            });
+        })
+        .unwrap();
+        cx.read(|cx| {
+            assert!(
+                draft.read(cx).edited(cx),
+                "changing a time marks a new line draft dirty"
             );
         });
     }

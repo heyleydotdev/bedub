@@ -87,6 +87,11 @@ Composer holds one for the next line or a Loaded line; the Line dialog holds one
 it edits.
 _Avoid_: Edit buffer, form state, draft line
 
+**Unsaved draft**:
+A Script line draft in the Composer or Line dialog whose text, Start, End or Voice differs
+from the loaded line or new-line defaults it started with.
+_Avoid_: Dirty field
+
 **Transliteration**:
 Writing Sinhala by typing the Latin letters its sounds suggest ("Singlish"), which Bedub turns
 into Unicode Sinhala as the user types. Follows the Sipon phonetic convention.
