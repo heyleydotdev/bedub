@@ -8319,6 +8319,24 @@ mod tests {
                 window.try_find("discard-unsaved-confirm").is_some(),
                 "closing with a dirty draft asks first"
             );
+            let alert = window.find_by_label("Discard unsaved changes?");
+            assert_eq!(
+                alert.description(),
+                Some("Leaving the Editor will discard the unsaved Script line.")
+            );
+            let cancel = window.find("discard-unsaved-cancel");
+            let discard = window.find("discard-unsaved-confirm");
+            assert_eq!(cancel.label(), Some("Cancel"));
+            assert_eq!(discard.label(), Some("Discard"));
+            assert_eq!(
+                cancel.focused(),
+                Some(true),
+                "Cancel is the focused, safe action"
+            );
+            assert!(
+                cancel.bounds().origin.x < discard.bounds().origin.x,
+                "Cancel is first and Discard last"
+            );
             window.click("discard-unsaved-cancel", cx);
             window.render_frame(cx);
             assert!(
@@ -8330,6 +8348,11 @@ mod tests {
         assert!(
             cx.read(|cx| app.read(cx).open_script.is_some()),
             "Cancel keeps the Editor open"
+        );
+        assert_eq!(
+            cx.read(|cx| app.read(cx).composer.draft.read(cx).text(cx)),
+            "Draft line",
+            "Cancel keeps the draft unchanged"
         );
 
         cx.update_window(window, |_, window, cx| {
@@ -8351,6 +8374,249 @@ mod tests {
             0,
             "Discard leaves the draft out of the Script"
         );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[gpui_kit::test]
+    fn history_back_and_forward_with_an_unsaved_draft_ask_before_discarding_it(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "history-dirty");
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+            window.input("Draft line", cx);
+            window.render_frame(cx);
+            window.press("alt-left", cx);
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("discard-unsaved-confirm").is_some(),
+                "Back with a dirty draft asks first"
+            );
+            window.press("escape", cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find("discard-unsaved-confirm").is_none(),
+                "Escape dismisses the alert without discarding"
+            );
+        })
+        .unwrap();
+        assert!(
+            cx.read(|cx| app.read(cx).open_script.is_some()),
+            "Escape keeps the Editor open"
+        );
+        assert_eq!(
+            cx.read(|cx| app.read(cx).composer.draft.read(cx).text(cx)),
+            "Draft line",
+            "Escape keeps the draft unchanged"
+        );
+
+        cx.update_window(window, |_, window, cx| window.press("alt-left", cx))
+            .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("discard-unsaved-confirm").is_some(),
+                "Back asks again after Escape"
+            );
+            window.click("discard-unsaved-cancel", cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find("discard-unsaved-confirm").is_none(),
+                "Cancel dismisses the alert"
+            );
+        })
+        .unwrap();
+        assert!(
+            cx.read(|cx| app.read(cx).open_script.is_some()),
+            "Cancel keeps the Editor open"
+        );
+        assert_eq!(
+            cx.read(|cx| app.read(cx).composer.draft.read(cx).text(cx)),
+            "Draft line",
+            "Cancel keeps the draft unchanged"
+        );
+
+        cx.update_window(window, |_, window, cx| window.press("alt-left", cx))
+            .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("discard-unsaved-confirm", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert!(
+            cx.read(|cx| app.read(cx).open_script.is_none()),
+            "Discard completes Back to the Project Browser"
+        );
+        assert!(
+            cx.read(|cx| !app.read(cx).composer.draft.read(cx).edited(cx)),
+            "Discard clears the Composer draft"
+        );
+
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+            app.update(cx, |app, cx| app.open_settings(window, cx));
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| window.press("alt-left", cx))
+            .unwrap();
+        assert!(!settings_open(cx, &app), "Back returns to the Editor");
+        cx.update_window(window, |_, window, cx| {
+            window.input("Draft line", cx);
+            window.render_frame(cx);
+            window.press("alt-right", cx);
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("discard-unsaved-confirm").is_some(),
+                "Forward with a dirty draft asks first"
+            );
+            window.click("discard-unsaved-cancel", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert!(
+            cx.read(|cx| app.read(cx).open_script.is_some() && !app.read(cx).settings_open),
+            "Cancel keeps the Editor open"
+        );
+        assert_eq!(
+            cx.read(|cx| app.read(cx).composer.draft.read(cx).text(cx)),
+            "Draft line",
+            "Cancel keeps the draft unchanged"
+        );
+
+        cx.update_window(window, |_, window, cx| window.press("alt-right", cx))
+            .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("discard-unsaved-confirm", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert!(
+            settings_open(cx, &app),
+            "Discard completes Forward to Settings"
+        );
+        assert!(
+            cx.read(|cx| !app.read(cx).composer.draft.read(cx).edited(cx)),
+            "Discard clears the Composer draft"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[gpui_kit::test]
+    async fn exiting_with_an_unsaved_draft_asks_before_discarding_it(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "exit-dirty");
+        app.update(cx, |app, _| app.settings.auto_save = false);
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_project(&project.id, window, cx));
+            window.input("Committed line", cx);
+            window.press("enter", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                app.read(cx).store.list()[0].script.len(),
+                0,
+                "Auto-save off leaves the committed line unsaved on disk"
+            );
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.input("Draft line", cx);
+            window.render_frame(cx);
+            assert!(
+                app.read(cx).composer.draft.read(cx).edited(cx),
+                "typing a second line leaves an unsaved draft"
+            );
+            open_menu(window, cx, "File");
+            window.within("popup-menu").click(4usize, cx); // Settings, -, Close Project, -, Exit
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            window.try_find("discard-unsaved-confirm").is_some()
+        })
+        .await;
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("discard-unsaved-cancel", cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find("discard-unsaved-confirm").is_none(),
+                "Cancel dismisses the alert"
+            );
+        })
+        .unwrap();
+        assert!(
+            cx.read(|cx| app.read(cx).open_script.is_some()),
+            "Cancel keeps the app and Editor open"
+        );
+        assert_eq!(
+            cx.read(|cx| app.read(cx).composer.draft.read(cx).text(cx)),
+            "Draft line",
+            "Cancel keeps the draft unchanged"
+        );
+        assert_eq!(
+            cx.read(|cx| app.read(cx).store.list()[0].script.len()),
+            0,
+            "Cancel does not save or exit"
+        );
+
+        cx.update_window(window, |_, window, cx| {
+            open_menu(window, cx, "File");
+            window.within("popup-menu").click(4usize, cx); // Settings, -, Close Project, -, Exit
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            window.try_find("discard-unsaved-confirm").is_some()
+        })
+        .await;
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("discard-unsaved-confirm", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert!(
+            cx.read(|cx| !app.read(cx).composer.draft.read(cx).edited(cx)),
+            "Discard clears the Composer draft"
+        );
+        let saved = cx.read(|cx| app.read(cx).store.list()[0].script.clone());
+        assert_eq!(saved.len(), 1, "Discard saves committed Script lines");
+        assert_eq!(saved[0].text, "Committed line");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.input("Second line", cx);
+            window.render_frame(cx);
+            window.click("composer-submit", cx);
+            window.render_frame(cx);
+            assert!(
+                !app.read(cx).composer.draft.read(cx).edited(cx),
+                "committing the line leaves a clean draft"
+            );
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            open_menu(window, cx, "File");
+            window.within("popup-menu").click(4usize, cx); // Settings, -, Close Project, -, Exit
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| {
+            app.read(cx).store.list()[0].script.len() == 2
+        })
+        .await;
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("discard-unsaved-confirm").is_none(),
+                "a clean draft exits without a prompt"
+            );
+        })
+        .unwrap();
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -8398,6 +8664,15 @@ mod tests {
             window.render_frame(cx);
         })
         .unwrap();
+        let path = dir.join(&project.id).join("audio").join("0001.wav");
+        cx.update_window(window, |_, _, cx| {
+            app.update(cx, |app, cx| {
+                app.line_player.update(cx, |player, _| {
+                    player.test_seed(0, path, Duration::from_secs(2), true, Duration::ZERO);
+                });
+            });
+        })
+        .unwrap();
 
         cx.update_window(window, |_, window, cx| {
             app.update(cx, |app, cx| app.close_project(window, cx));
@@ -8409,6 +8684,38 @@ mod tests {
                 window.try_find("discard-unsaved-confirm").is_some(),
                 "an edited Line dialog counts as an unsaved draft"
             );
+            window.click("discard-unsaved-cancel", cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find("discard-unsaved-confirm").is_none(),
+                "Cancel dismisses the alert"
+            );
+            assert!(window.try_find("line-dialog-body").is_some());
+        })
+        .unwrap();
+        assert!(
+            cx.read(|cx| app.read(cx).line_dialog.is_some()),
+            "Cancel keeps the Line dialog open"
+        );
+        assert!(
+            cx.read(|cx| app
+                .read(cx)
+                .line_dialog
+                .as_ref()
+                .is_some_and(|dialog| dialog.read(cx).draft_edited(cx))),
+            "Cancel keeps the Line dialog edits intact"
+        );
+        assert!(
+            cx.read(|cx| app.read(cx).line_player.read(cx).is_playing()),
+            "Cancel leaves playback unchanged"
+        );
+
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.close_project(window, cx));
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
             window.click("discard-unsaved-confirm", cx);
             window.render_frame(cx);
         })
@@ -8420,6 +8727,27 @@ mod tests {
         assert!(
             cx.read(|cx| app.read(cx).line_dialog.is_none()),
             "Discard also closes the Line dialog"
+        );
+        assert!(
+            cx.read(|cx| !app.read(cx).line_player.read(cx).is_playing()
+                && app.read(cx).line_player.read(cx).active_line().is_none()),
+            "Discard stops the seeded line playback"
+        );
+
+        open_editor_with_script(cx, window, &app, &project, &[downloaded_line("Hello")]);
+        open_line_dialog(cx, window, 0);
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.close_project(window, cx));
+            window.render_frame(cx);
+            assert!(
+                window.try_find("discard-unsaved-confirm").is_none(),
+                "an untouched Line dialog does not ask first"
+            );
+        })
+        .unwrap();
+        assert!(
+            cx.read(|cx| app.read(cx).open_script.is_none()),
+            "closing a Project with an untouched Line dialog proceeds"
         );
         let _ = fs::remove_dir_all(dir);
     }

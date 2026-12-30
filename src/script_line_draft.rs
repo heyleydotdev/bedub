@@ -607,6 +607,16 @@ mod tests {
                 "changing text marks the draft dirty"
             )
         });
+        cx.update_window(window, |_, window, cx| {
+            draft.update(cx, |draft, cx| draft.set_text("Saved", window, cx));
+        })
+        .unwrap();
+        cx.read(|cx| {
+            assert!(
+                !draft.read(cx).edited(cx),
+                "changing text back to its starting value makes the draft clean"
+            )
+        });
 
         cx.update_window(window, |_, window, cx| {
             draft.update(cx, |draft, cx| draft.load_line(&saved, window, cx));
@@ -617,6 +627,15 @@ mod tests {
             assert!(
                 draft.read(cx).edited(cx),
                 "changing Voice marks the draft dirty"
+            )
+        });
+        cx.update(|cx| {
+            draft.update(cx, |draft, cx| draft.set_voice(Some("Sanjaya".into()), cx));
+        });
+        cx.read(|cx| {
+            assert!(
+                !draft.read(cx).edited(cx),
+                "changing Voice back to its starting value makes the draft clean"
             )
         });
 
@@ -634,6 +653,33 @@ mod tests {
                 draft.read(cx).timeframe(cx),
                 Some(Duration::from_millis(3_000))
             );
+        });
+        cx.update(|cx| {
+            draft.update(cx, |draft, cx| draft.set_end_ms(3_000, cx));
+        });
+        cx.read(|cx| {
+            assert!(
+                !draft.read(cx).edited(cx),
+                "changing End back to its starting value makes the draft clean"
+            )
+        });
+        cx.update(|cx| {
+            draft.update(cx, |draft, cx| draft.set_start_ms(500, cx));
+        });
+        cx.read(|cx| {
+            assert!(
+                draft.read(cx).edited(cx),
+                "changing Start marks the draft dirty"
+            )
+        });
+        cx.update(|cx| {
+            draft.update(cx, |draft, cx| draft.set_start_ms(1_000, cx));
+        });
+        cx.read(|cx| {
+            assert!(
+                !draft.read(cx).edited(cx),
+                "changing Start back to its starting value makes the draft clean"
+            )
         });
     }
 
@@ -658,6 +704,16 @@ mod tests {
         })
         .unwrap();
         cx.read(|cx| assert!(draft.read(cx).edited(cx)));
+        cx.update_window(window, |_, window, cx| {
+            draft.update(cx, |draft, cx| draft.set_text("", window, cx));
+        })
+        .unwrap();
+        cx.read(|cx| {
+            assert!(
+                !draft.read(cx).edited(cx),
+                "changing text back to the new-line default makes the draft clean"
+            )
+        });
 
         cx.update_window(window, |_, window, cx| {
             draft.update(cx, |draft, cx| {
@@ -671,6 +727,19 @@ mod tests {
                 draft.read(cx).edited(cx),
                 "changing Voice marks a new line draft dirty"
             );
+            assert!(
+                draft.read(cx).line(cx).is_err(),
+                "a blank line with a changed Voice still counts as edited"
+            );
+        });
+        cx.update(|cx| {
+            draft.update(cx, |draft, cx| draft.set_voice(Some("Sanjaya".into()), cx));
+        });
+        cx.read(|cx| {
+            assert!(
+                !draft.read(cx).edited(cx),
+                "changing Voice back to the new-line default makes the draft clean"
+            )
         });
 
         cx.update_window(window, |_, window, cx| {
@@ -685,6 +754,19 @@ mod tests {
                 draft.read(cx).edited(cx),
                 "changing a time marks a new line draft dirty"
             );
+            assert!(
+                draft.read(cx).line(cx).is_err(),
+                "a blank line with a changed time still counts as edited"
+            );
+        });
+        cx.update(|cx| {
+            draft.update(cx, |draft, cx| draft.set_end_ms(2_000, cx));
+        });
+        cx.read(|cx| {
+            assert!(
+                !draft.read(cx).edited(cx),
+                "changing End back to the new-line default makes the draft clean"
+            )
         });
     }
 
