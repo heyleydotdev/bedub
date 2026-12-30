@@ -121,13 +121,7 @@ impl ScriptLineDraft {
         let timed = script::timeframe(line).is_some();
         self.apply_fields(start_ms, end_ms, &line.text, line.voice.clone(), window, cx);
         // The fields clamp malformed times; an untouched clamped line is not an edit.
-        self.initial = Some(InitialDraft {
-            text: line.text.clone(),
-            start_ms: self.start_ms(cx),
-            end_ms: self.end_ms(cx),
-            timed,
-            voice: line.voice.clone(),
-        });
+        self.remember_initial(timed, cx);
         cx.notify();
     }
 
@@ -142,16 +136,21 @@ impl ScriptLineDraft {
         cx: &mut Context<Self>,
     ) {
         self.apply_fields(start_ms, end_ms, text, voice, window, cx);
+        let timed = self.end_ms(cx) > self.start_ms(cx);
+        self.remember_initial(timed, cx);
+        cx.notify();
+    }
+
+    fn remember_initial(&mut self, timed: bool, cx: &App) {
         let start_ms = self.start_ms(cx);
         let end_ms = self.end_ms(cx);
         self.initial = Some(InitialDraft {
             text: self.text(cx),
             start_ms,
             end_ms,
-            timed: end_ms > start_ms,
+            timed,
             voice: self.voice.clone(),
         });
-        cx.notify();
     }
 
     fn apply_fields(
@@ -669,7 +668,7 @@ mod tests {
         cx.read(|cx| {
             assert!(
                 draft.read(cx).edited(cx),
-                "changing Start marks the draft dirty"
+                "changing Start marks the draft as an Unsaved draft"
             )
         });
         cx.update(|cx| {
@@ -695,7 +694,7 @@ mod tests {
         cx.read(|cx| {
             assert!(
                 !draft.read(cx).edited(cx),
-                "fresh defaults are not an unsaved draft"
+                "fresh defaults are not an Unsaved draft"
             );
         });
 
@@ -725,7 +724,7 @@ mod tests {
         cx.read(|cx| {
             assert!(
                 draft.read(cx).edited(cx),
-                "changing Voice marks a new line draft dirty"
+                "changing Voice marks a new line draft as an Unsaved draft"
             );
             assert!(
                 draft.read(cx).line(cx).is_err(),
@@ -752,7 +751,7 @@ mod tests {
         cx.read(|cx| {
             assert!(
                 draft.read(cx).edited(cx),
-                "changing a time marks a new line draft dirty"
+                "changing a time marks a new line draft as an Unsaved draft"
             );
             assert!(
                 draft.read(cx).line(cx).is_err(),
