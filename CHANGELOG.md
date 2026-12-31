@@ -2,6 +2,15 @@
 
 All notable changes to Bedub are recorded here. The newest release is first.
 
+## 0.2.0 - 2027-01-01
+
+### Added
+- Back and Forward navigation between visited screens from the title bar; Escape dismisses the current page to the screen underneath.
+- Confirmation before discarding an Unsaved draft when leaving the Editor.
+
+### Fixed
+- Title-bar Update and Download queue triggers stay clickable while an Update is available.
+
 ## 0.1.0 - 2026-12-19
 
 ### Added
