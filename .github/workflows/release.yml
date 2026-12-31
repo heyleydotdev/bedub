@@ -36,7 +36,7 @@ jobs:
           test -f target/release/DirectML.dll
           iscc=$(find "/c/Program Files (x86)" "/c/Program Files" -maxdepth 2 -iname ISCC.exe 2>/dev/null | head -1)
           test -n "$iscc" || { echo "ISCC.exe not found"; exit 1; }
-          "$iscc" "/DAppVersion=$VERSION" installer/bedub.iss
+          MSYS2_ARG_CONV_EXCL='*' "$iscc" "/DAppVersion=$VERSION" installer/bedub.iss
       - name: Checksums
         shell: bash
         run: |
