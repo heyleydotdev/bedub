@@ -229,6 +229,16 @@ impl Store {
         }
     }
 
+    /// Removes every rendered WAV in the Project, for a whole-Script replacement.
+    pub(crate) fn clear_line_audio(&self, id: &str) -> Result<(), String> {
+        let audio = self.folder(id)?.join("audio");
+        match fs::remove_dir_all(&audio) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!("Could not remove the rendered audio: {error}")),
+        }
+    }
+
     /// Drops the WAV of the deleted Script line at `removed_index` and renumbers
     /// every later line's WAV down one slot so each remaining line keeps its audio.
     pub(crate) fn shift_line_audio_after_delete(
@@ -535,6 +545,20 @@ mod tests {
 
         assert!(!root.join("audio").join("0001.wav").exists());
         assert!(store.read_line_audio(&project.id, 0).is_none());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn clearing_line_audio_removes_every_rendered_wav() {
+        let (store, dir) = temp_store("clear-line-audio");
+        let project = store.create("Episode 1", &dir).unwrap();
+        store.write_line_audio(&project.id, 0, b"one").unwrap();
+        store.write_line_audio(&project.id, 1, b"two").unwrap();
+
+        store.clear_line_audio(&project.id).unwrap();
+        store.clear_line_audio(&project.id).unwrap();
+
+        assert!(!dir.join(&project.id).join("audio").exists());
         let _ = fs::remove_dir_all(dir);
     }
 

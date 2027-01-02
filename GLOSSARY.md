@@ -47,6 +47,14 @@ _Avoid_: Text, document, transcript
 One timed unit of speech in a Script, spoken by one **Voice**. Positional: a line has no identity of its own.
 _Avoid_: Subtitle, cue, paragraph, row, entry
 
+**Subtitle file**:
+An external timed-text file (SubRip `.srt` today) whose cues can become Script lines. It belongs outside a Project until imported.
+_Avoid_: Script, subtitle track
+
+**Subtitle import**:
+Reading a Subtitle file and turning its cues into Script lines, either replacing the current Project's Script or saving it and creating a new Project for the import. Settings > Editor can remember the choice.
+_Avoid_: Upload, transcript import
+
 **Editor**:
 The screen where a Project's Script is written: the list of **Script lines** with a composer
 for the next line pinned below it.

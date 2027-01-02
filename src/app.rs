@@ -19,6 +19,7 @@ use gpui_kit::component::{
         Button, ButtonCustomVariant, ButtonGroup, ButtonRounded, ButtonVariants as _,
         DropdownButton,
     },
+    checkbox::Checkbox,
     dialog::{DialogEntrance, DialogFooter},
     form::{Field, Form},
     input::{
@@ -57,7 +58,7 @@ use crate::{
     project::{app_data_dir, now_millis, untitled_name, visible_projects, Project, Sort, Store},
     script::{self, ScriptLine},
     script_line_draft::{self, ControlsOptions, ScriptLineDraft, ScriptLineDraftEvent},
-    settings,
+    settings, subtitle,
     synthesis::{self, JobState, Synthesis},
     test_voice, time_input, update,
 };
@@ -388,16 +389,51 @@ enum HistoryMove {
     Dismiss,
 }
 
+/// One parsed Subtitle file ready to import.
+#[derive(Clone)]
+struct ImportedSubtitle {
+    /// The chosen file's name, named in the Import subtitle prompt.
+    file_name: String,
+    /// The new Project's name on New Project, from the file's stem.
+    project_name: String,
+    /// The usable cues, already carrying the imported Voice.
+    lines: Vec<ScriptLine>,
+}
+
+/// What Import does with a parsed Subtitle file once an action is chosen.
+#[derive(Clone, Copy)]
+enum ImportAction {
+    Replace,
+    NewProject,
+}
+
+impl From<ImportAction> for settings::SubtitleImport {
+    fn from(action: ImportAction) -> Self {
+        match action {
+            ImportAction::Replace => Self::Replace,
+            ImportAction::NewProject => Self::NewProject,
+        }
+    }
+}
+
 /// An action held while the user confirms discarding an Unsaved draft.
 #[derive(Clone)]
 enum PendingAction {
     CloseProject,
     Navigate(Location),
-    History { index: usize, movement: HistoryMove },
+    History {
+        index: usize,
+        movement: HistoryMove,
+    },
     Exit,
     CloseWindow,
     StartUpdate,
     ClearDraft,
+    ImportSubtitle {
+        action: ImportAction,
+        remember: bool,
+        import: ImportedSubtitle,
+    },
 }
 
 /// One entry in the Settings page's sidebar. Models lists the Model catalogue; the
@@ -1234,6 +1270,8 @@ pub struct BedubApp {
     synthesis_ticking: bool,
     /// The Export dialog's format choice and last result.
     render_export: RenderExport,
+    /// Whether the Import subtitle prompt's Remember my choice checkbox is ticked.
+    import_remember: bool,
     /// The app's shared line playback engine.
     line_player: Entity<ClipPlayer>,
     /// The open Line dialog and the line it edits.
@@ -1377,6 +1415,7 @@ impl BedubApp {
             synthesis: Synthesis::load(),
             synthesis_ticking: false,
             render_export: RenderExport::default(),
+            import_remember: false,
             line_player,
             line_dialog: None,
             test_voice: None,
@@ -1486,6 +1525,15 @@ impl BedubApp {
         }
         self.settings.navigation_mode = mode;
         self.history.clear_forward();
+        self.persist_settings(cx);
+    }
+
+    /// Changes what Import subtitle does when the Script already has lines.
+    fn set_subtitle_import(&mut self, action: settings::SubtitleImport, cx: &mut Context<Self>) {
+        if self.settings.subtitle_import == action {
+            return;
+        }
+        self.settings.subtitle_import = action;
         self.persist_settings(cx);
     }
 
@@ -2661,6 +2709,14 @@ impl BedubApp {
                 self.discard_unsaved_draft(window, cx);
                 self.clear_composer_now(window, cx);
             }
+            PendingAction::ImportSubtitle {
+                action,
+                remember,
+                import,
+            } => {
+                self.discard_unsaved_draft(window, cx);
+                self.run_import_now(action, remember, import, window, cx);
+            }
         }
     }
 
@@ -3451,9 +3507,11 @@ impl BedubApp {
             SettingsSection::General => {
                 vec![self.default_sort_row(cx), self.navigation_mode_row(cx)]
             }
-            SettingsSection::Editor => {
-                vec![self.auto_save_row(cx), self.time_field_drag_speed_row(cx)]
-            }
+            SettingsSection::Editor => vec![
+                self.auto_save_row(cx),
+                self.time_field_drag_speed_row(cx),
+                self.subtitle_import_row(cx),
+            ],
             SettingsSection::Downloads => vec![self.resume_downloads_row(cx)],
             SettingsSection::Advanced => vec![self.data_folder_row(cx)],
             SettingsSection::Models => Vec::new(),
@@ -3495,12 +3553,12 @@ impl BedubApp {
         title: &'static str,
         description: &'static str,
         current: T,
-        options: [(&'static str, &'static str, T); 2],
+        options: Vec<(&'static str, &'static str, T)>,
         select: fn(&mut Self, T, &mut Context<Self>),
         cx: &mut Context<Self>,
     ) -> Field {
         let app = cx.entity();
-        let [first, second] = options.map(|(button_id, label, value)| {
+        let buttons = options.into_iter().map(|(button_id, label, value)| {
             let app = app.clone();
             Button::new(button_id)
                 .label(label)
@@ -3516,8 +3574,7 @@ impl BedubApp {
             ButtonGroup::new(id)
                 .bg(cx.theme().muted)
                 .rounded(cx.theme().radius)
-                .child(first)
-                .child(second)
+                .children(buttons)
                 .into_any_element(),
         )
     }
@@ -3528,7 +3585,7 @@ impl BedubApp {
             "Default sort",
             "The order the Project Browser opens in.",
             self.settings.sort,
-            [
+            vec![
                 ("settings-sort-modified", "Last modified", Sort::Modified),
                 ("settings-sort-name", "Name A\u{2013}Z", Sort::Name),
             ],
@@ -3543,7 +3600,7 @@ impl BedubApp {
             "Back and Forward",
             "What the title bar buttons, Alt+Left/Right and mouse Back/Forward do. History walks every screen; Project Browser returns Back to the Project Browser and Forward to the last screen.",
             self.settings.navigation_mode,
-            [
+            vec![
                 (
                     "settings-navigation-history",
                     "History",
@@ -3556,6 +3613,30 @@ impl BedubApp {
                 ),
             ],
             Self::set_navigation_mode,
+            cx,
+        )
+    }
+
+    fn subtitle_import_row(&self, cx: &mut Context<Self>) -> Field {
+        self.choice_row(
+            "settings-subtitle-import",
+            "Subtitle import",
+            "What importing a subtitle does when the Script already has lines.",
+            self.settings.subtitle_import,
+            vec![
+                ("settings-import-ask", "Ask", settings::SubtitleImport::Ask),
+                (
+                    "settings-import-new-project",
+                    "New Project",
+                    settings::SubtitleImport::NewProject,
+                ),
+                (
+                    "settings-import-replace",
+                    "Replace",
+                    settings::SubtitleImport::Replace,
+                ),
+            ],
+            Self::set_subtitle_import,
             cx,
         )
     }
@@ -4394,6 +4475,18 @@ impl BedubApp {
             .into_any_element()
     }
 
+    /// The Editor Page header's standard action; it picks a Subtitle file to import.
+    fn import_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        let disabled = self.open_script.is_none() || self.render_active();
+        Button::new("import-subtitle")
+            .label("Import")
+            .tooltip("Import subtitle")
+            .accessibility_label("Import subtitle")
+            .disabled(disabled)
+            .on_click(cx.listener(|this, _, _, cx| this.open_import_picker(cx)))
+            .into_any_element()
+    }
+
     /// The Editor Page header's main action; it opens the Export dialog.
     fn export_button(&self, cx: &mut Context<Self>) -> AnyElement {
         let ready = self
@@ -4510,6 +4603,347 @@ impl BedubApp {
                         .child(export),
                 )
         });
+    }
+
+    /// Opens the file picker for a Subtitle file, then imports the chosen file.
+    fn open_import_picker(&mut self, cx: &mut Context<Self>) {
+        if self.render_active() {
+            return;
+        }
+        let Some(project_id) = self.open_project_id() else {
+            return;
+        };
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Import subtitle".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let chosen = paths.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if !this.owns_project(&project_id) || this.render_active() {
+                    return;
+                }
+                let paths = match chosen {
+                    Ok(Ok(Some(paths))) => paths,
+                    Ok(Ok(None)) => return,
+                    Ok(Err(error)) => {
+                        this.fail_import(format!("Could not open the file dialog: {error}"), cx);
+                        return;
+                    }
+                    Err(_) => return,
+                };
+                let Some(path) = paths.into_iter().next() else {
+                    return;
+                };
+                this.import_subtitle_path(path, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Parses the chosen file, then replaces this Script or opens the Import subtitle prompt.
+    fn import_subtitle_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let mut lines = match subtitle::parse_file(&path) {
+            Ok(lines) => lines,
+            Err(cause) => {
+                self.fail_import(cause, cx);
+                return;
+            }
+        };
+        let voice = self
+            .downloaded_voice_names()
+            .first()
+            .copied()
+            .map(str::to_owned);
+        for line in &mut lines {
+            line.voice = voice.clone();
+        }
+        let file_name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "subtitle".to_owned());
+        let project_name = path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().trim().to_owned())
+            .filter(|stem| !stem.is_empty())
+            .unwrap_or_else(|| untitled_name(&self.projects));
+        let import = ImportedSubtitle {
+            file_name,
+            project_name,
+            lines,
+        };
+        let empty_script = self
+            .open_script
+            .as_ref()
+            .is_some_and(|open| open.script().is_empty());
+        let action = match self.settings.subtitle_import {
+            settings::SubtitleImport::Ask if empty_script => ImportAction::Replace,
+            settings::SubtitleImport::Ask => {
+                self.open_import_choice_dialog(import, window, cx);
+                return;
+            }
+            settings::SubtitleImport::Replace => ImportAction::Replace,
+            settings::SubtitleImport::NewProject => ImportAction::NewProject,
+        };
+        self.run_import_action(action, false, import, window, cx);
+    }
+
+    /// Asks whether the imported Script replaces this Project's Script or starts a new Project.
+    fn open_import_choice_dialog(
+        &mut self,
+        import: ImportedSubtitle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.import_remember = false;
+        let app = cx.entity().downgrade();
+        let count = import.lines.len();
+        let line_word = if count == 1 { "line" } else { "lines" };
+        let description = format!(
+            "{} has {count} {line_word}. New Project saves this Project and opens the new one in the Editor. Replace Script replaces this Project's Script and deletes its rendered audio.",
+            import.file_name
+        );
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let checkbox_app = app.clone();
+            let checked = app
+                .read_with(cx, |app, _| app.import_remember)
+                .unwrap_or(false);
+            // The dialog's first tab stop is its safe Cancel action; the checkbox follows it.
+            let checkbox = Checkbox::new("import-remember")
+                .label("Remember my choice")
+                .tab_index(1)
+                .checked(checked)
+                .on_change(move |checked, _, cx| {
+                    let checked = *checked;
+                    let _ = checkbox_app.update(cx, |app, cx| {
+                        app.import_remember = checked;
+                        cx.notify();
+                    });
+                });
+            let helper = Label::new("You can change this later in Settings > Editor.")
+                .text_sm()
+                .text_color(cx.theme().muted_foreground);
+            let new_project = {
+                let app = app.clone();
+                let import = import.clone();
+                Button::new("import-new-project")
+                    .label("New Project")
+                    .primary()
+                    .flex_1()
+                    .on_click(move |_, window, cx| {
+                        window.close_dialog(cx);
+                        let import = import.clone();
+                        let _ = app.update(cx, |app, cx| {
+                            app.choose_import(ImportAction::NewProject, import, window, cx);
+                        });
+                    })
+            };
+            let replace = {
+                let app = app.clone();
+                let import = import.clone();
+                Button::new("import-replace")
+                    .label("Replace Script")
+                    .danger()
+                    .flex_1()
+                    .on_click(move |_, window, cx| {
+                        window.close_dialog(cx);
+                        let import = import.clone();
+                        let _ = app.update(cx, |app, cx| {
+                            app.choose_import(ImportAction::Replace, import, window, cx);
+                        });
+                    })
+            };
+            dialog
+                .entrance(DialogEntrance::None)
+                .bg(cx.theme().popover)
+                .width(px(DIALOG_WIDTH))
+                .overlay_closable(true)
+                .title("Import subtitle")
+                .child(
+                    div()
+                        .id("import-choice-body")
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            Label::new(description.clone())
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(checkbox)
+                                .child(helper),
+                        ),
+                )
+                .footer(
+                    dialog_footer(cx)
+                        .mb(px(-DIALOG_PADDING))
+                        .child(
+                            Button::new("import-cancel")
+                                .label("Cancel")
+                                .flex_1()
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(new_project)
+                        .child(replace),
+                )
+        });
+        cx.notify();
+    }
+
+    /// Runs the chosen import action, remembering it only when it succeeds.
+    fn choose_import(
+        &mut self,
+        action: ImportAction,
+        import: ImportedSubtitle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let remember = self.import_remember;
+        self.run_import_action(action, remember, import, window, cx);
+    }
+
+    /// Confirms discarding an Unsaved draft, then runs the chosen import.
+    fn run_import_action(
+        &mut self,
+        action: ImportAction,
+        remember: bool,
+        import: ImportedSubtitle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.prompt_discard_unsaved(
+            window,
+            cx,
+            PendingAction::ImportSubtitle {
+                action,
+                remember,
+                import: import.clone(),
+            },
+        ) {
+            return;
+        }
+        self.run_import_now(action, remember, import, window, cx);
+    }
+
+    fn run_import_now(
+        &mut self,
+        action: ImportAction,
+        remember: bool,
+        import: ImportedSubtitle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let succeeded = match action {
+            ImportAction::Replace => self.import_replace(import, window, cx),
+            ImportAction::NewProject => self.import_new_project(import, window, cx),
+        };
+        if succeeded && remember {
+            self.set_subtitle_import(action.into(), cx);
+        }
+    }
+
+    /// Replaces this Project's Script and deletes its rendered audio, saving when Auto-save is on.
+    fn import_replace(
+        &mut self,
+        import: ImportedSubtitle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(project_id) = self.open_project_id() else {
+            return false;
+        };
+        let result = {
+            let store = &self.store;
+            self.open_script
+                .as_mut()
+                .expect("the open Script")
+                .replace_script(store, &import.lines)
+        };
+        if let Err(cause) = result {
+            self.fail_import(cause, cx);
+            return false;
+        }
+        self.stop_line_playback(cx);
+        self.rebuild_script_row_sizes();
+        self.render_export.reset();
+        self.error = None;
+        self.save_after_change();
+        self.reset_composer(window, cx);
+        window.focus(&self.composer.draft.read(cx).focus_handle(cx), cx);
+        Self::log_import(&project_id, import.lines.len());
+        cx.notify();
+        true
+    }
+
+    /// Saves this Project, creates a new one from the imported lines and shows its Editor.
+    fn import_new_project(
+        &mut self,
+        import: ImportedSubtitle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.save_for_leave(window, cx) {
+            cx.notify();
+            return false;
+        }
+        let location = self.store.default_location().to_path_buf();
+        let project = match self.store.create(&import.project_name, &location) {
+            Ok(project) => project,
+            Err(cause) => {
+                self.fail_import(cause, cx);
+                return false;
+            }
+        };
+        let saved = match self.store.save_script(&project.id, &import.lines) {
+            Ok(saved) => saved,
+            Err(cause) => {
+                if let Err(cleanup) = self.store.delete(&project.id) {
+                    tracing::warn!(
+                        source = "project",
+                        project = %project.id,
+                        "Could not remove the unfinished project: {}",
+                        cleanup
+                    );
+                }
+                self.fail_import(cause, cx);
+                return false;
+            }
+        };
+        tracing::info!(source = "project", project = %saved.id, "Created project");
+        Self::log_import(&saved.id, import.lines.len());
+        self.reload();
+        self.open_project(&saved.id, window, cx);
+        cx.notify();
+        true
+    }
+
+    /// Logs a completed Subtitle import under its Project source.
+    fn log_import(project_id: &str, lines: usize) {
+        tracing::info!(
+            source = "project",
+            project = %project_id,
+            "Imported subtitle ({} lines)",
+            lines
+        );
+    }
+
+    /// Shows a Subtitle import failure in the Editor danger band and logs it under the Project.
+    fn fail_import(&mut self, cause: String, cx: &mut Context<Self>) {
+        match self.open_project_id() {
+            Some(project_id) => {
+                tracing::error!(source = "project", project = %project_id, "Subtitle import failed: {}", cause)
+            }
+            None => tracing::error!(source = "project", "Subtitle import failed: {}", cause),
+        }
+        self.error = Some(cause);
+        cx.notify();
     }
 
     /// Whether the open Project is still `project_id`.
@@ -4661,7 +5095,11 @@ impl BedubApp {
     }
 
     fn editor_view(&self, project: &Project, cx: &mut Context<Self>) -> AnyElement {
-        let controls = vec![self.render_button(cx), self.export_button(cx)];
+        let controls = vec![
+            self.import_button(cx),
+            self.render_button(cx),
+            self.export_button(cx),
+        ];
         let playback_error = if self.line_dialog.is_none() {
             self.line_player.read(cx).error().map(str::to_owned)
         } else {
@@ -7334,8 +7772,12 @@ mod tests {
                 "the divider is inset to the card's content padding"
             );
             assert!(
-                window.try_find("settings-divider-2").is_none(),
+                window.try_find("settings-divider-3").is_none(),
                 "no divider follows the last row"
+            );
+            assert!(
+                window.try_find("settings-divider-2").is_some(),
+                "a divider sits between drag speed and Subtitle import"
             );
             let auto_save = text_bounds(window, "Auto-save");
             let drag_speed = text_bounds(window, "Time field drag speed");
@@ -7411,11 +7853,20 @@ mod tests {
                 ),
                 cx,
             );
+            assert!(
+                drawn(window, "Subtitle import"),
+                "Editor offers the Subtitle import setting"
+            );
+            window.click("settings-import-replace", cx);
             window.render_frame(cx);
         })
         .unwrap();
         assert!(!crate::settings::load(&path).auto_save);
         assert_eq!(crate::settings::load(&path).time_field_drag_speed, 2.0);
+        assert_eq!(
+            crate::settings::load(&path).subtitle_import,
+            crate::settings::SubtitleImport::Replace
+        );
 
         // Downloads: resume at startup persists.
         select_settings_section(cx, window, SettingsSection::Downloads);
@@ -11175,6 +11626,11 @@ mod tests {
                 window.find("export-open").disabled(),
                 Some(true),
                 "Export is disabled while a render is active"
+            );
+            assert_eq!(
+                window.find("import-subtitle").disabled(),
+                Some(true),
+                "Import is disabled while a render is active"
             );
             window.click("script-line-1", cx);
             assert!(
@@ -18285,6 +18741,642 @@ mod tests {
         })
         .await;
         let _ = fs::remove_dir_all(cleanup);
+    }
+
+    /// Clicks the Editor's Import action and answers the open prompt with `path`.
+    fn pick_import_file(cx: &mut TestAppContext, window: AnyWindowHandle, path: PathBuf) {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("import-subtitle", cx);
+        })
+        .unwrap();
+        assert!(cx.did_prompt_for_paths(), "Import asks for a subtitle file");
+        cx.simulate_path_prompt_response(|options| {
+            assert!(options.files, "the prompt picks files");
+            assert!(!options.directories, "the prompt does not pick folders");
+            assert!(!options.multiple, "the prompt picks one file");
+            assert_eq!(options.prompt.as_deref(), Some("Import subtitle"));
+            Some(vec![path])
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn import_subtitle_replaces_the_script_and_deletes_rendered_audio(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "import-replace");
+        let model_root = std::env::temp_dir().join(format!("bedub-import-model-{}", now_millis()));
+        store_test_voice_model(&app, &model_root, cx);
+        open_editor_with_script(cx, window, &app, &project, &[downloaded_line("Old")]);
+        let audio = dir.join(&project.id).join("audio").join("0001.wav");
+        fs::create_dir_all(audio.parent().unwrap()).unwrap();
+        fs::write(&audio, b"old rendered audio").unwrap();
+        let srt = dir.join("episode.srt");
+        fs::write(
+            &srt,
+            "1\n00:00:01,000 --> 00:00:03,500\nImported <i>text</i>\n\n\
+             2\n00:00:04,000 --> 00:00:05,000\nSecond\n",
+        )
+        .unwrap();
+
+        pick_import_file(cx, window, srt);
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            window.try_find("import-replace").is_some()
+        })
+        .await;
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let dialog = window
+                .find_all_by_label("Import subtitle")
+                .into_iter()
+                .find(|element| element.role() == Some(gpui_kit::Role::Dialog))
+                .expect("the Import subtitle dialog is open");
+            assert_eq!(dialog.role(), Some(gpui_kit::Role::Dialog));
+            assert!(
+                drawn(
+                    window,
+                    "episode.srt has 2 lines. New Project saves this Project and opens the new one in the Editor. Replace Script replaces this Project's Script and deletes its rendered audio."
+                ),
+                "the dialog describes the file, line count and both outcomes"
+            );
+            assert_eq!(
+                window.find("surface").bounds().size.width,
+                px(500.),
+                "the Import subtitle dialog is 500px wide"
+            );
+            let cancel = window.find("import-cancel");
+            let new_project = window.find("import-new-project");
+            let replace = window.find("import-replace");
+            assert_eq!(cancel.label(), Some("Cancel"));
+            assert_eq!(new_project.label(), Some("New Project"));
+            assert_eq!(replace.label(), Some("Replace Script"));
+            assert_eq!(
+                cancel.focused(),
+                Some(true),
+                "Cancel is the focused, safe action"
+            );
+            assert!(
+                cancel.bounds().origin.x < new_project.bounds().origin.x
+                    && new_project.bounds().origin.x < replace.bounds().origin.x,
+                "Cancel, New Project, Replace Script sit left to right"
+            );
+            let remember = window.find("import-remember");
+            assert_eq!(remember.role(), Some(gpui_kit::Role::CheckBox));
+            assert_eq!(remember.checked(), Some(false));
+            assert_eq!(
+                remember.label(),
+                Some("Remember my choice"),
+                "the checkbox names its visible label"
+            );
+            assert!(drawn(window, "You can change this later in Settings > Editor."));
+            window.click("import-replace", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| {
+            app.read(cx).open_script.as_ref().is_some_and(|open| {
+                open.script().len() == 2 && open.script()[0].text == "Imported text"
+            })
+        })
+        .await;
+        cx.read(|cx| {
+            let app = app.read(cx);
+            let open = app.open_script.as_ref().unwrap();
+            assert_eq!(open.script()[0].start_ms, Some(1_000));
+            assert_eq!(open.script()[0].end_ms, Some(3_500));
+            assert_eq!(open.script()[0].voice.as_deref(), Some("Sanjaya"));
+            assert_eq!(open.script()[1].text, "Second");
+            assert_eq!(open.rendered_count(), 0);
+            assert!(app.error.is_none());
+            let saved = app
+                .store
+                .list()
+                .into_iter()
+                .find(|candidate| candidate.id == project.id)
+                .unwrap();
+            assert_eq!(saved.script, open.script());
+        });
+        assert!(
+            !audio.exists(),
+            "Replace Script deletes the Project's rendered audio"
+        );
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.try_find("import-replace").is_none(),
+                true,
+                "the prompt closes after choosing"
+            );
+        })
+        .unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&model_root);
+    }
+
+    #[gpui_kit::test]
+    async fn remembering_the_import_choice_saves_the_setting_and_skips_later_prompts(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "import-remember");
+        open_editor_with_script(cx, window, &app, &project, &[downloaded_line("Old")]);
+        let settings_path = cx.read(|cx| app.read(cx).settings_path.clone());
+        let first = dir.join("first.srt");
+        fs::write(&first, "1\n00:00:00,000 --> 00:00:01,000\nFirst import\n").unwrap();
+
+        pick_import_file(cx, window, first);
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            window.try_find("import-replace").is_some()
+        })
+        .await;
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("import-remember", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert!(
+            cx.read(|cx| app.read(cx).import_remember),
+            "the checkbox toggles to ticked"
+        );
+        assert_eq!(
+            cx.read(|cx| app.read(cx).settings.subtitle_import),
+            crate::settings::SubtitleImport::Ask,
+            "ticking Remember does not change the setting until an action is chosen"
+        );
+        cx.update_window(window, |_, window, cx| {
+            window.click("import-replace", cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| {
+            app.read(cx)
+                .open_script
+                .as_ref()
+                .is_some_and(|open| open.script()[0].text == "First import")
+        })
+        .await;
+        assert_eq!(
+            crate::settings::load(&settings_path).subtitle_import,
+            crate::settings::SubtitleImport::Replace
+        );
+
+        let second = dir.join("second.srt");
+        fs::write(&second, "1\n00:00:00,000 --> 00:00:01,000\nSecond import\n").unwrap();
+        pick_import_file(cx, window, second);
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| {
+            app.read(cx)
+                .open_script
+                .as_ref()
+                .is_some_and(|open| open.script()[0].text == "Second import")
+        })
+        .await;
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("import-new-project").is_none(),
+                "a remembered Replace imports without asking"
+            );
+        })
+        .unwrap();
+        let _ = fs::remove_file(settings_path);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    async fn importing_as_a_new_project_saves_the_current_project_and_opens_the_new_editor(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "import-new-project");
+        let model_root =
+            std::env::temp_dir().join(format!("bedub-import-new-model-{}", now_millis()));
+        store_test_voice_model(&app, &model_root, cx);
+        open_editor_with_script(cx, window, &app, &project, &[downloaded_line("Old")]);
+        app.update(cx, |app, _| app.settings.auto_save = false);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.input("Committed in memory", cx);
+            window.press("enter", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let srt = dir.join("episode1.srt");
+        fs::write(&srt, "1\n00:00:00,000 --> 00:00:02,000\nImported line\n").unwrap();
+
+        pick_import_file(cx, window, srt);
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            window.try_find("import-new-project").is_some()
+        })
+        .await;
+        cx.update_window(window, |_, window, cx| {
+            window.click("import-new-project", cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| {
+            app.read(cx)
+                .open_script
+                .as_ref()
+                .is_some_and(|open| open.project().id != project.id)
+        })
+        .await;
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                drawn(window, "episode1"),
+                "the Editor shows the new Project's name"
+            );
+        })
+        .unwrap();
+        cx.read(|cx| {
+            let app = app.read(cx);
+            let open = app.open_script.as_ref().unwrap();
+            assert_eq!(open.project().name, "episode1");
+            assert_eq!(open.script().len(), 1);
+            assert_eq!(open.script()[0].text, "Imported line");
+            assert_eq!(open.script()[0].voice.as_deref(), Some("Sanjaya"));
+            assert_eq!(open.rendered_count(), 0);
+            assert!(app
+                .projects
+                .iter()
+                .any(|candidate| candidate.id == open.project().id));
+            let old = app
+                .store
+                .list()
+                .into_iter()
+                .find(|candidate| candidate.id == project.id)
+                .unwrap();
+            assert_eq!(
+                old.script.last().map(|line| line.text.as_str()),
+                Some("Committed in memory"),
+                "New Project saves the current Project before switching"
+            );
+        });
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&model_root);
+    }
+
+    #[gpui_kit::test]
+    async fn importing_into_an_empty_script_skips_the_prompt(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "import-empty");
+        open_editor_with_script(cx, window, &app, &project, &[]);
+        let srt = dir.join("empty-project.srt");
+        fs::write(&srt, "1\n00:00:00,000 --> 00:00:01,000\nInto empty\n").unwrap();
+
+        pick_import_file(cx, window, srt);
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| {
+            app.read(cx)
+                .open_script
+                .as_ref()
+                .is_some_and(|open| open.project().id == project.id && open.script().len() == 1)
+        })
+        .await;
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("import-new-project").is_none());
+            assert!(
+                drawn(window, "Into empty"),
+                "the imported line appears in the Editor"
+            );
+        })
+        .unwrap();
+        assert_eq!(
+            cx.read(|cx| app.read(cx).open_script.as_ref().unwrap().script()[0]
+                .voice
+                .clone()),
+            None,
+            "no downloaded Voice leaves the imported lines unvoiced"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    async fn a_remembered_new_project_applies_even_when_the_script_is_empty(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "import-remember-new");
+        open_editor_with_script(cx, window, &app, &project, &[]);
+        app.update(cx, |app, cx| {
+            app.set_subtitle_import(crate::settings::SubtitleImport::NewProject, cx);
+        });
+        let srt = dir.join("fresh.srt");
+        fs::write(&srt, "1\n00:00:00,000 --> 00:00:01,000\nFresh project\n").unwrap();
+
+        pick_import_file(cx, window, srt);
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| {
+            app.read(cx)
+                .open_script
+                .as_ref()
+                .is_some_and(|open| open.project().id != project.id)
+        })
+        .await;
+        cx.read(|cx| {
+            let app = app.read(cx);
+            let open = app.open_script.as_ref().unwrap();
+            assert_eq!(open.project().name, "fresh");
+            assert_eq!(open.script()[0].text, "Fresh project");
+        });
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    async fn import_failures_show_in_the_editor_danger_band(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "import-fail");
+        open_editor_with_script(cx, window, &app, &project, &[downloaded_line("Kept")]);
+        let bad = dir.join("bad.srt");
+        fs::write(&bad, "not a subtitle file").unwrap();
+
+        pick_import_file(cx, window, bad);
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| app.read(cx).error.is_some())
+            .await;
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                drawn(window, crate::subtitle::NO_USABLE_CUES_ERROR),
+                "the cause sits in the Editor danger band"
+            );
+            assert!(window.try_find("import-new-project").is_none());
+        })
+        .unwrap();
+        assert_eq!(
+            cx.read(|cx| app.read(cx).open_script.as_ref().unwrap().script()[0]
+                .text
+                .clone()),
+            "Kept",
+            "a failed import changes nothing"
+        );
+
+        let foreign = dir.join("notes.txt");
+        fs::write(&foreign, "1\n00:00:00,000 --> 00:00:01,000\nIgnored\n").unwrap();
+        pick_import_file(cx, window, foreign);
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| {
+            app.read(cx)
+                .error
+                .as_deref()
+                .is_some_and(|error| error.starts_with("Unsupported subtitle file type."))
+        })
+        .await;
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(drawn(
+                window,
+                "Unsupported subtitle file type. Choose a .srt file."
+            ));
+        })
+        .unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    async fn importing_over_an_unsaved_draft_asks_before_replacing(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "import-draft");
+        open_editor_with_script(cx, window, &app, &project, &[downloaded_line("Old")]);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.input("Draft line", cx);
+        })
+        .unwrap();
+        let srt = dir.join("draft.srt");
+        fs::write(&srt, "1\n00:00:00,000 --> 00:00:01,000\nReplacement\n").unwrap();
+
+        pick_import_file(cx, window, srt);
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            window.try_find("import-replace").is_some()
+        })
+        .await;
+        cx.update_window(window, |_, window, cx| {
+            window.click("import-replace", cx);
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert_discard_alert(window);
+        })
+        .unwrap();
+        assert_eq!(
+            cx.read(|cx| app.read(cx).open_script.as_ref().unwrap().script()[0]
+                .text
+                .clone()),
+            "Old",
+            "nothing is replaced until the draft discard is confirmed"
+        );
+        cx.update_window(window, |_, window, cx| {
+            window.click("discard-unsaved-confirm", cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| {
+            app.read(cx)
+                .open_script
+                .as_ref()
+                .is_some_and(|open| open.script()[0].text == "Replacement")
+        })
+        .await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    async fn dismissing_the_import_prompt_with_the_backdrop_leaves_the_setting_and_script_unchanged(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "import-backdrop");
+        open_editor_with_script(cx, window, &app, &project, &[downloaded_line("Old")]);
+        let settings_path = cx.read(|cx| app.read(cx).settings_path.clone());
+        let srt = dir.join("backdrop.srt");
+        fs::write(&srt, "1\n00:00:00,000 --> 00:00:01,000\nReplacement\n").unwrap();
+
+        pick_import_file(cx, window, srt);
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            window.try_find("import-replace").is_some()
+        })
+        .await;
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("import-remember", cx);
+            window.render_frame(cx);
+            window.click_at("dialog", point(px(8.), px(100.)), cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            window.try_find("import-replace").is_none()
+        })
+        .await;
+        assert_eq!(
+            cx.read(|cx| app.read(cx).settings.subtitle_import),
+            crate::settings::SubtitleImport::Ask
+        );
+        assert_eq!(
+            crate::settings::load(&settings_path).subtitle_import,
+            crate::settings::SubtitleImport::Ask
+        );
+        assert_eq!(
+            cx.read(|cx| app.read(cx).open_script.as_ref().unwrap().script()[0]
+                .text
+                .clone()),
+            "Old",
+            "dismissing the prompt changes nothing"
+        );
+        let _ = fs::remove_file(settings_path);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    async fn cancelling_the_discard_confirmation_does_not_remember_the_import_choice(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "import-discard-cancel");
+        open_editor_with_script(cx, window, &app, &project, &[downloaded_line("Old")]);
+        let settings_path = cx.read(|cx| app.read(cx).settings_path.clone());
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.input("Draft line", cx);
+        })
+        .unwrap();
+        let srt = dir.join("draft-cancel.srt");
+        fs::write(&srt, "1\n00:00:00,000 --> 00:00:01,000\nReplacement\n").unwrap();
+
+        pick_import_file(cx, window, srt);
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            window.try_find("import-replace").is_some()
+        })
+        .await;
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("import-remember", cx);
+            window.render_frame(cx);
+            window.click("import-replace", cx);
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert_discard_alert(window);
+            window.click("discard-unsaved-cancel", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert_eq!(
+            cx.read(|cx| app.read(cx).settings.subtitle_import),
+            crate::settings::SubtitleImport::Ask
+        );
+        assert_eq!(
+            crate::settings::load(&settings_path).subtitle_import,
+            crate::settings::SubtitleImport::Ask
+        );
+        assert_eq!(
+            cx.read(|cx| app.read(cx).open_script.as_ref().unwrap().script()[0]
+                .text
+                .clone()),
+            "Old"
+        );
+        assert_eq!(
+            cx.read(|cx| app.read(cx).composer.draft.read(cx).text(cx)),
+            "Draft line",
+            "Cancel keeps the Unsaved draft"
+        );
+        let _ = fs::remove_file(settings_path);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    async fn a_failed_import_does_not_remember_the_import_choice(cx: &mut TestAppContext) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "import-remember-fails");
+        open_editor_with_script(cx, window, &app, &project, &[downloaded_line("Old")]);
+        let settings_path = cx.read(|cx| app.read(cx).settings_path.clone());
+        let srt = dir.join("fails.srt");
+        fs::write(&srt, "1\n00:00:00,000 --> 00:00:01,000\nReplacement\n").unwrap();
+        fs::remove_dir_all(dir.join(&project.id)).unwrap();
+
+        pick_import_file(cx, window, srt);
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            window.try_find("import-replace").is_some()
+        })
+        .await;
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("import-remember", cx);
+            window.render_frame(cx);
+            window.click("import-replace", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| app.read(cx).error.is_some())
+            .await;
+        assert_eq!(
+            cx.read(|cx| app.read(cx).settings.subtitle_import),
+            crate::settings::SubtitleImport::Ask
+        );
+        assert_eq!(
+            crate::settings::load(&settings_path).subtitle_import,
+            crate::settings::SubtitleImport::Ask
+        );
+        assert_eq!(
+            cx.read(|cx| app.read(cx).open_script.as_ref().unwrap().script()[0]
+                .text
+                .clone()),
+            "Old",
+            "a failed Replace leaves the Script and setting alone"
+        );
+        let _ = fs::remove_file(settings_path);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    async fn confirming_the_discard_runs_the_import_and_then_remembers_the_choice(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, app, dir, project) = open_bedub_with_project(cx, "import-discard-remember");
+        open_editor_with_script(cx, window, &app, &project, &[downloaded_line("Old")]);
+        let settings_path = cx.read(|cx| app.read(cx).settings_path.clone());
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.input("Draft line", cx);
+        })
+        .unwrap();
+        let srt = dir.join("discard-remember.srt");
+        fs::write(&srt, "1\n00:00:00,000 --> 00:00:01,000\nReplacement\n").unwrap();
+
+        pick_import_file(cx, window, srt);
+        cx.wait_for(window, UI_TIMEOUT, |window, _| {
+            window.try_find("import-replace").is_some()
+        })
+        .await;
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("import-remember", cx);
+            window.render_frame(cx);
+            window.click("import-replace", cx);
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert_discard_alert(window);
+            assert_eq!(
+                crate::settings::load(&settings_path).subtitle_import,
+                crate::settings::SubtitleImport::Ask,
+                "Discard is not confirmed yet"
+            );
+            window.click("discard-unsaved-confirm", cx);
+        })
+        .unwrap();
+        cx.wait_for(window, UI_TIMEOUT, |_, cx| {
+            app.read(cx)
+                .open_script
+                .as_ref()
+                .is_some_and(|open| open.script()[0].text == "Replacement")
+        })
+        .await;
+        assert_eq!(
+            cx.read(|cx| app.read(cx).settings.subtitle_import),
+            crate::settings::SubtitleImport::Replace
+        );
+        assert_eq!(
+            crate::settings::load(&settings_path).subtitle_import,
+            crate::settings::SubtitleImport::Replace
+        );
+        let _ = fs::remove_file(settings_path);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn failing_open(_: &Path) -> std::io::Result<()> {

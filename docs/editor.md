@@ -119,6 +119,40 @@ the next line pinned below it.
   menu lists only downloaded Voices, each with its Model dot; untimed legacy lines show `—`;
   Delete is immediate from the row context menu with no confirmation or undo.
 
+## Import subtitle
+
+- The Editor Page header's standard **Import** action sits left of Render and is disabled
+  while a render is active. It opens the file picker titled `Import subtitle` for one file.
+  Only formats in the subtitle registry are accepted: SubRip (`.srt`) today, with more
+  formats added through the registry. Other extensions are refused.
+- The chosen file is read and parsed before any change: UTF-8 with an optional BOM,
+  LF or CRLF line endings, and `HH:MM:SS,mmm` or `HH:MM:SS.mmm` timestamps with two or more
+  hour digits. Each cue's text collapses to one line and trims its ends; simple `<...>` tags
+  and `{...}` positioning codes are stripped. Cues with malformed timestamps, no text, or
+  End not after Start are skipped; the whole file is refused when no usable cue remains.
+- Imported lines keep the file's cue order and times, and take the first downloaded Voice
+  when one exists (otherwise no Voice).
+- When the current Script has lines and Settings > Editor's **Subtitle import** is **Ask**
+  (the default), a dialog titled `Import subtitle` asks with **Cancel**, **New Project**
+  (primary) and **Replace Script** (danger). Its description names the file, its usable
+  line count and both outcomes. **Remember my choice** saves the chosen action as the
+  Subtitle import setting; Cancel imports nothing and changes no setting. When the Script
+  is empty, Ask imports straight into the current Project with no prompt; **Replace**
+  always imports into the current Project, and **New Project** always creates a new one,
+  even for an empty Script.
+- **Replace Script** replaces the Script and deletes the Project's rendered
+  `audio/NNNN.wav` files; with Auto-save on the replacement is written at once, and with
+  Auto-save off it stays in memory until the existing save moments.
+- **New Project** saves the current Project first, creates a Project named from the
+  subtitle file's stem (falling back to the next `Untitled N` when blank) in the default
+  Project location, and opens its Editor with the imported Script.
+- If the Composer or Line dialog holds an Unsaved draft, choosing an import action first
+  shows the existing discard confirmation, then imports only after Discard.
+- Import failures (unreadable or non-UTF-8 file, unsupported extension, no usable cues, or
+  creating the new Project) leave existing data untouched, appear in the Editor's danger
+  band beneath the Page header, and are written to the Log under the Project source.
+  Successful imports show no toast; the Editor updates in place.
+
 ## Export dialog
 
 - Export is the Editor Page header's primary action, enabled only when no render is active

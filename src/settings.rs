@@ -60,6 +60,19 @@ pub enum NavigationMode {
     ProjectBrowser,
 }
 
+/// What importing a subtitle does when the Project's Script already has lines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubtitleImport {
+    /// Ask whether to replace this Project's Script or start a new Project.
+    #[default]
+    Ask,
+    /// Replace the current Project's Script and delete its rendered audio.
+    Replace,
+    /// Save the current Project and create a new Project for the subtitle.
+    NewProject,
+}
+
 /// The settings the Settings page edits. Missing keys read as defaults, so an
 /// older file keeps working after a new setting appears.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -77,6 +90,8 @@ pub struct Settings {
     pub time_field_drag_speed: f32,
     /// What Back and Forward do.
     pub navigation_mode: NavigationMode,
+    /// What Import subtitle does to an existing Script.
+    pub subtitle_import: SubtitleImport,
 }
 
 impl Default for Settings {
@@ -88,6 +103,7 @@ impl Default for Settings {
             sinhala_input: true,
             time_field_drag_speed: DEFAULT_DRAG_SPEED,
             navigation_mode: NavigationMode::default(),
+            subtitle_import: SubtitleImport::default(),
         }
     }
 }
@@ -175,6 +191,7 @@ mod tests {
             sinhala_input: false,
             time_field_drag_speed: 2.0,
             navigation_mode: NavigationMode::ProjectBrowser,
+            subtitle_import: SubtitleImport::NewProject,
         };
         save(&settings, &path).unwrap();
         assert_eq!(load(&path), settings);
@@ -207,6 +224,7 @@ mod tests {
         assert!(!settings.resume_downloads);
         assert_eq!(settings.time_field_drag_speed, 1.0);
         assert_eq!(settings.navigation_mode, NavigationMode::History);
+        assert_eq!(settings.subtitle_import, SubtitleImport::Ask);
         let _ = fs::remove_file(path);
     }
 

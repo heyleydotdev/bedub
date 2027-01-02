@@ -23,6 +23,7 @@ Built with Rust and [GPUI Kit](https://gpui-kit.com/).
 
 - **Project Browser**: create, search, sort, rename and delete dubbing projects.
 - **Editor**: timed Script lines with per-line Voice, playback, rendering and a composer for adding or editing lines.
+- **Import subtitle**: turn a SubRip `.srt` file into Script lines, replacing the current Project's Script or starting a new Project from it.
 - **Transliteration**: type Singlish in the composer or Test voice field and get Unicode Sinhala as you type (`kohomada` → කොහොමද); toggle `සිං`/`EN` for plain Latin.
 - **Models**: download, pause, resume and remove the bundled Sinhala voice catalogue (Sanjaya, Roshan, Nipunika, Sanuki), with a live download queue.
 - **Renderer**: run a single line, render all unrendered lines, force re-render, detect audio that overruns its line timeframe, and fit it on request.
