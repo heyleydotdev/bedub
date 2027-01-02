@@ -22,6 +22,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir={#OutputDir}
 OutputBaseFilename=bedub-{#AppVersion}-windows-x64-setup
+SetupIconFile=..\assets\logo.ico
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern

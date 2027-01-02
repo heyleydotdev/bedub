@@ -687,6 +687,7 @@ name = "bedub"
 version = "0.2.0"
 dependencies = [
  "chrono",
+ "embed-resource",
  "gpui-kit",
  "mp3lame-encoder",
  "ort",
