@@ -149,7 +149,7 @@ Bare names = cx.theme() tokens.
 - src/theme.rs: Theme::change(ThemeMode::Dark, None, cx); Theme::update(cx, apply); colors = *ThemeColor::dark(), font_size px(15.), focus_ring false; overrides in apply(), button_primary* explicit.
 - Fonts (src/main.rs): Geist[wght].ttf, GeistMono[wght].ttf, NotoSansSinhala[wdth,wght].ttf; font_family Geist; text_base 15, text_sm 13.125, text_xs Status; SCRIPT_ROW_FONT_SIZE 12; headings HEADING_WEIGHT 530, body BODY_WEIGHT 440, SINHALA_FONT, STATUS_FONT.
 - src/models.rs: CATALOGUE Model.color hex; src/app.rs: model_color via try_parse_color, color_dot, voice_select_label/voice_menu_item show dots, model_badge row badge.
-- src/assets.rs: icon_assets! layers Funnel, Download over default Assets; fallback kit bundle; named icons only; no SVGs. https://gpui-kit.com/docs/assets.md
+- src/assets.rs: icon_assets! layers Funnel, Download, AudioLines, Maximize2 over default Assets; fallback kit bundle; named icons only; logo.svg is served as a full-colour image asset, not through the monochrome icon pipeline. https://gpui-kit.com/docs/assets.md
 
 ### Button, Input and Menu
 

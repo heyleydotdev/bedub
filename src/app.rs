@@ -44,6 +44,7 @@ use gpui_kit::component::{
 use gpui_kit::{prelude::*, *};
 
 use crate::{
+    assets::LOGO_PATH,
     changelog,
     downloads::{Download, DownloadState, Downloads},
     export::{self, Format},
@@ -2716,7 +2717,7 @@ impl BedubApp {
                                 .test_support()
                                 .role(Role::Image)
                                 .aria_label(format!("{APP_NAME} logo"))
-                                .child(img("logo.svg").size(px(64.))),
+                                .child(img(LOGO_PATH).size(px(64.))),
                         )
                         .child(Label::new(APP_NAME).text_base().font_weight(HEADING_WEIGHT))
                         .child(
@@ -9099,15 +9100,26 @@ mod tests {
         })
         .await;
         cx.update_window(window, |_, window, _| {
+            assert!(
+                !window.find("search").focused().unwrap_or(false),
+                "the About dialog keeps focus instead of the field the menu came from"
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn about_dialog_presents_the_logo_as_a_named_image(cx: &mut TestAppContext) {
+        let (window, app) = open_bedub(cx);
+
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.open_about(window, cx));
+            window.render_frame(cx);
             let logo = window
                 .try_find("about-logo")
                 .expect("the About dialog embeds the Bedub logo");
             assert_eq!(logo.role(), Some(gpui_kit::Role::Image));
             assert_eq!(logo.label(), Some("Bedub logo"));
-            assert!(
-                !window.find("search").focused().unwrap_or(false),
-                "the About dialog keeps focus instead of the field the menu came from"
-            );
         })
         .unwrap();
     }
