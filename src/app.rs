@@ -2710,6 +2710,14 @@ impl BedubApp {
                         .flex_col()
                         .gap_2()
                         .font_weight(BODY_WEIGHT)
+                        .child(
+                            div()
+                                .id("about-logo")
+                                .test_support()
+                                .role(Role::Image)
+                                .aria_label(format!("{APP_NAME} logo"))
+                                .child(img("logo.svg").size(px(64.))),
+                        )
                         .child(Label::new(APP_NAME).text_base().font_weight(HEADING_WEIGHT))
                         .child(
                             Label::new(format!("Version {}", env!("CARGO_PKG_VERSION")))
@@ -9091,6 +9099,11 @@ mod tests {
         })
         .await;
         cx.update_window(window, |_, window, _| {
+            let logo = window
+                .try_find("about-logo")
+                .expect("the About dialog embeds the Bedub logo");
+            assert_eq!(logo.role(), Some(gpui_kit::Role::Image));
+            assert_eq!(logo.label(), Some("Bedub logo"));
             assert!(
                 !window.find("search").focused().unwrap_or(false),
                 "the About dialog keeps focus instead of the field the menu came from"
