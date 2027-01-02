@@ -40,8 +40,7 @@ and must be moved manually.
   quits; the installer relaunches Bedub. Failures stay inline with Retry. Update check,
   download and install events log under the App Log source.
 - Update check and download use the existing `ureq` and `sha2` dependencies. The installer
-  build uses Inno Setup only in CI. Builds and installers stay unsigned and have no custom
-  icon yet.
+  build uses Inno Setup only in CI. Builds and installers stay unsigned.
 
 ## Release checklist
 
@@ -85,5 +84,5 @@ and must be moved manually.
   users behind one NAT.
 - Installing an update runs a silent per-user installer and restarts Bedub; a failed save of
   the Script aborts the update before the installer starts.
-- Unsigned builds may show a SmartScreen prompt; there is no custom app or installer icon.
+- Unsigned builds may show a SmartScreen prompt.
 - Update availability resets on restart and is not persisted; the app re-checks at startup.
