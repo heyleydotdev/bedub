@@ -237,6 +237,23 @@ impl OpenScript {
         Ok(())
     }
 
+    /// Replaces the whole Script with imported lines, removing all rendered audio and failures.
+    pub(crate) fn replace_script(
+        &mut self,
+        store: &Store,
+        lines: &[ScriptLine],
+    ) -> Result<(), String> {
+        if self.render_active() {
+            return Err(RENDER_LOCK_ERROR.to_owned());
+        }
+        store.clear_line_audio(&self.project.id)?;
+        self.project.script = lines.to_vec();
+        self.rendered_lines = vec![None; lines.len()];
+        self.last_render_failures = vec![None; lines.len()];
+        self.render = None;
+        Ok(())
+    }
+
     /// How many Script lines currently have rendered audio.
     pub(crate) fn rendered_count(&self) -> usize {
         self.rendered_lines
@@ -702,6 +719,30 @@ mod tests {
     }
 
     #[test]
+    fn replacing_the_script_drops_every_rendered_wav_and_failure() {
+        let (store, dir) = temp_store("replace-script");
+        let lines = [
+            line("One", 0, 1_000, Some(voice())),
+            line("Two", 1_000, 2_000, Some(voice())),
+        ];
+        let project = project_with_script(&store, &dir, "Project", &lines);
+        store
+            .write_line_audio(&project.id, 0, &wav_samples(&[0.2; 2_400]))
+            .unwrap();
+        let mut open = OpenScript::open(&store, &project);
+        open.set_line_failure(0, Some("Old failure".to_owned()));
+
+        let imported = [line("New", 5_000, 7_000, None)];
+        open.replace_script(&store, &imported).unwrap();
+
+        assert_eq!(open.script(), imported.as_slice());
+        assert_eq!(open.rendered_count(), 0);
+        assert_eq!(open.failure(0), None);
+        assert!(!store.line_audio_path(&project.id, 0).unwrap().exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn deleting_a_line_removes_its_audio_and_shifts_later_audio() {
         let (store, dir) = temp_store("delete-shift");
         let lines = [
@@ -760,6 +801,10 @@ mod tests {
         );
         assert_eq!(
             open.delete_line(&store, 0),
+            Err(RENDER_LOCK_ERROR.to_owned())
+        );
+        assert_eq!(
+            open.replace_script(&store, &lines),
             Err(RENDER_LOCK_ERROR.to_owned())
         );
 

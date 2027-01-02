@@ -18,6 +18,7 @@ mod script;
 mod script_line_draft;
 mod settings;
 mod sinhala_field;
+mod subtitle;
 mod synthesis;
 #[cfg(test)]
 mod test_fixtures;
