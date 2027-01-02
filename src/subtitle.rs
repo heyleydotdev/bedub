@@ -197,6 +197,15 @@ mod tests {
         }
     }
 
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "bedub-subtitle-{label}-{}",
+            crate::project::now_millis()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     #[test]
     fn srt_cues_become_script_lines_in_file_order_with_their_times() {
         let body = "1\r\n00:00:01,000 --> 00:00:02,500\r\nFirst <i>line</i>\r\ncontinued\r\n\r\n\
@@ -265,35 +274,50 @@ Reversed
             format_for_path(&PathBuf::from("EPISODE.SRT")).map(|format| format.extensions),
             Some(&["srt"][..])
         );
-        assert!(format_for_path(&PathBuf::from("notes.txt")).is_none());
+    }
+
+    #[test]
+    fn the_registry_lists_the_accepted_extensions() {
         assert_eq!(extensions(), ["srt"]);
     }
 
     #[test]
-    fn parse_file_strips_a_utf8_bom_and_refuses_invalid_utf8_or_a_foreign_type() {
-        let dir = std::env::temp_dir().join(format!(
-            "bedub-subtitle-test-{}",
-            crate::project::now_millis()
-        ));
-        fs::create_dir_all(&dir).unwrap();
+    fn parse_file_strips_a_utf8_bom() {
+        let dir = temp_dir("bom");
         let srt = dir.join("episode.srt");
         let mut bytes = vec![0xEF, 0xBB, 0xBF];
         bytes.extend_from_slice(b"1\n00:00:00,000 --> 00:00:01,000\nHello\n");
         fs::write(&srt, bytes).unwrap();
+
         assert_eq!(parse_file(&srt).unwrap(), [line("Hello", 0, 1_000)]);
 
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn parse_file_refuses_invalid_utf8() {
+        let dir = temp_dir("invalid-utf8");
         let invalid = dir.join("invalid.srt");
         fs::write(&invalid, [0xFF, 0xFE, 0x00]).unwrap();
+
         assert_eq!(
             parse_file(&invalid).unwrap_err(),
             "The subtitle file is not valid UTF-8."
         );
 
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn parse_file_refuses_an_unsupported_extension() {
+        let dir = temp_dir("foreign-type");
         let foreign = dir.join("notes.txt");
         fs::write(&foreign, b"whatever").unwrap();
-        assert!(parse_file(&foreign)
-            .unwrap_err()
-            .starts_with("Unsupported subtitle file type."));
+
+        assert_eq!(
+            parse_file(&foreign).unwrap_err(),
+            "Unsupported subtitle file type. Choose a .srt file."
+        );
 
         let _ = fs::remove_dir_all(dir);
     }
